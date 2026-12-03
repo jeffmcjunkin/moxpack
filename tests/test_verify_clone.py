@@ -121,7 +121,8 @@ class CloneVerificationTests(unittest.TestCase):
         self.assertEqual(command[0], 'powershell.exe')
         self.assertEqual(base64.b64decode(command[-1]).decode('utf-16le'), clone.GUEST_SCRIPT)
         self.assertGreaterEqual(remote.identity_reads, 4)
-        self.assertEqual([path for method, path, _ in remote.calls if method == 'DELETE'], ['/nodes/pve/qemu/100'])
+        self.assertEqual([(path, body) for method, path, body in remote.calls if method == 'DELETE'],
+                         [('/nodes/pve/qemu/100?purge=1', None)])
         self.assertFalse(any('/cluster/nextid' in path for _, path, _ in remote.calls))
 
     def test_each_required_guest_proof_fails_closed(self):
@@ -254,6 +255,17 @@ class CloneVerificationTests(unittest.TestCase):
         outgoing = urlopen.call_args_list[0].args[0]
         self.assertEqual(outgoing.get_header('Content-type'), 'application/json')
         self.assertIsInstance(json.loads(outgoing.data)['command'], list)
+
+    def test_real_api_delete_uses_query_parameters_without_a_body(self):
+        api = sys.modules[clone.request.__module__]
+        config = {'proxmox_api_url': 'https://pve.example.test:8006/api2/json',
+                  'proxmox_api_token_id': 'moxpack@pve!builder'}
+        with patch.object(api, 'token_for', return_value='private-token'), patch.object(api.urllib.request, 'urlopen', return_value=io.StringIO('{"data":"UPID:pve:delete"}')) as urlopen:
+            clone.request(config, 'DELETE', '/nodes/pve/qemu/100?purge=1')
+        outgoing = urlopen.call_args.args[0]
+        self.assertEqual(outgoing.method, 'DELETE')
+        self.assertEqual(outgoing.full_url, 'https://pve.example.test:8006/api2/json/nodes/pve/qemu/100?purge=1')
+        self.assertIsNone(outgoing.data)
 
     def test_guest_output_must_be_complete_json_and_successful(self):
         reports = [

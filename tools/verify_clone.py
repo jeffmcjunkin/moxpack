@@ -254,7 +254,8 @@ def verify(config, template, output, timeout=2700):
                     require_identity(config, prefix, name, description)
                     wait_task(config, node, request(config, 'POST', prefix + '/status/stop', {}))
                 require_identity(config, prefix, name, description)
-                wait_task(config, node, request(config, 'DELETE', prefix, {'purge': 1}))
+                # Proxmox rejects request bodies for DELETE, including JSON.
+                wait_task(config, node, request(config, 'DELETE', prefix + '?purge=1'))
                 result['clone_removed'] = True
             except Exception as exc:
                 cleanup_error = exc
