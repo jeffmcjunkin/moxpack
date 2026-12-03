@@ -21,6 +21,7 @@ jobs:
           pwsh -NoLogo -NoProfile -File tests/test_driver_trust.ps1
           pwsh -NoLogo -NoProfile -File tests/test_build_management.ps1
           pwsh -NoLogo -NoProfile -File tests/test_seed_paths.ps1
+          pwsh -NoLogo -NoProfile -File tests/test_catalog_stages.ps1
           pwsh -NoLogo -NoProfile -File tests/test_inbox_versions.ps1
           git diff --check
       - name: Install pinned Packer

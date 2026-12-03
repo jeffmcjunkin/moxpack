@@ -17,7 +17,12 @@
       "minimum_build": "14393.9688",
       "required_kbs": [],
       "windows_update_cutoff": null,
-      "packages": [{"kb": "KB5131291", "title_pattern": "Windows Server 2016.*x64", "purpose": "Current public cumulative update"}]
+      "packages": [
+        {"kb": "KB4132216", "title_pattern": "Windows Server 2016.*x64", "purpose": "Historical servicing-stack prerequisite for original installation media", "stage": "preconversion", "minimum_build": null},
+        {"kb": "KB5131083", "title_pattern": "Windows Server 2016.*x64", "purpose": "Current servicing stack required before cumulative updates", "stage": "preconversion", "minimum_build": null},
+        {"kb": "KB5062560", "title_pattern": "Windows Server 2016.*x64", "purpose": "July 2025 baseline before edition conversion and current cumulative updates", "stage": "preconversion", "minimum_build": "14393.8246"},
+        {"kb": "KB5131291", "title_pattern": "Windows Server 2016.*x64", "purpose": "Current public cumulative update"}
+      ]
     },
     "server2019": {
       "minimum_build": "17763.9488",

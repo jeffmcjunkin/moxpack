@@ -1,24 +1,39 @@
 #Requires -RunAsAdministrator
 param(
     [Parameter(Mandatory=$true)][string]$ManifestPath,
-    [string]$Stage = 'final'
+    [ValidatePattern('^[a-z][a-z0-9_-]*$')][string]$Stage = 'final'
 )
 . (Join-Path $PSScriptRoot 'Common.ps1')
+function Get-MoxpackCatalogStagePackages($Manifest, [string]$Stage) {
+    if ($Stage -cnotmatch '^[a-z][a-z0-9_-]*$') { throw ('Invalid requested Catalog stage: ' + $Stage) }
+    foreach ($package in @($Manifest.packages)) {
+        # Older manifests without a stage belong only to the final pass.
+        $property = $package.PSObject.Properties['stage']
+        $packageStage = if ($null -eq $property) { 'final' } else { [string]$property.Value }
+        if ($packageStage -cnotmatch '^[a-z][a-z0-9_-]*$') { throw ('Invalid Catalog package stage: ' + $packageStage) }
+        if ($packageStage -ceq $Stage) { $package }
+    }
+}
+function Get-MoxpackCatalogMinimumBuild($Package, $Manifest, [string]$Stage) {
+    $property = $Package.PSObject.Properties['minimum_build']
+    if ($null -ne $property) { return $property.Value }
+    if ($Stage -eq 'final' -and @($Manifest.packages).Count -eq 1) { return $Manifest.minimum_build }
+    return $null
+}
 $manifest = Read-MoxpackManifest $ManifestPath
 $bundleRoot = (Resolve-Path (Split-Path -Parent $ManifestPath)).Path.TrimEnd('\') + '\'
-$installedKbs = @(Get-MoxpackInstalledKbs)
+$selectedPackages = @(Get-MoxpackCatalogStagePackages $manifest $Stage)
+$installedKbs = if ($selectedPackages.Count) { @(Get-MoxpackInstalledKbs) } else { @() }
 $receipts = @()
 $needsReboot = $false
 Start-Transcript -Path (Join-Path $MoxpackRoot 'catalog.log') -Append | Out-Null
 try {
-    foreach ($package in @($manifest.packages)) {
-        if ($package.stage -and $package.stage -ne $Stage) { continue }
+    foreach ($package in $selectedPackages) {
         $candidate = [IO.Path]::GetFullPath((Join-Path $bundleRoot $package.path))
         if (-not $candidate.StartsWith($bundleRoot, [StringComparison]::OrdinalIgnoreCase)) { throw 'Package path escapes its bundle' }
         if ($package.sha256 -notmatch '^[a-fA-F0-9]{64}$') { throw ('Missing SHA256 for ' + $package.kb) }
         if ((Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash -ne $package.sha256) { throw ('Package hash mismatch: ' + $package.path) }
-        $minimum = $package.minimum_build
-        if (-not $minimum -and @($manifest.packages).Count -eq 1) { $minimum = $manifest.minimum_build }
+        $minimum = Get-MoxpackCatalogMinimumBuild $package $manifest $Stage
         if ($package.kb -in $installedKbs -or (Test-MoxpackMinimumBuild $minimum)) {
             $receipts += @{kb=$package.kb; path=$package.path; sha256=$package.sha256; result='already_satisfied'; build=(Get-MoxpackBuild)}
             continue
@@ -39,7 +54,9 @@ try {
         if ($exitCode -eq 3010) { $needsReboot = $true }
         $receipts += @{kb=$package.kb; path=$package.path; sha256=$package.sha256; exit_code=$exitCode; result='installed'; build=(Get-MoxpackBuild)}
     }
-    Write-MoxpackJson @{profile_id=$manifest.profile_id; completed_at=[DateTime]::UtcNow.ToString('o'); packages=$receipts; restart_required=$needsReboot} (Join-Path $MoxpackRoot 'catalog-receipt.json')
+    $receipt = @{profile_id=$manifest.profile_id; stage=$Stage; completed_at=[DateTime]::UtcNow.ToString('o'); packages=$receipts; restart_required=$needsReboot}
+    Write-MoxpackJson $receipt (Join-Path $MoxpackRoot ('catalog-' + $Stage + '-receipt.json'))
+    if ($Stage -eq 'final') { Write-MoxpackJson $receipt (Join-Path $MoxpackRoot 'catalog-receipt.json') }
 } finally {
     Stop-Transcript | Out-Null
 }

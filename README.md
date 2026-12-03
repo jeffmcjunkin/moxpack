@@ -82,9 +82,10 @@ editions. Neither media path supplies activation or a license.
 
 The normal build refreshes the current OS cumulative update from Microsoft's
 release history, runs Windows/Microsoft Update repeatedly with reboots, applies
-Catalog-only public fixes, then scans again. Server 2012 R2 installs its pinned
-servicing stack and final public rollup before scanning, avoiding superseded OS
-updates. The scan includes nonsecurity updates and
+Catalog-only public fixes, then scans again. Server 2012 R2 and 2016 install their
+pinned servicing prerequisites and final OS baseline before scanning, avoiding
+superseded OS updates. Server 2016 also services its original evaluation media
+before edition conversion. The scan includes nonsecurity updates and
 installed Microsoft component updates. It excludes OS-generation upgrades and
 uses separately pinned virtual-device drivers.
 

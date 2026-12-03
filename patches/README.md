@@ -19,7 +19,8 @@ The guest's Windows servicing stack verifies each package's embedded signature.
 
 Server 2012 R2 installs the pinned KB5030329 servicing stack and KB5031419 final
 public rollup after initialization/conversion and its reboot, before the first
-Windows Update scan. This avoids replaying years of superseded updates. Other
+Windows Update scan. This avoids replaying years of superseded updates. Server
+2016 also has a `preconversion` stage, described below. The remaining
 profiles run Windows Update first to obtain servicing prerequisites, then install
 the bundle, reboot, and scan/install again. Every profile still performs the full
 applicable-software scan and final verification. The 2025
@@ -32,6 +33,29 @@ Microsoft documents no prerequisite or required restart for
 [KB5030329](https://support.microsoft.com/en-us/topic/kb5030329-servicing-stack-update-for-windows-server-2012-r2-september-12-2023-b02ff217-7778-4eaf-9d17-0b42593dd531),
 and recommends installing it before
 [KB5031419](https://support.microsoft.com/en-us/servicing/os/windows-8-1/2023/10/october-10-2023-kb5031419-monthly-rollup).
+
+Server 2016 installs KB4132216, KB5131083, and KB5062560 in that order before
+edition conversion. The original evaluation media at build 14393.693 returned
+DISM error 1168 when exporting the target edition's terms. After this supported
+servicing baseline, the same key-free GetEula operation succeeded on 14393.8246.
+The historical stack precedes later servicing components; Microsoft documents
+it as a prerequisite for the [November 2018 stack](https://support.microsoft.com/en-gb/servicing/os/windows/ssu/2018/11/servicing-stack-update-for-windows-server-2016-and-windows-10-version-1607-november-13-2018).
+[KB5131083](https://support.microsoft.com/en-us/servicing/os/windows/ssu/2026/11/kb5131083-windows-10-1607-ssu)
+is the reviewed current stack, and the [July 2025 CU](https://support.microsoft.com/en-us/servicing/os/windows-10/2025/07/july-8-2025-kb5062560-os-build-14393-8246)
+is a documented prerequisite for the [current CU](https://support.microsoft.com/en-us/servicing/os/windows-10/2026/11/kb5131291-windows-10-1607-security-update).
+Allow servicing to finish all reboots before conversion: the large update from
+the original media can reboot again after management services first return.
+This baseline does not lower the final required build or replace Windows Update.
+
+Packages without `stage` belong only to `final`. Invoking the installer with
+`-Stage preconversion` selects only that stage. Explicit package `minimum_build`
+values preserve the baseline boundary independently of the final required build;
+an already satisfied KB or cumulative build is skipped. The independent servicing
+stacks have no OS-build shortcut: they require installed-KB evidence, and a
+not-applicable result remains fatal. Each pass writes `catalog-<stage>-receipt.json`; the
+final pass also writes the compatible `catalog-receipt.json`. `--refresh` changes
+the final CU while preserving the reviewed prerequisite stages and their build
+boundaries. Review those pins when updating the servicing recipe.
 
 The first-party installer and audit use these rules:
 

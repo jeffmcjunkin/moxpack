@@ -114,6 +114,23 @@ build {
   provisioner "windows-restart" {
     restart_timeout = "30m"
   }
+  # Original 2016 evaluation media needs its servicing prerequisites before
+  # supported edition conversion can export the target edition's license.
+  provisioner "powershell" {
+    except            = var.profile_id == "server2016" ? [] : ["proxmox-iso.windows"]
+    elevated_user     = "Administrator"
+    elevated_password = var.vm_password
+    valid_exit_codes  = [0, 3010]
+    inline = [
+      "& 'C:\\ProgramData\\Moxpack\\scripts\\Install-CatalogUpdates.ps1' -ManifestPath 'C:\\ProgramData\\Moxpack\\patches\\bundle.json' -Stage preconversion"
+    ]
+  }
+  provisioner "windows-restart" {
+    except          = var.profile_id == "server2016" ? [] : ["proxmox-iso.windows"]
+    restart_timeout = "45m"
+    # CBS can return WinRM briefly before initiating a second servicing reboot.
+    check_registry = true
+  }
   provisioner "powershell" {
     elevated_user     = "Administrator"
     elevated_password = var.vm_password
@@ -124,10 +141,10 @@ build {
   provisioner "windows-restart" {
     restart_timeout = "30m"
   }
-  # 2012 R2 carries its complete public prerequisite chain. Apply its
+  # These profiles carry their complete prerequisite chain. Apply the final
   # baseline first so Windows Update need not replay superseded OS updates.
   provisioner "powershell" {
-    except            = var.profile_id == "server2012r2" ? [] : ["proxmox-iso.windows"]
+    except            = contains(["server2012r2", "server2016"], var.profile_id) ? [] : ["proxmox-iso.windows"]
     elevated_user     = "Administrator"
     elevated_password = var.vm_password
     valid_exit_codes  = [0, 3010]
@@ -136,8 +153,9 @@ build {
     ]
   }
   provisioner "windows-restart" {
-    except          = var.profile_id == "server2012r2" ? [] : ["proxmox-iso.windows"]
+    except          = contains(["server2012r2", "server2016"], var.profile_id) ? [] : ["proxmox-iso.windows"]
     restart_timeout = "45m"
+    check_registry  = true
   }
   provisioner "windows-update" {
     search_criteria = "IsInstalled=0 and IsHidden=0 and Type='Software'"

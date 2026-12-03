@@ -3,7 +3,8 @@
 
 Only Microsoft-owned HTTPS hosts are used. Catalog-published digests are verified
 while downloading; the resulting bundle also records SHA-256 for guest checking.
-Run the regular Windows Update provisioner before applying these supplements.
+The profile defines ordered prerequisite and final stages. Windows Update still
+checks every applicable software component after the pinned baseline is applied.
 """
 import argparse
 import base64
@@ -189,6 +190,11 @@ def resolve(profile_id, output, refresh=False, metadata_only=False):
         "packages": [],
     }
     for package in profile["packages"]:
+        stage = package.get("stage", "final")
+        if not isinstance(stage, str) or not re.fullmatch(r"[a-z][a-z0-9_-]*", stage):
+            raise ValueError("Invalid Catalog stage for " + package["kb"])
+        if package.get("minimum_build") is not None and not re.fullmatch(r"\d+\.\d+", str(package["minimum_build"])):
+            raise ValueError("Invalid package minimum build for " + package["kb"])
         matches = catalog_matches(fetch_text(CATALOG + "Search.aspx?" + urllib.parse.urlencode({"q": package["kb"]})), package["title_pattern"])
         if len(matches) != 1:
             raise ValueError("Expected exactly one Catalog match for {0}; found {1}: {2}".format(package["kb"], len(matches), matches))
@@ -202,8 +208,11 @@ def resolve(profile_id, output, refresh=False, metadata_only=False):
             kb_match = re.search(r"(kb\d+)", download["filename"], re.I)
             kb = kb_match.group(1).upper() if kb_match else package["kb"]
             package_minimum = profile.get("checkpoint_builds", {}).get(kb)
-            if kb == package["kb"] and profile["minimum_build"]:
-                package_minimum = profile["minimum_build"]
+            if kb == package["kb"]:
+                if "minimum_build" in package:
+                    package_minimum = package["minimum_build"]
+                elif stage == "final" and profile["minimum_build"]:
+                    package_minimum = profile["minimum_build"]
             entry = {
                 "kb": kb,
                 "path": "packages/" + download["filename"],
@@ -213,7 +222,7 @@ def resolve(profile_id, output, refresh=False, metadata_only=False):
                 "catalog_sha1": decode_digest(download.get("digest", "")),
                 "catalog_sha256": decode_digest(download.get("sha256", "")),
                 "minimum_build": package_minimum,
-                "stage": "final",
+                "stage": stage,
             }
             if not metadata_only:
                 entry["sha256"], entry["bytes"] = cache_file(download, output / entry["path"])
