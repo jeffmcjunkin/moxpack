@@ -127,7 +127,7 @@ build {
   # 2012 R2 carries its complete public prerequisite chain. Apply its
   # baseline first so Windows Update need not replay superseded OS updates.
   provisioner "powershell" {
-    except           = var.profile_id == "server2012r2" ? [] : ["proxmox-iso.windows"]
+    except            = var.profile_id == "server2012r2" ? [] : ["proxmox-iso.windows"]
     elevated_user     = "Administrator"
     elevated_password = var.vm_password
     valid_exit_codes  = [0, 3010]
