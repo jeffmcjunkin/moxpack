@@ -9,6 +9,6 @@
   "bios": "ovmf",
   "virtio_family": "modern",
   "secure_boot": true,
-  "tpm": true,
+  "tpm": false,
   "expected_build": ""
 }

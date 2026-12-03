@@ -107,6 +107,11 @@ def deployment(settings):
     element(command, 'WillReboot', 'Never')
 
 
+def prevent_device_encryption(settings):
+    obj = component(settings, 'Microsoft-Windows-SecureStartup-FilterDriver')
+    element(obj, 'PreventDeviceEncryption', 'true')
+
+
 def disk_configuration(setup, uefi):
     config = element(setup, 'DiskConfiguration')
     disk = element(config, 'Disk', **{'{%s}action' % WCM: 'add'})
@@ -177,6 +182,14 @@ def render_unattend(profile, image_name, product_key, password, seed_dir):
     winpe = element(initial, 'settings', **{'pass': 'windowsPE'})
     international(winpe, winpe=True)
     setup = component(winpe, 'Microsoft-Windows-Setup')
+    if profile_id == 'windows11-insider':
+        # Only the TPM check is exempted. Firmware, Secure Boot, CPU, memory,
+        # and storage checks retain their normal installer behavior.
+        command = element(element(setup, 'RunSynchronous'), 'RunSynchronousCommand',
+                          **{'{%s}action' % WCM: 'add'})
+        element(command, 'Order', '1')
+        element(command, 'Description', 'Install the Insider template without a virtual TPM')
+        element(command, 'Path', r'reg.exe add HKLM\SYSTEM\Setup\LabConfig /v BypassTPMCheck /t REG_DWORD /d 1 /f')
     target_partition = disk_configuration(setup, bios == 'ovmf')
     os_image = element(element(setup, 'ImageInstall'), 'OSImage')
     metadata = element(element(os_image, 'InstallFrom'), 'MetaData', **{'{%s}action' % WCM: 'add'})
@@ -194,6 +207,8 @@ def render_unattend(profile, image_name, product_key, password, seed_dir):
     element(user, 'AcceptEula', 'true')
     element(user, 'FullName', 'Administrator')
     element(user, 'Organization', 'Moxpack')
+    if profile_id == 'windows11-insider':
+        prevent_device_encryption(element(initial, 'settings', **{'pass': 'offlineServicing'}))
     specialize = element(initial, 'settings', **{'pass': 'specialize'})
     shell_settings(specialize, password, computer_name=computer_name)
     deployment(specialize)
@@ -205,6 +220,8 @@ def render_unattend(profile, image_name, product_key, password, seed_dir):
     specialize = element(final, 'settings', **{'pass': 'specialize'})
     shell_settings(specialize, password, computer_name='*')
     deployment(specialize)
+    if profile_id == 'windows11-insider':
+        prevent_device_encryption(specialize)
     oobe = element(final, 'settings', **{'pass': 'oobeSystem'})
     international(oobe)
     shell_settings(oobe, password, temporary_account=profile_id == 'windows11-insider')
@@ -213,7 +230,11 @@ def render_unattend(profile, image_name, product_key, password, seed_dir):
     write_xml(initial, initial_path)
     write_xml(final, final_path)
     config_path = seed_dir / 'bootstrap.json'
-    config_path.write_text(json.dumps({'schema_version': 1, 'profile_id': profile_id, 'virtio_folder': driver}, indent=2) + '\n', encoding='utf-8')
+    configuration = {'schema_version': 1, 'profile_id': profile_id, 'virtio_folder': driver}
+    if profile_id == 'windows11-insider':
+        configuration['client_policy'] = {'virtual_tpm': False, 'bypass_tpm_check': True,
+                                          'prevent_device_encryption': True, 'secure_boot': True}
+    config_path.write_text(json.dumps(configuration, indent=2) + '\n', encoding='utf-8')
     config_path.chmod(0o600)
     return {'autounattend': str(initial_path), 'final_unattend': str(final_path), 'bootstrap_config': str(config_path)}
 

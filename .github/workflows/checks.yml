@@ -25,6 +25,7 @@ jobs:
           pwsh -NoLogo -NoProfile -File tests/test_inbox_versions.ps1
           pwsh -NoLogo -NoProfile -File tests/test_inbox_provisioning.ps1
           pwsh -NoLogo -NoProfile -File tests/test_os_encryption.ps1
+          pwsh -NoLogo -NoProfile -File tests/test_client_policy.ps1
           git diff --check
       - name: Install pinned Packer
         run: |

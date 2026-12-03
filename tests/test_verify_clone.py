@@ -24,6 +24,7 @@ finally:
 
 def good_guest():
     return {
+        'profile_id': 'server2025',
         'image_state': 'IMAGE_STATE_COMPLETE', 'setup_in_progress': 0, 'oobe_in_progress': 0,
         'preseal_audit_passed': True, 'preseal_build': '26100.33828', 'build': '26100.33828',
         'preseal_edition': 'ServerDatacenter', 'edition': 'ServerDatacenter',
@@ -48,8 +49,25 @@ def good_guest():
     }
 
 
+def good_insider_guest():
+    guest = good_guest()
+    guest.update(profile_id='windows11-insider', edition='Professional', preseal_edition='Professional',
+                 build='29712.1013', preseal_build='29712.1013')
+    guest['seal']['audited_build'] = '29712.1013'
+    policy = {'schema_version': 1, 'tpm_present': False, 'secure_boot_enabled': True,
+              'prevent_device_encryption': 1,
+              'os_volume': {'mount_point': 'C:', 'volume_type': 'OperatingSystem',
+                            'volume_status': 'FullyDecrypted', 'encryption_percentage': 0,
+                            'protection_status': 'Off', 'lock_status': 'Unlocked',
+                            'encryption_method': 'None'}}
+    guest['preseal_client_policy'] = copy.deepcopy(policy)
+    guest['client_policy'] = copy.deepcopy(policy)
+    return guest
+
+
 class FakeAPI:
-    def __init__(self, snapshots=None, identity_change=None, lost_clone_response=False, smoke_vmid=100, occupied=False):
+    def __init__(self, snapshots=None, identity_change=None, lost_clone_response=False, smoke_vmid=100, occupied=False, master=None):
+        self.master = master or {'template': 1, 'name': 'moxpack-server2025'}
         self.calls = []
         self.identity = None
         self.identity_reads = 0
@@ -64,7 +82,7 @@ class FakeAPI:
     def __call__(self, config, method, path, body=None):
         self.calls.append((method, path, copy.deepcopy(body)))
         if path == '/nodes/pve/qemu/9200/config':
-            return {'template': 1, 'name': 'moxpack-server2025'}
+            return dict(self.master)
         if path == '/cluster/resources?type=vm':
             return [{'vmid': self.smoke_vmid, 'type': 'lxc', 'node': 'other-node'}] if self.occupied else []
         if path.endswith('/clone'):
@@ -130,6 +148,168 @@ class CloneVerificationTests(unittest.TestCase):
                          [('/nodes/pve/qemu/100?purge=1', None)])
         self.assertFalse(any('/cluster/nextid' in path for _, path, _ in remote.calls))
 
+    def test_insider_verifies_source_and_clone_hardware_and_live_policy(self):
+        remote = FakeAPI([good_insider_guest()], master={'template': 1, 'name': 'moxpack-windows11-insider'})
+        with tempfile.TemporaryDirectory() as tmp:
+            report = self.run_verify(remote, Path(tmp) / 'audit.json')
+        self.assertTrue(report['passed'])
+        self.assertTrue(report['clone_removed'])
+        self.assertEqual(report['profile_id'], 'windows11-insider')
+        self.assertEqual(report['client_hardware'], {'source_tpm_present': False, 'clone_tpm_present': False})
+        self.assertEqual(len([p for _, p, _ in remote.calls if p == '/nodes/pve/qemu/9200/config']), 2)
+
+    def test_restored_versioned_template_names_preserve_profile_checks(self):
+        cases = [
+            ({'template': 1, 'name': 'moxpack-server2025-26100.33828-node-a',
+              'tags': 'moxpack;server2025'}, good_guest()),
+            ({'template': 1, 'name': 'moxpack-windows11-insider-29712.1013-node-b'}, good_insider_guest()),
+            ({'template': 1, 'name': 'windows-template-on-node-c',
+              'tags': 'retained;moxpack;windows11-insider'}, good_insider_guest()),
+        ]
+        for master, guest in cases:
+            remote = FakeAPI([guest], master=master)
+            with self.subTest(name=master['name']), tempfile.TemporaryDirectory() as tmp:
+                report = self.run_verify(remote, Path(tmp) / 'audit.json')
+                self.assertTrue(report['passed'])
+                self.assertEqual(report['profile_id'], guest['profile_id'])
+                if guest['profile_id'] == 'windows11-insider':
+                    self.assertEqual(report['client_hardware']['clone_tpm_present'], False)
+
+    def test_conflicting_or_unknown_template_profiles_never_mutate(self):
+        identities = [
+            {'name': 'moxpack-windows11-insider-29712.1013-node-a', 'tags': 'moxpack;server2025'},
+            {'name': 'moxpack-server2025', 'tags': 'server2025;windows11-insider'},
+            {'name': 'moxpack-server2025suffix', 'tags': 'moxpack;server2025'},
+            {'name': 'moxpack-server9999', 'tags': 'moxpack;server2025'},
+            {'name': 'unknown-template', 'tags': 'moxpack;server9999'},
+            {'name': 'unknown-template', 'tags': 'server2025'},
+            {'name': 'moxpack-server2025', 'tags': ['moxpack', 'server2025']},
+        ]
+        for identity in identities:
+            remote = FakeAPI(master=dict(identity, template=1))
+            with self.subTest(identity=identity), tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError):
+                self.run_verify(remote, Path(tmp) / 'audit.json')
+            self.assertTrue(all(method == 'GET' for method, _, _ in remote.calls))
+
+    def test_restored_insider_profile_still_requires_matching_guest_and_no_tpm(self):
+        master = {'template': 1, 'name': 'moxpack-windows11-insider-29712.1013-node-b',
+                  'tags': 'moxpack;windows11-insider'}
+        remote = FakeAPI([good_guest()], master=master)
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(RuntimeError, 'profile does not match'):
+            self.run_verify(remote, Path(tmp) / 'audit.json')
+        master['tpmstate0'] = 'virtual-tpm'
+        remote = FakeAPI([good_insider_guest()], master=master)
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(RuntimeError, 'virtual TPM'):
+            self.run_verify(remote, Path(tmp) / 'audit.json')
+        self.assertTrue(all(method == 'GET' for method, _, _ in remote.calls))
+
+    def test_insider_master_with_any_tpm_device_is_rejected_before_mutation(self):
+        for value in ('local-lvm:vm-9200-disk-1,version=v2.0', '', None, False):
+            remote = FakeAPI(master={'template': 1, 'name': 'moxpack-windows11-insider', 'tpmstate0': value})
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(RuntimeError, 'virtual TPM'):
+                self.run_verify(remote, Path(tmp) / 'audit.json')
+            self.assertTrue(all(method == 'GET' for method, _, _ in remote.calls))
+
+    def test_insider_clone_tpm_is_rejected_before_boot_or_final_acceptance(self):
+        for changed_at in (1, 2):
+            def change(identity, reads):
+                if reads >= changed_at:
+                    identity['tpmstate0'] = 'local-lvm:vm-100-disk-1,version=v2.0'
+            remote = FakeAPI([good_insider_guest()], identity_change=change,
+                             master={'template': 1, 'name': 'moxpack-windows11-insider'})
+            with self.subTest(changed_at=changed_at), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'audit.json'
+                with self.assertRaisesRegex(RuntimeError, 'virtual TPM'):
+                    self.run_verify(remote, path)
+                self.assertTrue(json.loads(path.read_text())['clone_removed'])
+                self.assertFalse(json.loads(path.read_text())['passed'])
+            if changed_at == 1:
+                self.assertFalse(any(p.endswith('/status/start') for _, p, _ in remote.calls))
+
+    def test_insider_source_tpm_added_during_clone_cannot_pass(self):
+        class ChangedMasterAPI(FakeAPI):
+            def __call__(self, config, method, path, body=None):
+                result = super().__call__(config, method, path, body)
+                if path == '/nodes/pve/qemu/9200/config' and self.executions:
+                    result['tpmstate0'] = 'new-tpm'
+                return result
+        remote = ChangedMasterAPI([good_insider_guest()], master={'template': 1, 'name': 'moxpack-windows11-insider'})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'audit.json'
+            with self.assertRaisesRegex(RuntimeError, 'virtual TPM'):
+                self.run_verify(remote, path)
+            self.assertTrue(json.loads(path.read_text())['clone_removed'])
+
+    def test_insider_profile_cannot_skip_client_checks(self):
+        for profile in (None, '', 'server2025', 'windows11', 'Windows11-Insider'):
+            guest = good_guest()
+            guest['profile_id'] = profile
+            remote = FakeAPI([guest], master={'template': 1, 'name': 'moxpack-windows11-insider'})
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'audit.json'
+                with self.assertRaisesRegex(RuntimeError, 'profile does not match'):
+                    self.run_verify(remote, path)
+                self.assertTrue(json.loads(path.read_text())['clone_removed'])
+
+    def test_insider_each_client_policy_field_fails_closed(self):
+        mutations = [('schema_version', True), ('schema_version', 2),
+                     ('tpm_present', True), ('tpm_present', 0), ('tpm_present', None),
+                     ('secure_boot_enabled', False), ('secure_boot_enabled', 1),
+                     ('prevent_device_encryption', 0), ('prevent_device_encryption', True),
+                     ('prevent_device_encryption', '1'), ('os_volume', None),
+                     ('os_volume.mount_point', 'D:'), ('os_volume.volume_type', 'Data'),
+                     ('os_volume.volume_status', 'FullyEncrypted'),
+                     ('os_volume.encryption_percentage', 1), ('os_volume.encryption_percentage', False),
+                     ('os_volume.protection_status', 'On'), ('os_volume.lock_status', 'Locked'),
+                     ('os_volume.encryption_method', 'XtsAes128')]
+        for field, value in mutations:
+            guest = good_insider_guest()
+            target = guest['client_policy']
+            parts = field.split('.')
+            for part in parts[:-1]:
+                target = target[part]
+            target[parts[-1]] = value
+            with self.subTest(field=field, value=value), self.assertRaises(RuntimeError):
+                clone.validate_guest(guest, expected_profile='windows11-insider')
+        for missing in ('client_policy', 'preseal_client_policy'):
+            guest = good_insider_guest()
+            del guest[missing]
+            with self.subTest(missing=missing), self.assertRaises(RuntimeError):
+                clone.validate_guest(guest, expected_profile='windows11-insider')
+        for missing in good_insider_guest()['client_policy']:
+            guest = good_insider_guest()
+            del guest['client_policy'][missing]
+            with self.subTest(missing=missing), self.assertRaises(RuntimeError):
+                clone.validate_guest(guest, expected_profile='windows11-insider')
+
+    def test_insider_source_policy_cannot_be_repaired_only_after_audit(self):
+        for field, value in [('tpm_present', True), ('secure_boot_enabled', False),
+                             ('prevent_device_encryption', 0)]:
+            guest = good_insider_guest()
+            guest['preseal_client_policy'][field] = value
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                clone.validate_guest(guest, expected_profile='windows11-insider')
+
+    def test_insider_can_decrypt_during_seal_but_clone_must_be_decrypted(self):
+        guest = good_insider_guest()
+        guest['preseal_client_policy']['os_volume'].update(volume_status='FullyEncrypted',
+            encryption_percentage=100, encryption_method='XtsAes128')
+        clone.validate_guest(guest, expected_profile='windows11-insider')
+        guest['client_policy'] = copy.deepcopy(guest['preseal_client_policy'])
+        with self.assertRaises(RuntimeError):
+            clone.validate_guest(guest, expected_profile='windows11-insider')
+
+    def test_server_profiles_remain_independent_of_insider_policy(self):
+        for profile in ('server2012r2', 'server2016', 'server2019', 'server2022', 'server2025'):
+            guest = good_guest()
+            guest['profile_id'] = profile
+            remote = FakeAPI([guest], master={'template': 1, 'name': 'moxpack-' + profile, 'tpmstate0': 'server-device'})
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:
+                self.assertTrue(self.run_verify(remote, Path(tmp) / 'audit.json')['passed'])
+            guest.pop('profile_id')
+            with self.assertRaisesRegex(RuntimeError, 'profile does not match'):
+                clone.validate_guest(guest, expected_profile=profile)
+
     def test_each_required_guest_proof_fails_closed(self):
         mutations = [
             ('seal.passed', False), ('seal.sysprep_exit_code', 1), ('seal.image_state', 'IMAGE_STATE_COMPLETE'),
@@ -158,7 +338,7 @@ class CloneVerificationTests(unittest.TestCase):
             ('seal.build_management', None), ('build_management', None),
             ('seal.build_management', 'invalid'), ('build_management', 'invalid'),
         ]
-        clone.validate_guest(good_guest())
+        clone.validate_guest(good_guest(), expected_profile='server2025')
         for field, value in mutations:
             guest = good_guest()
             target = guest
@@ -167,7 +347,7 @@ class CloneVerificationTests(unittest.TestCase):
                 target = target[part]
             target[parts[-1]] = value
             with self.subTest(field=field), self.assertRaises(RuntimeError):
-                clone.validate_guest(guest)
+                clone.validate_guest(guest, expected_profile='server2025')
 
     def test_old_seed_or_missing_cleanup_evidence_cannot_pass(self):
         for field in ('build_management', 'certificate_present', 'https_listener_present',
@@ -178,7 +358,7 @@ class CloneVerificationTests(unittest.TestCase):
             else:
                 del guest['build_management'][field]
             with self.subTest(missing=field), self.assertRaises(RuntimeError):
-                clone.validate_guest(guest)
+                clone.validate_guest(guest, expected_profile='server2025')
 
     def test_waits_for_oobe_and_delayed_first_boot_cleanup(self):
         pending = good_guest()
@@ -205,7 +385,7 @@ class CloneVerificationTests(unittest.TestCase):
         self.assertEqual(remote.executions, 3)
         self.assertEqual(len([p for _, p, _ in remote.calls if p.endswith('/status/reboot')]), 1)
         with self.assertRaises(RuntimeError):
-            clone.validate_guest(before)
+            clone.validate_guest(before, expected_profile='server2025')
 
     def test_first_boot_reboot_never_hides_other_audit_failures(self):
         for field, value in [('edition', 'ServerDatacenterEval'), ('build', '26100.1'),

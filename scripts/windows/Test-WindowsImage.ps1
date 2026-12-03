@@ -38,6 +38,16 @@ foreach ($kb in @($manifest.required_kbs)) {
 }
 $agent = Get-Service -Name 'QEMU-GA' -ErrorAction SilentlyContinue
 if (-not $agent -or $agent.Status -ne 'Running') { $failures.Add('QEMU guest agent is not running') }
+$clientPolicy = $null
+if ($ProfileId -eq 'windows11-insider') {
+    try {
+        . (Join-Path $PSScriptRoot 'ClientPolicy.ps1')
+        $clientPolicy = Get-MoxpackClientPolicy
+        Assert-MoxpackClientPolicy -Policy $clientPolicy
+    } catch {
+        $failures.Add('Insider template policy verification failed: ' + $_.Exception.Message)
+    }
+}
 $provisionedApps = @()
 $inboxAppVersions = @()
 $inboxManifestPath = Join-Path $MoxpackRoot 'patches\inbox-apps.json'
@@ -91,6 +101,7 @@ $audit = @{
     os=@{caption=$osInfo.Caption; edition=$edition; version=$osInfo.Version; build=$actualBuild; architecture=$osInfo.OSArchitecture; installation_type=$version.InstallationType; machine_sid=(Get-MoxpackMachineSid)};
     regional=@{timezone=$timezoneValue; keyboard=$tips; system_locale=(Get-WinSystemLocale).Name; culture=(Get-Culture).Name};
     licensing=$licenses; installed_kbs=$kbs; enabled_features=$features; pending_reboot=$pendingReboot; provisioned_apps=$provisionedApps; inbox_app_versions=$inboxAppVersions;
+    client_policy=$clientPolicy;
     windows_update=@{scan_succeeded=$searchSucceeded; missing=$missing; excluded=$excluded; cutoff=$manifest.windows_update_cutoff};
     kernel=@{version=$kernel.VersionInfo.FileVersion; sha256=(Get-FileHash $kernel.FullName -Algorithm SHA256).Hash.ToLowerInvariant()};
     package_manifest_sha256=(Get-FileHash $ManifestPath -Algorithm SHA256).Hash.ToLowerInvariant();

@@ -224,7 +224,19 @@ For build 29712.1013, this is 58 apps/frameworks, 2,757 payloads, approximately
 1.99 GB, and 50 signed offline app licenses. The composition is derived afresh
 from each locked release rather than maintaining a handpicked app list.
 
-## Windows 11 sealing
+## Windows 11 template defaults and sealing
+
+The Insider profile creates no virtual TPM. Its unattended Windows PE command
+sets only `LabConfig\BypassTPMCheck=1`; CPU, RAM, storage, and Secure Boot checks
+are unchanged. UEFI Secure Boot remains enabled and is checked inside Windows.
+The initial and final answer files set Microsoft's
+[PreventDeviceEncryption](https://learn.microsoft.com/en-us/windows-hardware/customize/desktop/unattend/microsoft-windows-securestartup-filterdriver-preventdeviceencryption)
+setting. Bootstrap also writes and verifies the persistent DWORD
+`HKLM\SYSTEM\CurrentControlSet\Control\BitLocker\PreventDeviceEncryption=1`.
+This opts out of automatic device encryption while leaving BitLocker available
+for an administrator to enable deliberately. Final audit and clone verification
+require the expected TPM/Secure Boot/automatic-encryption state; the clone must
+also have a fully decrypted OS volume with protection off.
 
 Windows 11 can automatically prepare BitLocker encryption even while protection
 is suspended. Sysprep rejects an encrypted OS volume. Immediately before sealing,
@@ -233,9 +245,9 @@ the client profile uses Microsoft's supported
 on the verified Windows volume, waits up to 30 minutes, and requires
 `FullyDecrypted`, zero percent encrypted, and protection `Off`. The before/after
 states are recorded in `encryption-preparation.json` and the seal receipt, with
-another check immediately before Sysprep. Data volumes and persistent encryption
-policies are untouched; deployed clones retain normal Windows encryption
-eligibility. The separate Sysprep exit-code and generalized-image-state gates
+another check immediately before Sysprep. This fallback touches only the verified
+OS volume; the automatic-encryption opt-out is configured separately as described
+above. The separate Sysprep exit-code and generalized-image-state gates
 remain mandatory, since a provider failure can occur despite exit code zero.
 
 ## Existing ISO override

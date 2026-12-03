@@ -13,6 +13,9 @@ import urllib.error
 
 from build import api_request as request, private_json, reserved_vmids, STATE
 
+SUPPORTED_PROFILES = {'server2012r2', 'server2016', 'server2019', 'server2022',
+                      'server2025', 'windows11-insider'}
+
 
 # QGA runs this as SYSTEM, so inspect the logon desktop's keyboard rather than
 # mistaking SYSTEM's current-user language settings for Administrator's settings.
@@ -31,6 +34,8 @@ if (Test-Path -LiteralPath $firstBootPath) {
     $firstBoot = Get-Content -LiteralPath $firstBootPath -Raw | ConvertFrom-Json
 }
 $result = @{
+    profile_id = $audit.profile_id
+    preseal_client_policy = $audit.client_policy
     image_state = $imageState
     setup_in_progress = $setup.SystemSetupInProgress
     oobe_in_progress = $setup.OOBEInProgress
@@ -43,6 +48,11 @@ $result = @{
     first_boot = $firstBoot
 }
 if ($imageState -eq 'IMAGE_STATE_COMPLETE' -and -not $setup.SystemSetupInProgress -and -not $setup.OOBEInProgress -and $firstBoot.passed) {
+    if ($audit.profile_id -eq 'windows11-insider') {
+        . 'C:\ProgramData\Moxpack\scripts\ClientPolicy.ps1'
+        $result.client_policy = Get-MoxpackClientPolicy
+        Assert-MoxpackClientPolicy -Policy $result.client_policy -RequireDecrypted
+    }
     $keyboard = Get-Item 'Registry::HKEY_USERS\.DEFAULT\Keyboard Layout\Preload'
     $admin = @(Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True' | Where-Object { $_.SID -match '^S-1-5-21-\d+-\d+-\d+-500$' })
     $result.edition = (Get-WindowsEdition -Online).Edition
@@ -201,8 +211,66 @@ def file_rename_reboot_evidence(guest):
             valid_boot_time(guest.get('boot_time')))
 
 
-def validate_guest(guest, *, allow_pending_file_rename=False):
+def validate_client_policy(policy, *, require_decrypted=True):
+    """Require measured Insider policy, including the decrypted operating volume."""
+    if not isinstance(policy, dict) or not isinstance(policy.get('os_volume'), dict):
+        raise RuntimeError('Post-Sysprep verification failed: missing Insider client policy evidence')
+    volume = policy['os_volume']
+    checks = [
+        (type(policy.get('schema_version')) is int and policy['schema_version'] == 1, 'invalid client policy schema'),
+        (policy.get('tpm_present') is False, 'a TPM is present or TPM evidence is missing'),
+        (policy.get('secure_boot_enabled') is True, 'Secure Boot is disabled or its evidence is missing'),
+        (type(policy.get('prevent_device_encryption')) is int and policy['prevent_device_encryption'] == 1, 'automatic device encryption is not disabled'),
+        (volume.get('mount_point') == 'C:' and volume.get('volume_type') == 'OperatingSystem', 'encryption evidence is not for the operating-system volume'),
+        (volume.get('lock_status') == 'Unlocked', 'operating-system volume is locked'),
+        (volume.get('volume_status') in ('FullyDecrypted', 'FullyEncrypted', 'EncryptionInProgress', 'DecryptionInProgress', 'EncryptionPaused', 'DecryptionPaused') and type(volume.get('encryption_percentage')) is int and 0 <= volume['encryption_percentage'] <= 100 and volume.get('protection_status') in ('On', 'Off') and isinstance(volume.get('encryption_method'), str), 'invalid operating-system encryption evidence'),
+    ]
+    if require_decrypted:
+        checks.extend([
+            (volume.get('volume_status') == 'FullyDecrypted' and volume.get('encryption_percentage') == 0, 'operating-system volume is not fully decrypted'),
+            (volume.get('protection_status') == 'Off' and volume.get('encryption_method') == 'None', 'unexpected operating-system encryption state'),
+        ])
+    failures = [message for passed, message in checks if not passed]
+    if failures:
+        raise RuntimeError('Post-Sysprep verification failed: ' + '; '.join(failures))
+
+
+def require_client_hardware(identity, label):
+    # Presence of even an empty key is invalid; Proxmox must omit this device.
+    if 'tpmstate0' in identity:
+        raise RuntimeError('Insider ' + label + ' has a virtual TPM; the requested profile requires no TPM')
+
+
+def template_profile(identity):
+    """Resolve one profile from a master or its renamed, tagged restore."""
+    name = identity.get('name')
+    raw_tags = identity.get('tags', '')
+    if not identity.get('template') or not isinstance(name, str) or not isinstance(raw_tags, str):
+        raise ValueError('Refusing to clone a non-Moxpack template')
+    tags = set(raw_tags.split(';')) - {''}
+    named = {profile for profile in SUPPORTED_PROFILES
+             if name == 'moxpack-' + profile or name.startswith('moxpack-' + profile + '-')}
+    tagged = tags & SUPPORTED_PROFILES
+    # Backup/restore preserves tags. A human-friendly renamed template can use
+    # those tags, while the documented PROFILE-BUILD-NODE name also stands alone.
+    # An unrecognized Moxpack-prefixed name must not contradict the profile tags.
+    if ((name.startswith('moxpack-') and not named) or
+            (not named and not ('moxpack' in tags and tagged)) or
+            len(named | tagged) != 1):
+        raise ValueError('Moxpack template has an unknown or conflicting profile identity')
+    return next(iter(named | tagged))
+
+
+def validate_guest(guest, *, expected_profile, allow_pending_file_rename=False):
     """Fail closed when any required evidence is absent or contradictory."""
+    if expected_profile not in SUPPORTED_PROFILES or guest.get('profile_id') != expected_profile:
+        raise RuntimeError('Post-Sysprep verification failed: guest profile does not match the source template')
+    if expected_profile == 'windows11-insider':
+        # The seal may decrypt the OS volume after the source audit. Its TPM,
+        # Secure Boot, and persistent Auto-DE policy must already be correct;
+        # the actual clone must independently prove complete decryption.
+        validate_client_policy(guest.get('preseal_client_policy'), require_decrypted=False)
+        validate_client_policy(guest.get('client_policy'))
     seal = guest.get('seal') or {}
     first_boot = guest.get('first_boot') or {}
     if not isinstance(seal, dict) or not isinstance(first_boot, dict):
@@ -260,8 +328,9 @@ def verify(config, template, output, timeout=2700):
         raise ValueError('smoke_vmid must not refer to the source template')
     base = '/nodes/' + node + '/qemu/'
     master = request(config, 'GET', base + str(template) + '/config')
-    if not master.get('template') or not master.get('name', '').startswith('moxpack-'):
-        raise ValueError('Refusing to clone a non-Moxpack template')
+    profile = template_profile(master)
+    if profile == 'windows11-insider':
+        require_client_hardware(master, 'source template')
     resources = request(config, 'GET', '/cluster/resources?type=vm')
     if any(int(resource['vmid']) == vmid for resource in resources):
         raise RuntimeError('Reserved smoke-clone VMID ' + str(vmid) + ' is occupied; existing VMs are never reused or overwritten')
@@ -271,7 +340,7 @@ def verify(config, template, output, timeout=2700):
     prefix = base + str(vmid)
     attempted = False
     result = {'template_vmid': template, 'clone_vmid': vmid, 'clone_name': name,
-              'clone_description': description, 'node': node, 'passed': False}
+              'clone_description': description, 'node': node, 'profile_id': profile, 'passed': False}
     try:
         # A lost HTTP response can still leave a clone. Its unguessable identity
         # allows conservative cleanup even when creation's outcome is ambiguous.
@@ -281,7 +350,9 @@ def verify(config, template, output, timeout=2700):
             'pool': config.get('proxmox_pool') or 'moxpack',
         })
         wait_task(config, node, upid)
-        require_identity(config, prefix, name, description)
+        clone_identity = require_identity(config, prefix, name, description)
+        if profile == 'windows11-insider':
+            require_client_hardware(clone_identity, 'clone')
         wait_task(config, node, request(config, 'POST', prefix + '/status/start', {}))
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -317,7 +388,7 @@ def verify(config, template, output, timeout=2700):
                     # Specialize can queue inbox driver replacements after the
                     # pristine source audit. Require every other proof before
                     # allowing one ordinary reboot of this disposable clone.
-                    validate_guest(guest, allow_pending_file_rename=True)
+                    validate_guest(guest, expected_profile=profile, allow_pending_file_rename=True)
                     require_identity(config, prefix, name, description)
                     if time.monotonic() >= deadline:
                         raise TimeoutError('No time remains for first-boot driver servicing')
@@ -326,7 +397,14 @@ def verify(config, template, output, timeout=2700):
                     upid = request(config, 'POST', prefix + '/status/reboot', {'timeout': 180})
                     wait_task(config, node, upid, timeout=min(300, max(0, deadline - time.monotonic())))
                     continue
-                validate_guest(guest)
+                validate_guest(guest, expected_profile=profile)
+                if profile == 'windows11-insider':
+                    require_client_hardware(require_identity(config, prefix, name, description), 'clone')
+                    current_master = request(config, 'GET', base + str(template) + '/config')
+                    if current_master.get('name') != master['name'] or template_profile(current_master) != profile:
+                        raise RuntimeError('Insider source template identity changed during clone verification')
+                    require_client_hardware(current_master, 'source template')
+                    result['client_hardware'] = {'source_tpm_present': False, 'clone_tpm_present': False}
                 result['passed'] = True
                 return result
             time.sleep(10)

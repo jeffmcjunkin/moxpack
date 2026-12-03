@@ -1,5 +1,6 @@
 """Verify supported client OOBE account creation without persistent autologon."""
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -13,6 +14,30 @@ NS = {'u': render.NS}
 
 
 class UnattendTests(unittest.TestCase):
+    def test_insider_defaults_only_exempt_tpm_and_prevent_auto_encryption(self):
+        profile = json.loads((ROOT / 'profiles/windows11-insider.json').read_text())
+        self.assertIs(profile['tpm'], False)
+        self.assertIs(profile['secure_boot'], True)
+        self.assertEqual(profile['bios'], 'ovmf')
+        for profile_id in render.PROFILE_DRIVERS:
+            with self.subTest(profile=profile_id), tempfile.TemporaryDirectory() as tmp:
+                render.render_unattend({'id':profile_id}, 'Windows fixture', '', 'PrivatePassword123!', tmp)
+                initial = ET.parse(Path(tmp) / 'Autounattend.xml')
+                final = ET.parse(Path(tmp) / 'final-unattend.xml')
+                setup = initial.find(".//u:settings[@pass='windowsPE']/u:component[@name='Microsoft-Windows-Setup']", NS)
+                paths = [p.text for p in setup.findall('u:RunSynchronous/u:RunSynchronousCommand/u:Path', NS)]
+                configuration = json.loads((Path(tmp) / 'bootstrap.json').read_text())
+                if profile_id == 'windows11-insider':
+                    self.assertEqual(paths, [r'reg.exe add HKLM\SYSTEM\Setup\LabConfig /v BypassTPMCheck /t REG_DWORD /d 1 /f'])
+                    self.assertEqual(initial.find(".//u:settings[@pass='offlineServicing']/u:component[@name='Microsoft-Windows-SecureStartup-FilterDriver']/u:PreventDeviceEncryption", NS).text, 'true')
+                    self.assertEqual(final.find(".//u:settings[@pass='specialize']/u:component[@name='Microsoft-Windows-SecureStartup-FilterDriver']/u:PreventDeviceEncryption", NS).text, 'true')
+                    self.assertEqual(configuration['client_policy'], {'virtual_tpm':False,'bypass_tpm_check':True,'prevent_device_encryption':True,'secure_boot':True})
+                else:
+                    self.assertEqual(paths, [])
+                    self.assertEqual(initial.findall('.//u:PreventDeviceEncryption', NS), [])
+                    self.assertEqual(final.findall('.//u:PreventDeviceEncryption', NS), [])
+                    self.assertNotIn('client_policy', configuration)
+
     def test_initial_launcher_fits_runonce_after_xml_decoding(self):
         for profile in render.PROFILE_DRIVERS:
             with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:
