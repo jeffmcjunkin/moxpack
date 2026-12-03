@@ -115,6 +115,8 @@ class BuildTests(unittest.TestCase):
             self.assertNotIn(password,(run/'input-manifest.json').read_text())
             self.assertEqual(values['expected_build'],'26100.33828')
             self.assertTrue((run/'seed/scripts/Test-WindowsImage.ps1').is_file())
+            self.assertTrue((run/'seed/Moxpack.cmd').is_file())
+            self.assertTrue((run/'seed/scripts/Start-Bootstrap.ps1').is_file())
             self.assertEqual((run/'seed/Autounattend.xml').stat().st_mode & 0o777,0o600)
 
     def test_server_inbox_supplement_cannot_replace_newer_catalog_patch_bundle(self):
@@ -214,6 +216,29 @@ class BuildTests(unittest.TestCase):
                 self.assertIn('9206',error.getvalue())
                 if reason=='permissions':
                     self.assertIn('/vms/9205: VM.Allocate, VM.Config.Options',error.getvalue())
+
+    def test_preflight_allows_reusing_deleted_smoke_id_through_its_pool(self):
+        def reused_smoke(config, path):
+            if path == '/cluster/resources?type=vm':
+                return []
+            target = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)['path'][0]
+            if target == '/vms/9205':
+                return {target:{'VM.Allocate':0, 'VM.Config.Options':0}}
+            if target == '/pool/build-images':
+                return {target:{'VM.Allocate':0}}
+            return {}
+        with patch.object(build,'api_get',side_effect=reused_smoke) as api:
+            build.preflight_build({'proxmox_pool':'build-images'},['windows11-insider'])
+        self.assertIn('build-images', urllib.parse.unquote(api.call_args.args[1]))
+
+    def test_smoke_pool_allocation_does_not_replace_master_configuration_grants(self):
+        def pool_only(config, path):
+            if path == '/cluster/resources?type=vm':
+                return []
+            target = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)['path'][0]
+            return {target:{'VM.Allocate':1}} if target.startswith('/pool/') else {}
+        with patch.object(build,'api_get',side_effect=pool_only), self.assertRaisesRegex(ValueError, '/vms/9205: VM.Allocate, VM.Config.Options'):
+            build.preflight_build({},['windows11-insider'])
 
     def test_init_uses_the_configured_packer_binary(self):
         with tempfile.TemporaryDirectory() as directory:

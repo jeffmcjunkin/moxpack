@@ -39,6 +39,15 @@ The helper does not grant `Administrator`, `PVEAdmin`, or a role on the whole `/
 
 Proxmox checks configuration privileges such as `VM.Config.Options` during VM creation, before the new ID has pool membership. Its [permission-check implementation](https://github.com/proxmox/pve-access-control/blob/master/src/PVE/RPCEnvironment.pm) can authorize an explicitly supplied pool or fall back to the exact VMID path. The seven explicit grants make this initial permission check independent of pool handling and also cover the reserved verification clone. Both the user and its privilege-separated token need these scopes. Changing either VMID setting later requires corresponding ACL changes; choosing another unused ID alone is insufficient.
 
+Deleting a VM also removes its exact `/vms/<id>` ACLs. The disposable verification clone remains reusable because Proxmox's clone API accepts `VM.Allocate` on the explicitly supplied pool; preflight checks that fallback after the first clone is deleted. If you delete a template or failed build to rebuild the same ID, restore its exact grants first, using your configured account, token identifier and template ID:
+
+```bash
+pveum acl modify /vms/10000 --users moxpack-builder@pve --roles PVEVMAdmin
+pveum acl modify /vms/10000 --tokens 'moxpack-builder@pve!builder' --roles PVEVMAdmin
+```
+
+Run these administrative commands on a Proxmox node only for the dedicated build ID. The build token cannot broaden its own permissions.
+
 ## Private output
 
 - `.state/config.json` contains the settings expected by `tools/build.py` and points to the token file.

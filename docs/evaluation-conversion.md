@@ -82,3 +82,19 @@ Windows or supply a license entitlement. Conversion and activation are separate.
 No activation command, public KMS service or activation bypass is used. The
 normal image audit records the actual licensing status independently of the
 non-evaluation edition check.
+
+An acquisition on 2026-12-03 produced these complete-file receipts from the
+official sources above. All three ISOs passed repeated hash reads and WIM
+resource verification. These are observed hashes, not a claim that Microsoft
+published an independent checksum list.
+
+| Profile | Selected WIM image (index 2) | WIM build | Bytes | Computed SHA256 |
+| --- | --- | --- | ---: | --- |
+| `server2012r2` | `Windows Server 2012 R2 SERVERSTANDARD` | `9600.17031` | 4,542,291,968 | `6612b5b1f53e845aacdf96e974bb119a3d9b4dcb5b82e65804ab7e534dc7b4d5` |
+| `server2016` | `Windows Server 2016 SERVERSTANDARD` | `14393.0` | 6,972,221,440 | `1ce702a578a3cb1ac3d14873980838590f06d5b7101c5daaccbac9d73f1fb50f` |
+| `server2019` | `Windows Server 2019 SERVERSTANDARD` | `17763.3650` | 5,652,088,832 | `6dae072e7f78f4ccab74a45341de0d6e2d45c39be25f1f5920a2ab4f51d7bcbb` |
+
+The selected images are all `ServerStandardEval`, Desktop, x64, and en-US.
+The Server 2012 R2 image contains the KB2919355 servicing-package manifests.
+The build still checks the installed prerequisite and the final non-evaluation,
+patched guest independently.

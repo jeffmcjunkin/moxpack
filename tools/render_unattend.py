@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Render escaped, private Windows installation and Sysprep answer files."""
 import argparse
-import base64
 import json
 import os
 from pathlib import Path
@@ -18,6 +17,16 @@ PROFILE_DRIVERS = {
     'server2019': '2k19', 'server2022': '2k22',
     'server2025': '2k25', 'windows11-insider': 'w11',
 }
+# Older Windows persists FirstLogonCommands in RunOnce, whose command data is
+# limited to 260 characters even though the Unattend field permits 1024.
+# Keep discovery bounded and log even when the seed has not mounted yet.
+BOOTSTRAP_COMMAND = (
+    'cmd.exe /d /c "(for /l %r in (1,1,60) do @(echo Scanning&'
+    'for %d in (D E F G H I J K L M N O P Q R S T U V W X Y Z) do '
+    '@if exist %d:\\Moxpack.cmd (call %d:\\Moxpack.cmd&exit /b)&'
+    'timeout /t 2 /nobreak>nul)&exit /b 1)>C:\\Windows\\Temp\\Moxpack-launch.log 2>&1"'
+)
+assert len(BOOTSTRAP_COMMAND) <= 260
 
 
 def element(parent, tag, value=None, **attributes):
@@ -79,19 +88,11 @@ def shell_settings(settings, password, *, computer_name=None, initial=False, tem
         element(logon, 'Username', 'Administrator')
         element(logon, 'Enabled', 'true')
         element(logon, 'LogonCount', '1')
-        script = (
-            "$ErrorActionPreference='Stop';"
-            "$media=@(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=5' | "
-            "Where-Object {$_.VolumeName -eq 'MOXPACK'});"
-            "if($media.Count -ne 1){throw 'Moxpack seed ISO missing or ambiguous'};"
-            "& ($media[0].DeviceID+'\\Bootstrap.ps1')"
-        )
-        encoded = base64.b64encode(script.encode('utf-16le')).decode('ascii')
         first = element(obj, 'FirstLogonCommands')
         command = element(first, 'SynchronousCommand', **{'{%s}action' % WCM: 'add'})
         element(command, 'Order', '1')
         element(command, 'Description', 'Initialize Moxpack build environment')
-        element(command, 'CommandLine', 'powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + encoded)
+        element(command, 'CommandLine', BOOTSTRAP_COMMAND)
         element(command, 'RequiresUserInput', 'false')
     return obj
 

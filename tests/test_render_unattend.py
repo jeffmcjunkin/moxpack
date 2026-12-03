@@ -13,6 +13,20 @@ NS = {'u': render.NS}
 
 
 class UnattendTests(unittest.TestCase):
+    def test_initial_launcher_fits_runonce_after_xml_decoding(self):
+        for profile in render.PROFILE_DRIVERS:
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:
+                render.render_unattend({'id':profile}, 'Windows fixture', '', 'PrivatePassword123!', tmp)
+                initial=ET.parse(Path(tmp)/'Autounattend.xml')
+                commands=initial.findall('.//u:FirstLogonCommands/u:SynchronousCommand/u:CommandLine',NS)
+                self.assertEqual(len(commands),1)
+                command=commands[0].text
+                self.assertLessEqual(len(command),260)
+                self.assertIn('Moxpack.cmd',command)
+                self.assertIn('Moxpack-launch.log',command)
+                self.assertIn('(1,1,60)',command)
+                self.assertNotIn('EncodedCommand',command)
+
     def test_only_client_final_answer_creates_marked_temporary_account(self):
         for profile in render.PROFILE_DRIVERS:
             with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:

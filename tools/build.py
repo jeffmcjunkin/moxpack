@@ -89,11 +89,21 @@ def preflight_build(config, targets):
             privileges = {}
         # The API values are propagation flags: a present privilege with value0
         # is valid at this exact path. Check names, not boolean values.
-        absent = [permission for permission in ('VM.Allocate', 'VM.Config.Options') if permission not in privileges]
+        required = ('VM.Allocate',) if vmid == smoke else ('VM.Allocate', 'VM.Config.Options')
+        absent = [permission for permission in required if permission not in privileges]
+        if absent and vmid == smoke:
+            # Deleting a VM removes its exact-path ACLs. Clone creation accepts
+            # VM.Allocate on the explicitly supplied pool, so the reusable smoke
+            # ID remains usable after its first successful cleanup.
+            pool_path = '/pool/' + (config.get('proxmox_pool') or 'moxpack')
+            pool_response = api_get(config, '/access/permissions?' + urllib.parse.urlencode({'path':pool_path}))
+            pool_privileges = pool_response.get(pool_path, {}) if isinstance(pool_response, dict) else {}
+            if isinstance(pool_privileges, dict) and 'VM.Allocate' in pool_privileges:
+                absent = []
         if absent:
             missing.append(path + ': ' + ', '.join(absent))
     if missing:
-        raise ValueError('API token lacks preallocation permissions (' + '; '.join(missing) + '). Grant the VM role at these exact reserved VM-ID paths for both the user and its privilege-separated token; pool membership alone is insufficient before VM creation.')
+        raise ValueError('API token lacks preallocation permissions (' + '; '.join(missing) + '). Grant the VM role at these exact reserved template VM-ID paths for both the user and its privilege-separated token; the smoke clone also accepts VM.Allocate on its configured pool. Deleting a VM removes its exact-path ACLs, so restore template grants before rebuilding a deleted ID.')
     return masters, smoke
 
 
@@ -270,6 +280,7 @@ def prepare(profile_id, config, run_dir, password=None):
     initial_key = '' if conversion else media.get('product_key', profile['product_key'])
     renderer.render_unattend(dict(profile, virtio_folder=profile['driver_os']), image_name, initial_key, password, seed_dir)
     shutil.copy2(ROOT / 'windows/seed/Bootstrap.ps1', seed_dir)
+    shutil.copy2(ROOT / 'windows/seed/Moxpack.cmd', seed_dir)
     shutil.copytree(ROOT / 'scripts/windows', seed_dir / 'scripts')
     shutil.copytree(patch_dir, seed_dir / 'patches')
     if profile_id == 'windows11-insider':
