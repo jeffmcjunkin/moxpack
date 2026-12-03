@@ -68,7 +68,9 @@ profile. Keep private key paths accessible from the machine running `build.py`.
 During the unattended installation, evaluation media installs without a
 non-evaluation setup key. The initialization script then queries DISM's current
 edition and allowed target editions. Only an advertised `ServerStandard` target
-can be selected; conversion on a domain controller is rejected. It calls
+can be selected; conversion on a domain controller is rejected. The script first
+uses DISM `/GetEula` to export and hash the target edition's license terms. If
+that fails, it stops before any product-key mutation. It then calls
 `DISM /Online /Set-Edition:ServerStandard /ProductKey:<private-key> /AcceptEula
 /NoRestart`, records the result without the key, removes the temporary guest key
 file and lets Packer reboot. Its private DISM diagnostic logs redact the exact

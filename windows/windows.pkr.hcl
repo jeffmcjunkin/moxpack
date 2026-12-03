@@ -110,6 +110,10 @@ source "proxmox-iso" "windows" {
 build {
   sources = ["source.proxmox-iso.windows"]
 
+  # Finish driver/MSI servicing before DISM changes the installed edition.
+  provisioner "windows-restart" {
+    restart_timeout = "30m"
+  }
   provisioner "powershell" {
     elevated_user     = "Administrator"
     elevated_password = var.vm_password

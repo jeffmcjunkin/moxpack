@@ -54,6 +54,21 @@ if ($imageState -eq 'IMAGE_STATE_COMPLETE' -and -not $setup.SystemSetupInProgres
     $result.keyboard = $keyboard.GetValue('1')
     $result.keyboard_layouts = @($keyboard.GetValueNames() | ForEach-Object { $keyboard.GetValue($_) })
     $result.autologon = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon').AutoAdminLogon
+    $result.build_management = $null
+    $thumbprint = [string]$seal.build_management.certificate_thumbprint
+    if ($thumbprint -match '^[A-Fa-f0-9]{40}$') {
+        $bindings = @(Get-ChildItem 'WSMan:\Localhost\Listener' | Where-Object {
+            $_.Keys -contains 'Transport=HTTPS' -and
+            [string](Get-Item -Path ($_.PSPath + '\CertificateThumbprint')).Value -eq $thumbprint
+        })
+        $result.build_management = @{
+            certificate_thumbprint = $thumbprint
+            certificate_present = (Test-Path -LiteralPath ('Cert:\LocalMachine\My\' + $thumbprint))
+            https_listener_present = ($bindings.Count -ne 0)
+            firewall_rule_present = (@(Get-NetFirewallRule -Name 'Moxpack-WinRM-HTTPS' -ErrorAction SilentlyContinue).Count -ne 0)
+            basic_authentication = [bool]::Parse([string](Get-Item 'WSMan:\Localhost\Service\Auth\Basic').Value)
+        }
+    }
     $result.secret_files_present = @(@(
         (Join-Path $MoxpackRoot 'final-unattend.xml'),
         (Join-Path $MoxpackRoot 'scripts\edition-product-key.txt'),
@@ -127,6 +142,11 @@ def validate_guest(guest):
     first_boot = guest.get('first_boot') or {}
     if not isinstance(seal, dict) or not isinstance(first_boot, dict):
         raise RuntimeError('Post-Sysprep verification failed: invalid seal or first-boot record')
+    sealed_management = seal.get('build_management') or {}
+    management = guest.get('build_management') or {}
+    if not isinstance(sealed_management, dict) or not isinstance(management, dict):
+        raise RuntimeError('Post-Sysprep verification failed: invalid build-management cleanup evidence')
+    thumbprint = sealed_management.get('certificate_thumbprint')
     sid = guest.get('machine_sid')
     old_sid = guest.get('preseal_machine_sid')
     valid_sid = lambda value: isinstance(value, str) and bool(re.fullmatch(r'S-1-5-21-\d+-\d+-\d+', value))
@@ -144,6 +164,12 @@ def validate_guest(guest):
         (valid_sid(sid) and valid_sid(old_sid) and old_sid == seal.get('preseal_machine_sid') and sid != old_sid, 'clone machine SID was not regenerated'),
         (first_boot.get('schema_version') == 1 and first_boot.get('passed') is True, 'first-boot cleanup did not pass'),
         (first_boot.get('machine_sid') == sid and first_boot.get('image_state') == 'IMAGE_STATE_COMPLETE', 'first-boot record does not match the running clone'),
+        (sealed_management.get('passed') is True and sealed_management.get('certificate_private_key_deleted') is True and sealed_management.get('basic_authentication') is False, 'build-management cleanup did not pass'),
+        (isinstance(thumbprint, str) and bool(re.fullmatch(r'[A-Fa-f0-9]{40}', thumbprint)) and thumbprint == management.get('certificate_thumbprint'), 'build certificate cleanup lacks a matching thumbprint'),
+        (management.get('certificate_present') is False, 'build HTTPS certificate remains or certificate evidence is missing'),
+        (management.get('https_listener_present') is False, 'build HTTPS listener remains or listener evidence is missing'),
+        (management.get('firewall_rule_present') is False, 'build HTTPS firewall rule remains or firewall evidence is missing'),
+        (management.get('basic_authentication') is False, 'WinRM Basic authentication remains enabled or authentication evidence is missing'),
         (guest.get('timezone') == 'Pacific Standard Time', 'wrong timezone'),
         (guest.get('system_locale') == 'en-US', 'wrong system locale'),
         (guest.get('keyboard') == '00000409' and guest.get('keyboard_layouts') == ['00000409'], 'expected only the US logon keyboard'),

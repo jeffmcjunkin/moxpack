@@ -30,13 +30,26 @@ if ($current -eq $TargetEdition) { Write-Output 'Requested non-evaluation editio
 if ($current -notmatch 'Eval$') { throw 'This helper converts evaluation sources only; current edition is already non-evaluation' }
 if ($TargetEdition -notin $supported) { throw 'Requested edition is not in DISM Get-TargetEditions output; use appropriate installation media' }
 if ((Get-CimInstance Win32_ComputerSystem).DomainRole -ge 4) { throw 'Microsoft does not support evaluation conversion on a domain controller' }
+$pending = @(Get-MoxpackPendingReboot)
+if ($pending.Count -ne 0) { throw ('Edition conversion requires a settled reboot before servicing: ' + ($pending -join '; ')) }
 if (-not $ProductKeyFile) { throw 'Supply a private file containing the appropriate product key' }
-$key = (Get-Content -LiteralPath $ProductKeyFile -Raw).Trim()
-if ($key -notmatch '^[A-Za-z0-9]{5}(-[A-Za-z0-9]{5}){4}$') { throw 'Product key file has an invalid format' }
 $private = Join-Path $MoxpackRoot 'private'
 New-Item -ItemType Directory $private -Force | Out-Null
 & icacls.exe $private /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Cannot protect conversion logs' }
+# Microsoft documents exporting the target edition terms before Set-Edition.
+# Fail before any product-key mutation if the image cannot provide those terms.
+$eulaPath = Join-Path $private 'target-edition-license.rtf'
+$eulaArguments = @('/English','/Online',('/Set-Edition:' + $TargetEdition),('/GetEula:"' + $eulaPath + '"'),('/LogPath:"' + $private + '\edition-eula.log"'))
+$eulaProcess = Start-Process -FilePath "$env:SystemRoot\System32\dism.exe" -ArgumentList $eulaArguments -Wait -PassThru -RedirectStandardOutput (Join-Path $private 'edition-eula.stdout') -RedirectStandardError (Join-Path $private 'edition-eula.stderr')
+$report.get_eula_exit_code = $eulaProcess.ExitCode
+if ($eulaProcess.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $eulaPath) -or (Get-Item -LiteralPath $eulaPath).Length -eq 0) {
+    Write-MoxpackJson $report (Join-Path $MoxpackRoot 'edition-conversion.json')
+    throw ('Cannot export target edition license terms; no key conversion attempted. DISM exit code ' + $eulaProcess.ExitCode + '; inspect private edition-eula logs')
+}
+$report.target_eula_sha256 = (Get-FileHash -LiteralPath $eulaPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$key = (Get-Content -LiteralPath $ProductKeyFile -Raw).Trim()
+if ($key -notmatch '^[A-Za-z0-9]{5}(-[A-Za-z0-9]{5}){4}$') { throw 'Product key file has an invalid format' }
 try {
     $arguments = @('/English','/Online',('/Set-Edition:' + $TargetEdition),('/ProductKey:' + $key),'/AcceptEula','/NoRestart',('/LogPath:"' + $private + '\edition-conversion.log"'))
     $process = Start-Process -FilePath "$env:SystemRoot\System32\dism.exe" -ArgumentList $arguments -Wait -PassThru -RedirectStandardOutput (Join-Path $private 'edition-conversion.stdout') -RedirectStandardError (Join-Path $private 'edition-conversion.stderr')

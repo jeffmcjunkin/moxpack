@@ -31,13 +31,18 @@ def good_guest():
         'seal': {'schema_version': 1, 'passed': True, 'sysprep_exit_code': 0,
                  'image_state': 'IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE',
                  'audit_sha256': 'a' * 64, 'audited_build': '26100.33828',
-                 'preseal_machine_sid': 'S-1-5-21-1-2-3'},
+                 'preseal_machine_sid': 'S-1-5-21-1-2-3',
+                 'build_management': {'passed': True, 'certificate_private_key_deleted': True,
+                                      'certificate_thumbprint': 'A' * 40, 'basic_authentication': False}},
         'first_boot': {'schema_version': 1, 'passed': True, 'machine_sid': 'S-1-5-21-4-5-6',
                        'image_state': 'IMAGE_STATE_COMPLETE'},
         'timezone': 'Pacific Standard Time', 'system_locale': 'en-US',
         'keyboard': '00000409', 'keyboard_layouts': ['00000409'], 'autologon': '0',
         'pending_reboot': [], 'secret_files_present': [], 'administrator_enabled': True,
         'temporary_oobe_account_present': False,
+        'build_management': {'certificate_thumbprint': 'A' * 40, 'certificate_present': False,
+                             'https_listener_present': False, 'firewall_rule_present': False,
+                             'basic_authentication': False},
     }
 
 
@@ -135,6 +140,17 @@ class CloneVerificationTests(unittest.TestCase):
             ('pending_reboot', ['WindowsUpdate.RebootRequired']), ('pending_reboot', None),
             ('secret_files_present', ['C:\\Windows\\Panther\\unattend.xml']),
             ('administrator_enabled', False), ('temporary_oobe_account_present', True),
+            ('seal.build_management.passed', False),
+            ('seal.build_management.certificate_private_key_deleted', False),
+            ('seal.build_management.certificate_thumbprint', '../Root'),
+            ('seal.build_management.basic_authentication', True),
+            ('build_management.certificate_thumbprint', 'B' * 40),
+            ('build_management.certificate_present', True),
+            ('build_management.https_listener_present', True),
+            ('build_management.firewall_rule_present', True),
+            ('build_management.basic_authentication', True),
+            ('seal.build_management', None), ('build_management', None),
+            ('seal.build_management', 'invalid'), ('build_management', 'invalid'),
         ]
         clone.validate_guest(good_guest())
         for field, value in mutations:
@@ -145,6 +161,17 @@ class CloneVerificationTests(unittest.TestCase):
                 target = target[part]
             target[parts[-1]] = value
             with self.subTest(field=field), self.assertRaises(RuntimeError):
+                clone.validate_guest(guest)
+
+    def test_old_seed_or_missing_cleanup_evidence_cannot_pass(self):
+        for field in ('build_management', 'certificate_present', 'https_listener_present',
+                      'firewall_rule_present', 'basic_authentication'):
+            guest = good_guest()
+            if field == 'build_management':
+                del guest['seal'][field]
+            else:
+                del guest['build_management'][field]
+            with self.subTest(missing=field), self.assertRaises(RuntimeError):
                 clone.validate_guest(guest)
 
     def test_waits_for_oobe_and_delayed_first_boot_cleanup(self):
