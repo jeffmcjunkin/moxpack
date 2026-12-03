@@ -124,6 +124,21 @@ build {
   provisioner "windows-restart" {
     restart_timeout = "30m"
   }
+  # 2012 R2 carries its complete public prerequisite chain. Apply its
+  # baseline first so Windows Update need not replay superseded OS updates.
+  provisioner "powershell" {
+    except           = var.profile_id == "server2012r2" ? [] : ["proxmox-iso.windows"]
+    elevated_user     = "Administrator"
+    elevated_password = var.vm_password
+    valid_exit_codes  = [0, 3010]
+    inline = [
+      "& 'C:\\ProgramData\\Moxpack\\scripts\\Install-CatalogUpdates.ps1' -ManifestPath 'C:\\ProgramData\\Moxpack\\patches\\bundle.json'"
+    ]
+  }
+  provisioner "windows-restart" {
+    except          = var.profile_id == "server2012r2" ? [] : ["proxmox-iso.windows"]
+    restart_timeout = "45m"
+  }
   provisioner "windows-update" {
     search_criteria = "IsInstalled=0 and IsHidden=0 and Type='Software'"
     filters         = local.update_filters

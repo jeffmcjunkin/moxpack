@@ -82,7 +82,9 @@ editions. Neither media path supplies activation or a license.
 
 The normal build refreshes the current OS cumulative update from Microsoft's
 release history, runs Windows/Microsoft Update repeatedly with reboots, applies
-Catalog-only public fixes, then scans again. It includes nonsecurity updates and
+Catalog-only public fixes, then scans again. Server 2012 R2 installs its pinned
+servicing stack and final public rollup before scanning, avoiding superseded OS
+updates. The scan includes nonsecurity updates and
 installed Microsoft component updates. It excludes OS-generation upgrades and
 uses separately pinned virtual-device drivers.
 
