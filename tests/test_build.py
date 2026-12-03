@@ -6,6 +6,8 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 import urllib.parse
@@ -117,7 +119,103 @@ class BuildTests(unittest.TestCase):
             self.assertTrue((run/'seed/scripts/Test-WindowsImage.ps1').is_file())
             self.assertTrue((run/'seed/Moxpack.cmd').is_file())
             self.assertTrue((run/'seed/scripts/Start-Bootstrap.ps1').is_file())
+            self.assertEqual(json.loads((run/'seed/payload-map.json').read_text()), {'schema_version':1,'files':[]})
             self.assertEqual((run/'seed/Autounattend.xml').stat().st_mode & 0o777,0o600)
+
+    def test_seed_transport_preserves_catalog_names_sparse_sidecars_and_manifests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            seed = Path(directory)/'seed'
+            patches = seed/'patches'
+            long_app = 'CrossDeviceComponent.Package_1.26062.105.0_language-qps-ploca.msix'
+            long_msu = 'windows10.0-kb5136487-x64_ca79fbc4a5343a56548f064ec951d91158a5e702.msu'
+            originals = {
+                'packages/'+long_msu:b'Catalog package',
+                'apps/'+long_app:b'signed resource',
+                'apps/AppxMetadata/Stub/'+long_app:b'signed stub sidecar',
+                'apps/'+('d'*65)+'/short.appx':b'payload in a long directory',
+                'apps/'+('s'*64):b'ordinary boundary name',
+                'bundle.json':b'{"packages": "original names remain authoritative"}',
+                'inbox-apps.lock.json':b'{"files": "original sparse bundle names"}',
+            }
+            for relative, content in originals.items():
+                path = patches/relative
+                path.parent.mkdir(parents=True,exist_ok=True)
+                path.write_bytes(content)
+            manifest = build.prepare_seed_payloads(seed)
+            self.assertEqual(len(manifest['files']),4)
+            self.assertEqual([x['path'] for x in manifest['files']], sorted(x['path'] for x in manifest['files']))
+            self.assertFalse((patches/'apps'/('d'*65)).exists())
+            self.assertTrue(patches.is_dir())
+            restored = {str(p.relative_to(patches)):p.read_bytes() for p in patches.rglob('*') if p.is_file()}
+            for index, entry in enumerate(manifest['files']):
+                self.assertEqual(entry['alias'],'payload/p{0:06d}.bin'.format(index))
+                data = (seed/entry['alias']).read_bytes()
+                self.assertEqual(len(data),entry['bytes'])
+                self.assertEqual(hashlib.sha256(data).hexdigest(),entry['sha256'])
+                self.assertFalse((patches/entry['path']).exists())
+                restored[entry['path']] = data
+            self.assertEqual(restored,originals)
+            self.assertEqual((seed/'payload-map.json').stat().st_mode & 0o777,0o600)
+
+    def test_seed_transport_counts_utf16_units_and_always_emits_a_map(self):
+        with tempfile.TemporaryDirectory() as directory:
+            seed = Path(directory)
+            patches = seed/'patches'
+            patches.mkdir()
+            ordinary, long_name = '\U0001f600'*32, '\U0001f600'*33
+            (patches/ordinary).write_bytes(b'64 UTF16 units')
+            (patches/long_name).write_bytes(b'66 UTF16 units')
+            manifest = build.prepare_seed_payloads(seed)
+            self.assertEqual([x['path'] for x in manifest['files']],[long_name])
+            self.assertTrue((patches/ordinary).is_file())
+        with tempfile.TemporaryDirectory() as directory:
+            seed = Path(directory)
+            (seed/'patches').mkdir()
+            self.assertEqual(build.prepare_seed_payloads(seed),{'schema_version':1,'files':[]})
+            self.assertFalse((seed/'payload').exists())
+            self.assertTrue((seed/'patches').is_dir())
+
+    def test_seed_transport_rejects_links_or_existing_transport_before_moving_files(self):
+        for reason in ('symlink','existing','reserved-windows-name'):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
+                seed = Path(directory)/'seed'
+                patches = seed/'patches'
+                patches.mkdir(parents=True)
+                original = patches/('a'*66)
+                original.write_bytes(b'keep this data')
+                if reason == 'symlink':
+                    outside = Path(directory)/'outside'
+                    outside.write_bytes(b'outside data')
+                    (patches/'linked').symlink_to(outside)
+                elif reason == 'existing':
+                    (seed/'payload').mkdir()
+                else:
+                    (patches/'NUL.txt').write_bytes(b'not a Windows filename')
+                with self.assertRaises(ValueError):
+                    build.prepare_seed_payloads(seed)
+                self.assertEqual(original.read_bytes(),b'keep this data')
+                self.assertFalse((seed/'payload-map.json').exists())
+
+    @unittest.skipUnless(shutil.which('xorriso') and shutil.which('isoinfo'), 'Requires ISO creation and Joliet inspection tools')
+    def test_seed_transport_round_trips_through_packers_actual_joliet_flags(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            seed = directory/'seed'
+            patches = seed/'patches'
+            patches.mkdir(parents=True)
+            name = 'CrossDeviceComponent.Package_1.26062.105.0_language-qps-ploca.msix'
+            expected = b'full signed payload bytes, unchanged'
+            (patches/name).write_bytes(expected)
+            (patches/'bundle.json').write_bytes(b'{}')
+            build.prepare_seed_payloads(seed)
+            iso = directory/'seed.iso'
+            subprocess.run(['xorriso','-as','genisoimage','-rock','-joliet','-volid','MOXPACK','-output',str(iso),str(seed)],check=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+            manifest = json.loads(subprocess.check_output(['isoinfo','-J','-i',str(iso),'-x','/payload-map.json']))
+            entry = manifest['files'][0]
+            data = subprocess.check_output(['isoinfo','-J','-i',str(iso),'-x','/'+entry['alias']])
+            self.assertEqual(entry['path'],name)
+            self.assertEqual(data,expected)
+            self.assertEqual(hashlib.sha256(data).hexdigest(),entry['sha256'])
 
     def test_server_inbox_supplement_cannot_replace_newer_catalog_patch_bundle(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -254,6 +254,74 @@ def merge_inbox_bundle(patch_dir, supplement, profile_id):
     return apps
 
 
+def prepare_seed_payloads(seed_dir):
+    """Transport long Windows payload names through Packer's Joliet CD safely.
+
+    Signed sparse bundles still require their original adjacent filenames.
+    Bootstrap restores those names from this size/hash-checked map before any
+    provisioning; the patch and inbox manifests remain unchanged.
+    """
+    seed_dir = Path(seed_dir)
+    patches = seed_dir / 'patches'
+    payload = seed_dir / 'payload'
+    mapping = seed_dir / 'payload-map.json'
+    if patches.is_symlink() or not patches.is_dir():
+        raise ValueError('Seed patches must be an existing regular directory')
+    if any(path.exists() or path.is_symlink() for path in (payload, mapping)):
+        raise ValueError('Seed payload transport already exists; refusing to overwrite it')
+    candidates = []
+    seen = set()
+    for path in sorted(patches.rglob('*')):
+        relative = path.relative_to(patches)
+        if path.is_symlink():
+            raise ValueError('Seed patch payloads must not contain symbolic links')
+        for component in relative.parts:
+            if (component in ('.', '..') or component.endswith((' ', '.')) or
+                    any(ord(char) < 32 or char in '\\:*?"<>|' for char in component) or
+                    re.match(r'(?i)^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)', component)):
+                raise ValueError('Unsafe Windows seed payload path: ' + str(relative))
+        folded = relative.as_posix().casefold()
+        if folded in seen:
+            raise ValueError('Case-insensitive seed payload path collision: ' + str(relative))
+        seen.add(folded)
+        if path.is_dir():
+            continue
+        if not path.is_file():
+            raise ValueError('Seed patch payload must be a regular file: ' + str(relative))
+        if any(len(component.encode('utf-16-le')) // 2 > 64 for component in relative.parts):
+            checksum = hashlib.sha256()
+            size = 0
+            with path.open('rb') as stream:
+                for block in iter(lambda: stream.read(4 * 1024 * 1024), b''):
+                    checksum.update(block)
+                    size += len(block)
+            if size != path.stat().st_size:
+                raise ValueError('Seed payload changed while hashing: ' + str(relative))
+            candidates.append((path, {'path':relative.as_posix(), 'bytes':size,
+                                      'sha256':checksum.hexdigest()}))
+    if len(candidates) > 1000000:
+        raise ValueError('Too many seed payload aliases')
+    manifest = {'schema_version':1, 'files':[]}
+    emptied = set()
+    if candidates:
+        payload.mkdir(mode=0o700)
+    for index, (source, entry) in enumerate(candidates):
+        entry['alias'] = 'payload/p{0:06d}.bin'.format(index)
+        source.rename(seed_dir / entry['alias'])
+        manifest['files'].append(entry)
+        parent = source.parent
+        while parent != patches:
+            emptied.add(parent)
+            parent = parent.parent
+    for directory in sorted(emptied, key=lambda path:len(path.parts), reverse=True):
+        if directory.is_dir() and not any(directory.iterdir()):
+            directory.rmdir()
+    # Even profiles with no long filenames carry the map, allowing Bootstrap
+    # to require the transport contract rather than silently skipping recovery.
+    private_json(mapping, manifest)
+    return manifest
+
+
 def prepare(profile_id, config, run_dir, password=None):
     profile = profiles()[profile_id]
     masters, _ = reserved_vmids(config)
@@ -315,6 +383,7 @@ def prepare(profile_id, config, run_dir, password=None):
         bootstrap = json.loads(bootstrap_path.read_text())
         bootstrap['conversion'] = {'target_edition': target, 'accept_eula': True}
         private_json(bootstrap_path, bootstrap)
+    prepare_seed_payloads(seed_dir)
     keys = ['proxmox_api_url', 'proxmox_api_token_id', 'proxmox_node', 'proxmox_storage_pool', 'proxmox_iso_storage_pool', 'network_bridge']
     values = {key: config[key] for key in keys}
     values.update({

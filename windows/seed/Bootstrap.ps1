@@ -46,6 +46,7 @@ try {
         if (-not (Test-Path -LiteralPath $source)) { throw ('Missing seed payload: ' + $name) }
         Copy-Item -LiteralPath $source -Destination $destination -Recurse -Force
     }
+    $seedPaths = & (Join-Path $destination 'scripts\Restore-SeedPaths.ps1') -SeedRoot $PSScriptRoot -DestinationRoot (Join-Path $destination 'patches')
     $media = @(
         Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=5' | Where-Object {
             Test-Path -LiteralPath ($_.DeviceID + '\NetKVM\' + $configuration.virtio_folder + '\amd64')
@@ -134,6 +135,7 @@ try {
     @{
         schema_version=1; complete=$true; completed_at=[DateTime]::UtcNow.ToString('o');
         profile_id=$configuration.profile_id; drivers=$driverReceipts; catalogs=$catalogReceipts;
+        seed_paths=$seedPaths;
         winrm_certificate_thumbprint=$certificate.Thumbprint;
         guest_agent_sha256=(Get-FileHash -LiteralPath $guestAgent -Algorithm SHA256).Hash.ToLowerInvariant()
     } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $destination 'bootstrap-result.json') -Encoding UTF8
