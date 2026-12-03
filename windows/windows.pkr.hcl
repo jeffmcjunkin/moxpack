@@ -201,6 +201,26 @@ build {
   provisioner "file" {
     direction   = "download"
     source      = "C:/ProgramData/Moxpack/audit.json"
+    destination = "${var.artifact_dir}/audit-before-final-reboot.json"
+  }
+  # Windows can queue one-time printer-driver replacements after the first
+  # successful audit. Consume them with one normal reboot, then require the
+  # complete audit again before the unchanged strict sealing preflight.
+  provisioner "windows-restart" {
+    restart_command = "shutdown.exe /r /t 0"
+    restart_timeout = "30m"
+    check_registry  = true
+  }
+  provisioner "powershell" {
+    elevated_user     = "Administrator"
+    elevated_password = var.vm_password
+    inline = [
+      "& 'C:\\ProgramData\\Moxpack\\scripts\\Test-WindowsImage.ps1' -ProfileId '${var.profile_id}' -ManifestPath 'C:\\ProgramData\\Moxpack\\patches\\bundle.json' -ExpectedBuild '${var.expected_build}'"
+    ]
+  }
+  provisioner "file" {
+    direction   = "download"
+    source      = "C:/ProgramData/Moxpack/audit.json"
     destination = "${var.artifact_dir}/audit.json"
   }
   provisioner "powershell" {
