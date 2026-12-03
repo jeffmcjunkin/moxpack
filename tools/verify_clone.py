@@ -107,7 +107,11 @@ def guest_snapshot(config, prefix, deadline):
     encoded = base64.b64encode(GUEST_SCRIPT.encode('utf-16le')).decode('ascii')
     # The Proxmox API requires a JSON array, not a JSON string in form data.
     execution = request(config, 'POST', prefix + '/agent/exec', {
+        # The audit dot-sources our local helper. Fresh Windows clients keep a
+        # restrictive default execution policy; scope this allowance to the
+        # audit process without changing machine or user policy.
         'command': ['powershell.exe', '-NoLogo', '-NoProfile', '-NonInteractive',
+                    '-ExecutionPolicy', 'Bypass',
                     '-EncodedCommand', encoded],
     })
     pid = execution.get('pid')

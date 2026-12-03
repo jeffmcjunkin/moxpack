@@ -119,6 +119,7 @@ class CloneVerificationTests(unittest.TestCase):
         command = next(body['command'] for _, path, body in remote.calls if path.endswith('/agent/exec'))
         self.assertIsInstance(command, list)
         self.assertEqual(command[0], 'powershell.exe')
+        self.assertEqual(command[command.index('-ExecutionPolicy') + 1], 'Bypass')
         self.assertEqual(base64.b64decode(command[-1]).decode('utf-16le'), clone.GUEST_SCRIPT)
         self.assertGreaterEqual(remote.identity_reads, 4)
         self.assertEqual([(path, body) for method, path, body in remote.calls if method == 'DELETE'],
