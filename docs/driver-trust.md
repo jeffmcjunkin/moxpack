@@ -1,0 +1,9 @@
+# Unattended VirtIO driver trust
+
+Some legacy VirtIO drivers have valid Red Hat signatures but are not yet listed as trusted publishers on a fresh Windows installation. Windows prompts an administrator before installing such a package. Microsoft's [driver signature policy](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/signature-categories-and-driver-installation) distinguishes this prompt from an invalid or unsigned driver.
+
+The bootstrap checks the catalogs in the selected NetKVM and vioserial OS directories on the SHA-256-pinned VirtIO ISO. Windows Authenticode verification must return `Valid`, the signer must be the expected Red Hat or Microsoft WHQL publisher, and the signing certificate must not be a CA. The [native Authenticode implementation](https://github.com/PowerShell/PowerShell/blob/master/src/System.Management.Automation/security/Authenticode.cs) uses Windows trust verification, preserving signed timestamp handling for older certificates.
+
+Only a verified Red Hat leaf certificate is added to `LocalMachine\TrustedPublisher`, following Microsoft's [Trusted Publishers guidance](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/trusted-publishers-certificate-store) for internal test systems. Microsoft WHQL signers retain Windows' existing policy. No root certificate is imported and driver-signature enforcement remains enabled. A failed signature, unavailable chain or unexpected publisher stops bootstrap. Catalog hashes, signer thumbprints and any publisher additions are recorded in `C:\ProgramData\Moxpack\bootstrap-result.json`.
+
+Run the dependency-free policy tests with `pwsh -NoProfile -File tests/test_driver_trust.ps1`. Actual unattended installation is also verified on a fresh VM; accepting a prompt or repairing an existing guest does not satisfy that proof.

@@ -107,6 +107,8 @@ A generated password is stored only in the run's private `credentials.json`.
 Temporary installer autologon is removed. Sysprep must finish and Windows must
 shut down before Packer converts the VM into a template. A disposable linked clone
 then verifies that unattended first boot completes with the expected settings.
+The temporary build HTTPS listener, firewall rule, and certificate/private key
+are removed during sealing; clone verification uses the QEMU guest agent.
 
 Generated files live in `.state/`, which is ignored by Git. Use a private backup
 location for that directory: generated answer files necessarily contain the VM's

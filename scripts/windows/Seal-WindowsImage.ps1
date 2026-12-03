@@ -27,7 +27,7 @@ foreach ($name in @('DefaultPassword','AutoLogonCount','DefaultUserName','Defaul
     Remove-ItemProperty $winlogon -Name $name -ErrorAction SilentlyContinue
 }
 # Remove bootstrap answers containing credentials; retain only the intended
-# final specialize/OOBE answer. Packer communication is retained until shutdown.
+# final specialize/OOBE answer. Packer has switched to waiting on the host API.
 foreach ($path in @('C:\Windows\Panther\unattend.xml','C:\Windows\Panther\Unattend\unattend.xml')) {
     if ([IO.Path]::GetFullPath($path) -ne [IO.Path]::GetFullPath($UnattendPath)) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
 }
@@ -35,6 +35,9 @@ $sealPath = Join-Path $MoxpackRoot 'seal.json'
 $seal = @{schema_version=1; passed=$false; started_at=[DateTime]::UtcNow.ToString('o'); audited_build=$audit.os.build; preseal_machine_sid=(Get-MoxpackMachineSid); audit_sha256=(Get-FileHash $auditPath -Algorithm SHA256).Hash.ToLowerInvariant()}
 Write-MoxpackJson $seal $sealPath
 try {
+    . (Join-Path $PSScriptRoot 'BuildManagement.ps1')
+    $seal.build_management = Remove-MoxpackBuildWinRM -BootstrapPath (Join-Path $MoxpackRoot 'bootstrap-result.json') -ProfileId $audit.profile_id
+    Write-MoxpackJson $seal $sealPath
     # This runs on each clone's first boot without requiring an interactive logon.
     # The task waits for OOBE completion before deleting cached answer-file secrets.
     $firstBoot = Join-Path $PSScriptRoot 'Complete-FirstBoot.ps1'

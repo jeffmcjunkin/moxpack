@@ -2,6 +2,27 @@
 # Drivers and bootstrap files come exclusively from the pinned seed/media.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+
+function Get-MoxpackVerifiedDriverSigner($Signature) {
+    # Windows Authenticode verification uses the native trust provider, including
+    # the existing certificate chain and timestamp. Do not accept a merely
+    # present certificate, ignore a failed chain, or trust a new root authority.
+    if (-not $Signature -or [string]$Signature.Status -ne 'Valid' -or -not $Signature.SignerCertificate) {
+        throw 'VirtIO catalog signature verification failed'
+    }
+    $certificate = $Signature.SignerCertificate
+    $publisher = $certificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+    if ($publisher -notin @('Red Hat, Inc.', 'Microsoft Windows Hardware Compatibility Publisher')) {
+        throw ('Unexpected VirtIO catalog publisher: ' + $publisher)
+    }
+    foreach ($extension in $certificate.Extensions) {
+        if ($extension.Oid.Value -eq '2.5.29.19' -and $extension.CertificateAuthority) {
+            throw 'Refusing to trust a certificate authority as a driver publisher'
+        }
+    }
+    return @{certificate=$certificate; publisher=$publisher; requires_explicit_trust=($publisher -eq 'Red Hat, Inc.')}
+}
+
 $destination = 'C:\ProgramData\Moxpack'
 New-Item -ItemType Directory -Path $destination -Force | Out-Null
 & icacls.exe $destination /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
@@ -33,8 +54,32 @@ try {
     if ($media.Count -ne 1) { throw 'Expected exactly one compatible VirtIO CD-ROM' }
     $virtioRoot = $media[0].DeviceID + '\'
     $driverReceipts = @()
+    $catalogReceipts = @()
     foreach ($driver in @('NetKVM','vioserial')) {
         $directory = Join-Path $virtioRoot ($driver + '\' + $configuration.virtio_folder + '\amd64')
+        $catalogs = @(Get-ChildItem -LiteralPath $directory -Filter '*.cat')
+        if ($catalogs.Count -eq 0) { throw ('Driver catalog missing: ' + $directory) }
+        foreach ($catalog in $catalogs) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $catalog.FullName
+            $signer = Get-MoxpackVerifiedDriverSigner $signature
+            $added = $false
+            if ($signer.requires_explicit_trust) {
+                # Only the verified leaf from the hash-pinned ISO is admitted.
+                # Microsoft WHQL publishers already follow Windows' own policy.
+                $store = New-Object System.Security.Cryptography.X509Certificates.X509Store 'TrustedPublisher','LocalMachine'
+                try {
+                    $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+                    $existing = @($store.Certificates | Where-Object { $_.Thumbprint -eq $signer.certificate.Thumbprint })
+                    if ($existing.Count -eq 0) { $store.Add($signer.certificate); $added = $true }
+                } finally { $store.Close() }
+            }
+            $catalogReceipts += @{
+                driver=$driver; catalog=$catalog.Name; publisher=$signer.publisher;
+                signer_thumbprint=$signer.certificate.Thumbprint; signature_status=[string]$signature.Status;
+                sha256=(Get-FileHash -LiteralPath $catalog.FullName -Algorithm SHA256).Hash.ToLowerInvariant();
+                trusted_publisher_added=$added
+            }
+        }
         $files = @(Get-ChildItem -LiteralPath $directory -Filter '*.inf')
         if ($files.Count -eq 0) { throw ('Driver INF missing: ' + $directory) }
         foreach ($file in $files) {
@@ -58,18 +103,38 @@ try {
 
     # Enable TLS WinRM only after every prerequisite succeeds. Keep Windows
     # Firewall, UAC, Defender and driver-signing enforcement at their defaults.
-    Enable-PSRemoting -Force -SkipNetworkProfileCheck
+    if ($configuration.profile_id -eq 'windows11-insider') {
+        # Packer uses WinRS, not a PowerShell remoting session. Avoid Insider's
+        # quick-config Public-network checks and remote UAC policy changes.
+        Set-Service -Name WinRM -StartupType Automatic
+        Start-Service -Name WinRM
+        Set-Item WSMan:\LocalHost\Shell\AllowRemoteShellAccess -Value $true
+    } else {
+        Enable-PSRemoting -Force -SkipNetworkProfileCheck
+    }
     Get-ChildItem WSMan:\Localhost\Listener | Where-Object { $_.Keys -contains 'Transport=HTTP' } | Remove-Item -Recurse -Force
     $certificate = New-SelfSignedCertificate -DnsName $env:COMPUTERNAME -CertStoreLocation 'Cert:\LocalMachine\My'
     New-Item -Path WSMan:\LocalHost\Listener -Transport HTTPS -Address '*' -CertificateThumbPrint $certificate.Thumbprint -Force | Out-Null
-    Set-Item WSMan:\LocalHost\Service\Auth\Basic -Value $true
-    Set-Item WSMan:\LocalHost\Service\AllowUnencrypted -Value $false
+    if ($configuration.profile_id -eq 'windows11-insider') {
+        # Writing winrm/config/service on this Insider triggers a Public-network
+        # quick-config check even for an unchanged value. Preserve and verify its
+        # secure transport default; the separate authentication resource works.
+        & winrm.cmd set winrm/config/service/auth '@{Basic="true"}' | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot configure WinRM Basic authentication over HTTPS' }
+        if ([string](Get-Item WSMan:\LocalHost\Service\AllowUnencrypted).Value -ne 'false') {
+            throw 'Windows media must retain the default prohibition on unencrypted WinRM'
+        }
+    } else {
+        Set-Item WSMan:\LocalHost\Service\Auth\Basic -Value $true
+        Set-Item WSMan:\LocalHost\Service\AllowUnencrypted -Value $false
+    }
     New-NetFirewallRule -Name 'Moxpack-WinRM-HTTPS' -DisplayName 'Moxpack WinRM HTTPS' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 5986 -Profile Any | Out-Null
     Set-Service -Name WinRM -StartupType Automatic
     Restart-Service -Name WinRM
     @{
         schema_version=1; complete=$true; completed_at=[DateTime]::UtcNow.ToString('o');
-        profile_id=$configuration.profile_id; drivers=$driverReceipts;
+        profile_id=$configuration.profile_id; drivers=$driverReceipts; catalogs=$catalogReceipts;
+        winrm_certificate_thumbprint=$certificate.Thumbprint;
         guest_agent_sha256=(Get-FileHash -LiteralPath $guestAgent -Algorithm SHA256).Hash.ToLowerInvariant()
     } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $destination 'bootstrap-result.json') -Encoding UTF8
 } catch {

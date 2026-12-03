@@ -18,6 +18,8 @@ jobs:
           python3 -m unittest discover -s patches -p 'test_*.py' -v
           python3 -m py_compile tools/*.py patches/*.py
           pwsh -NoLogo -NoProfile -File tests/test_windows_policy.ps1
+          pwsh -NoLogo -NoProfile -File tests/test_driver_trust.ps1
+          pwsh -NoLogo -NoProfile -File tests/test_build_management.ps1
           git diff --check
       - name: Install pinned Packer
         run: |
