@@ -20,12 +20,24 @@ Every profile uses English (United States), **US keyboard only**, and Windows
 **Pacific Standard Time** (US/Pacific, including automatic daylight-saving changes).
 Windows 2003 and 2008 R2 are outside this fork's supported build matrix.
 
+The Insider profile omits a virtual TPM and exempts only the installer's TPM
+check. Secure Boot remains enabled. Automatic BitLocker device encryption is
+disabled by default, with the settings and decrypted OS volume verified in the
+smoke clone. BitLocker remains available for an administrator to configure later.
+
 ## Quick start
 
 Use a Linux build runner that can reach both the Proxmox API and the guests'
 DHCP addresses. The runner needs Python 3.9+, Packer 1.14+, and `xorriso` or
 `genisoimage`. Packer plugins are pinned and installed by `init`. No Ansible or
 Python packages are required for the supported Windows workflow.
+
+Reserve disk space for the downloaded media and package caches, retained build
+evidence, and Packer's temporary seed copies. If the runner and Proxmox ISO store
+share a filesystem, a 3.5 GiB seed can occupy roughly 14 GiB during staging and
+upload, in addition to the media/cache. Budget this separately for concurrent
+builds; the default `build all` runs profiles sequentially. UUP conversion has
+its own [working-space requirements](docs/uup-media.md).
 
 For a new cluster, the optional [Proxmox setup helper](docs/proxmox-setup.md)
 creates the scoped build account, token, pool and private configuration over SSH.
@@ -105,6 +117,8 @@ evaluation edition, has outstanding in-scope updates, requires another reboot,
 has the wrong regional settings, or lacks a running QEMU guest agent. It exports
 an audit containing the OS build, installed KBs, enabled features, kernel hash,
 licensing state, and update-scan results before Sysprep.
+It then performs one normal reboot and repeats the full audit before sealing,
+so late driver-file replacements must finish. Both audit snapshots are retained.
 
 A generated password is stored only in the run's private `credentials.json`.
 Temporary installer autologon is removed. Sysprep must finish and Windows must
