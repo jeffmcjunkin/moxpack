@@ -46,6 +46,13 @@ is a documented prerequisite for the [current CU](https://support.microsoft.com/
 Allow servicing to finish all reboots before conversion: the large update from
 the original media can reboot again after management services first return.
 This baseline does not lower the final required build or replace Windows Update.
+Server 2016 Catalog installation runs through Packer's documented
+[SYSTEM service-account elevation](https://developer.hashicorp.com/packer/docs/provisioners/powershell).
+An Administrator task on the original media returned WUSA success/reboot-required
+but then rolled the CU back when the per-user registry installer could not open
+that account's hive. Edition conversion and user-locale configuration still run
+as Administrator. No user hive, licensing files, or servicing permissions are
+manually changed.
 
 Packages without `stage` belong only to `final`. Invoking the installer with
 `-Stage preconversion` selects only that stage. Explicit package `minimum_build`
@@ -56,6 +63,14 @@ not-applicable result remains fatal. Each pass writes `catalog-<stage>-receipt.j
 final pass also writes the compatible `catalog-receipt.json`. `--refresh` changes
 the final CU while preserving the reviewed prerequisite stages and their build
 boundaries. Review those pins when updating the servicing recipe.
+
+After the Server 2016 baseline reboot, the same installer runs with
+`-Stage preconversion -VerifyOnly` before conversion. This checks that servicing
+has settled and that each prerequisite remains installed or superseded, with any
+declared minimum build actually reached. It fails a rolled-back CU even if its
+earlier WUSA receipt said success. The separate
+`catalog-preconversion-verification.json` records this check and preserves the
+original installation receipt.
 
 The first-party installer and audit use these rules:
 

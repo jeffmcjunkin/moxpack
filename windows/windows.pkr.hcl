@@ -118,8 +118,8 @@ build {
   # supported edition conversion can export the target edition's license.
   provisioner "powershell" {
     except            = var.profile_id == "server2016" ? [] : ["proxmox-iso.windows"]
-    elevated_user     = "Administrator"
-    elevated_password = var.vm_password
+    elevated_user     = var.profile_id == "server2016" ? "SYSTEM" : "Administrator"
+    elevated_password = var.profile_id == "server2016" ? "" : var.vm_password
     valid_exit_codes  = [0, 3010]
     inline = [
       "& 'C:\\ProgramData\\Moxpack\\scripts\\Install-CatalogUpdates.ps1' -ManifestPath 'C:\\ProgramData\\Moxpack\\patches\\bundle.json' -Stage preconversion"
@@ -130,6 +130,16 @@ build {
     restart_timeout = "45m"
     # CBS can return WinRM briefly before initiating a second servicing reboot.
     check_registry = true
+  }
+  # A successful installer exit can still be followed by a rollback at boot.
+  # Verify the serviced baseline before diagnosing or attempting conversion.
+  provisioner "powershell" {
+    except            = var.profile_id == "server2016" ? [] : ["proxmox-iso.windows"]
+    elevated_user     = "Administrator"
+    elevated_password = var.vm_password
+    inline = [
+      "& 'C:\\ProgramData\\Moxpack\\scripts\\Install-CatalogUpdates.ps1' -ManifestPath 'C:\\ProgramData\\Moxpack\\patches\\bundle.json' -Stage preconversion -VerifyOnly"
+    ]
   }
   provisioner "powershell" {
     elevated_user     = "Administrator"
@@ -145,8 +155,8 @@ build {
   # baseline first so Windows Update need not replay superseded OS updates.
   provisioner "powershell" {
     except            = contains(["server2012r2", "server2016"], var.profile_id) ? [] : ["proxmox-iso.windows"]
-    elevated_user     = "Administrator"
-    elevated_password = var.vm_password
+    elevated_user     = var.profile_id == "server2016" ? "SYSTEM" : "Administrator"
+    elevated_password = var.profile_id == "server2016" ? "" : var.vm_password
     valid_exit_codes  = [0, 3010]
     inline = [
       "& 'C:\\ProgramData\\Moxpack\\scripts\\Install-CatalogUpdates.ps1' -ManifestPath 'C:\\ProgramData\\Moxpack\\patches\\bundle.json'"
@@ -163,8 +173,8 @@ build {
     update_limit    = 30
   }
   provisioner "powershell" {
-    elevated_user     = "Administrator"
-    elevated_password = var.vm_password
+    elevated_user     = var.profile_id == "server2016" ? "SYSTEM" : "Administrator"
+    elevated_password = var.profile_id == "server2016" ? "" : var.vm_password
     valid_exit_codes  = [0, 3010]
     inline = [
       "& 'C:\\ProgramData\\Moxpack\\scripts\\Install-CatalogUpdates.ps1' -ManifestPath 'C:\\ProgramData\\Moxpack\\patches\\bundle.json'"

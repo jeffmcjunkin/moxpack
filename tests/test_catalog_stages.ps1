@@ -6,7 +6,7 @@ $tokens = $null
 $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'scripts/windows/Install-CatalogUpdates.ps1'), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors -join '; ') }
-foreach ($name in @('Get-MoxpackCatalogStagePackages','Get-MoxpackCatalogMinimumBuild')) {
+foreach ($name in @('Get-MoxpackCatalogStagePackages','Get-MoxpackCatalogMinimumBuild','Assert-MoxpackCatalogStage')) {
     $function = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name}, $true)
     if ($null -eq $function) { throw ('Missing Catalog policy function ' + $name) }
     . ([scriptblock]::Create($function.Extent.Text))
@@ -35,4 +35,33 @@ if ((Get-MoxpackCatalogMinimumBuild $legacy $single 'final') -ne '14393.9688') {
 if ($null -ne (Get-MoxpackCatalogMinimumBuild $legacy $single 'preconversion')) { throw 'Preconversion inherited final target' }
 $explicitNull = [pscustomobject]@{minimum_build=$null}
 if ($null -ne (Get-MoxpackCatalogMinimumBuild $explicitNull $single 'final')) { throw 'Explicit null minimum was overridden' }
-Write-Output 'Catalog stage selection, legacy defaults, build boundaries and invalid-stage rejection passed.'
+function Get-MoxpackBuild { $script:actualBuild }
+function Test-MoxpackMinimumBuild([string]$Minimum) {
+    if (-not $Minimum) { return $false }
+    $actual = [version]$script:actualBuild
+    $expected = [version]$Minimum
+    return ($actual.Major -eq $expected.Major -and $actual.Minor -ge $expected.Minor)
+}
+$ssu = [pscustomobject]@{kb='KB4132216';stage='preconversion';minimum_build=$null}
+$baseline = [pscustomobject]@{packages=@($ssu,$prerequisite)}
+$script:actualBuild = '14393.8246'
+Assert-MoxpackCatalogStage $baseline 'preconversion' @('KB4132216') @()
+# A superseding OS build can satisfy a CU, but cannot prove an independent SSU.
+$script:actualBuild = '14393.9688'
+Assert-MoxpackCatalogStage $baseline 'preconversion' @('KB4132216') @()
+foreach ($case in @(
+    @{build='14393.693';kbs=@('KB4132216','prerequisite');pending=@();stage='preconversion';message='did not persist'},
+    @{build='17763.9999';kbs=@('KB4132216','prerequisite');pending=@();stage='preconversion';message='did not persist'},
+    @{build='14393.9688';kbs=@();pending=@();stage='preconversion';message='not installed or superseded'},
+    @{build='14393.8246';kbs=@('KB4132216');pending=@('PackagesPending');stage='preconversion';message='still requires'},
+    @{build='14393.8246';kbs=@('KB4132216');pending=@();stage='typo';message='No Catalog packages'}
+)) {
+    $script:actualBuild = $case.build
+    $rejected = $false
+    try { Assert-MoxpackCatalogStage $baseline $case.stage $case.kbs $case.pending } catch {
+        if ($_.Exception.Message -notlike ('*' + $case.message + '*')) { throw }
+        $rejected = $true
+    }
+    if (-not $rejected) { throw ('Catalog verification accepted unsafe state: ' + $case.message) }
+}
+Write-Output 'Catalog stage selection, defaults, build boundaries, rollback detection and prerequisite verification passed.'

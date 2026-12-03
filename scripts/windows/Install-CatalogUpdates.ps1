@@ -1,7 +1,8 @@
 #Requires -RunAsAdministrator
 param(
     [Parameter(Mandatory=$true)][string]$ManifestPath,
-    [ValidatePattern('^[a-z][a-z0-9_-]*$')][string]$Stage = 'final'
+    [ValidatePattern('^[a-z][a-z0-9_-]*$')][string]$Stage = 'final',
+    [switch]$VerifyOnly
 )
 . (Join-Path $PSScriptRoot 'Common.ps1')
 function Get-MoxpackCatalogStagePackages($Manifest, [string]$Stage) {
@@ -20,10 +21,33 @@ function Get-MoxpackCatalogMinimumBuild($Package, $Manifest, [string]$Stage) {
     if ($Stage -eq 'final' -and @($Manifest.packages).Count -eq 1) { return $Manifest.minimum_build }
     return $null
 }
+function Assert-MoxpackCatalogStage($Manifest, [string]$Stage, [string[]]$InstalledKbs, [string[]]$PendingReboot) {
+    $packages = @(Get-MoxpackCatalogStagePackages $Manifest $Stage)
+    if (-not $packages.Count) { throw ('No Catalog packages are defined for verification stage ' + $Stage) }
+    if ($PendingReboot.Count) { throw ('Catalog stage ' + $Stage + ' still requires servicing/reboot: ' + ($PendingReboot -join ', ')) }
+    foreach ($package in $packages) {
+        $minimum = Get-MoxpackCatalogMinimumBuild $package $Manifest $Stage
+        $buildSatisfied = Test-MoxpackMinimumBuild $minimum
+        # WUSA can return 3010 before a later boot rolls back its transaction.
+        # Verify the resulting OS, rather than trusting the installation receipt.
+        if ($minimum -and -not $buildSatisfied) {
+            throw ('Catalog stage {0} did not persist after reboot: {1} requires build {2}; actual build {3}. Inspect CBS.log for rollback.' -f $Stage,$package.kb,$minimum,(Get-MoxpackBuild))
+        }
+        if ($package.kb -notin $InstalledKbs -and -not $buildSatisfied) {
+            throw ('Catalog stage {0} prerequisite {1} is not installed or superseded after reboot. Inspect CBS.log for rollback.' -f $Stage,$package.kb)
+        }
+    }
+}
 $manifest = Read-MoxpackManifest $ManifestPath
 $bundleRoot = (Resolve-Path (Split-Path -Parent $ManifestPath)).Path.TrimEnd('\') + '\'
 $selectedPackages = @(Get-MoxpackCatalogStagePackages $manifest $Stage)
 $installedKbs = if ($selectedPackages.Count) { @(Get-MoxpackInstalledKbs) } else { @() }
+if ($VerifyOnly) {
+    $pending = @(Get-MoxpackPendingReboot)
+    Assert-MoxpackCatalogStage $manifest $Stage $installedKbs $pending
+    Write-MoxpackJson @{schema_version=1; passed=$true; profile_id=$manifest.profile_id; stage=$Stage; verified_at=[DateTime]::UtcNow.ToString('o'); build=(Get-MoxpackBuild); installed_kbs=$installedKbs; pending_reboot=$pending} (Join-Path $MoxpackRoot ('catalog-' + $Stage + '-verification.json'))
+    exit 0
+}
 $receipts = @()
 $needsReboot = $false
 Start-Transcript -Path (Join-Path $MoxpackRoot 'catalog.log') -Append | Out-Null
