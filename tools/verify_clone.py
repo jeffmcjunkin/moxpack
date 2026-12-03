@@ -2,12 +2,14 @@
 """Boot a disposable clone and verify its generalization and unattended first boot."""
 import argparse
 import base64
+import errno
 import json
 from pathlib import Path
 import re
 import secrets
 import time
 import urllib.parse
+import urllib.error
 
 from build import api_request as request, private_json, reserved_vmids, STATE
 
@@ -103,22 +105,64 @@ def require_identity(config, prefix, name, description):
     return identity
 
 
+def transient_guest_agent_error(error):
+    """Recognize agent loss during reboot without hiding API/guest failures."""
+    status = getattr(error, 'code', None) or getattr(error.__cause__, 'code', None)
+    if status is None:
+        match = re.search(r'failed \((\d{3})\):', str(error))
+        status = int(match.group(1)) if match else None
+    if status is not None and status not in (500, 502, 503, 504):
+        return False
+    if isinstance(error, urllib.error.URLError) and not isinstance(error, urllib.error.HTTPError):
+        return isinstance(error.reason, OSError) and transient_guest_agent_error(error.reason)
+    if isinstance(error, (TimeoutError, ConnectionError)):
+        return True
+    if isinstance(error, OSError) and error.errno in {
+            errno.ECONNRESET, errno.ECONNABORTED, errno.ECONNREFUSED,
+            errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ETIMEDOUT}:
+        return True
+    message = str(error).lower()
+    return bool(
+        'qemu guest agent is not running' in message or
+        re.search(r'agent error: pid \S+ does not exist', message) or
+        re.search(r'vm \d+ is not running', message) or
+        re.search(r"qmp command ['\"]guest-(?:exec(?:-status)?|ping)['\"] failed.*(?:timeout|timed out)", message)
+    )
+
+
 def guest_snapshot(config, prefix, deadline):
     encoded = base64.b64encode(GUEST_SCRIPT.encode('utf-16le')).decode('ascii')
     # The Proxmox API requires a JSON array, not a JSON string in form data.
-    execution = request(config, 'POST', prefix + '/agent/exec', {
+    command = {
         # The audit dot-sources our local helper. Fresh Windows clients keep a
         # restrictive default execution policy; scope this allowance to the
         # audit process without changing machine or user policy.
         'command': ['powershell.exe', '-NoLogo', '-NoProfile', '-NonInteractive',
                     '-ExecutionPolicy', 'Bypass',
                     '-EncodedCommand', encoded],
-    })
-    pid = execution.get('pid')
-    if type(pid) is not int or pid < 1:
-        raise RuntimeError('Guest agent did not return a process ID')
+    }
+    pid = None
+    last_transient = None
     while time.monotonic() < deadline:
-        report = request(config, 'GET', prefix + '/agent/exec-status?pid=' + str(pid))
+        try:
+            if pid is None:
+                execution = request(config, 'POST', prefix + '/agent/exec', command)
+                pid = execution.get('pid')
+                if type(pid) is not int or pid < 1:
+                    raise RuntimeError('Guest agent did not return a process ID')
+            if time.monotonic() >= deadline:
+                break
+            report = request(config, 'GET', prefix + '/agent/exec-status?pid=' + str(pid))
+        except (RuntimeError, OSError) as error:
+            if not transient_guest_agent_error(error):
+                raise
+            # Specialize/OOBE may reboot after QGA has first appeared. Its old
+            # process table is then lost. Restart this read-only snapshot under
+            # the original deadline; never retry completed guest audit failures.
+            last_transient = error
+            pid = None
+            time.sleep(min(5, max(0, deadline - time.monotonic())))
+            continue
         if report.get('exited'):
             if report.get('exitcode') != 0:
                 raise RuntimeError('Clone audit command failed with exit code ' + str(report.get('exitcode')))
@@ -131,8 +175,8 @@ def guest_snapshot(config, prefix, deadline):
             if not isinstance(guest, dict):
                 raise RuntimeError('Guest agent returned an invalid clone audit')
             return guest
-        time.sleep(2)
-    raise TimeoutError('Clone audit command did not finish')
+        time.sleep(min(2, max(0, deadline - time.monotonic())))
+    raise TimeoutError('Clone audit command did not finish before the verification deadline') from last_transient
 
 
 def oobe_complete(guest):
@@ -227,8 +271,10 @@ def verify(config, template, output, timeout=2700):
             try:
                 request(config, 'POST', prefix + '/agent/ping', {})
                 break
-            except (RuntimeError, OSError):
-                time.sleep(10)
+            except (RuntimeError, OSError) as error:
+                if not transient_guest_agent_error(error):
+                    raise
+                time.sleep(min(10, max(0, deadline - time.monotonic())))
         else:
             raise TimeoutError('Cloned Windows guest agent did not become ready')
         while time.monotonic() < deadline:

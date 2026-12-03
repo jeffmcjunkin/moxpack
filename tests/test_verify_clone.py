@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import urllib.error
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -185,6 +186,81 @@ class CloneVerificationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertTrue(self.run_verify(remote, Path(tmp) / 'audit.json')['passed'])
         self.assertEqual(remote.executions, 3)
+
+    def test_oobe_reboot_restarts_snapshot_and_preserves_cleanup(self):
+        pending = good_guest()
+        pending.update(setup_in_progress=1, oobe_in_progress=1, first_boot=None)
+        class RebootAPI(FakeAPI):
+            def __call__(self, config, method, path, body=None):
+                if '/agent/exec-status?' in path and self.executions == 2:
+                    self.calls.append((method, path, copy.deepcopy(body)))
+                    raise RuntimeError('Proxmox GET /agent/exec-status failed (500): QEMU guest agent is not running')
+                return super().__call__(config, method, path, body)
+        remote = RebootAPI([pending, pending, good_guest()])
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.run_verify(remote, Path(tmp) / 'audit.json')
+        self.assertTrue(result['passed'])
+        self.assertTrue(result['clone_removed'])
+        self.assertEqual(remote.executions, 3)
+
+    def test_agent_loss_old_pid_and_network_reset_retry_snapshot(self):
+        failures = [
+            RuntimeError('Proxmox GET /agent/exec-status failed (500): QEMU guest agent is not running'),
+            RuntimeError('Proxmox GET /agent/exec-status failed (500): Agent error: PID lld does not exist'),
+            RuntimeError('Proxmox GET /agent/exec-status failed (500): Agent error: PID 123 does not exist'),
+            ConnectionResetError('Connection reset by peer'),
+            urllib.error.URLError(ConnectionResetError('Connection reset by peer')),
+        ]
+        for failure in failures:
+            replies = [{'pid': 1}, failure, {'pid': 2}, {'exited': 1, 'exitcode': 0, 'out-data': '{}'}]
+            with self.subTest(failure=str(failure)), patch.object(clone, 'request', side_effect=replies) as request, patch.object(clone.time, 'sleep'):
+                self.assertEqual(clone.guest_snapshot({}, '/nodes/pve/qemu/100', clone.time.monotonic() + 10), {})
+                self.assertEqual([call.args[1] for call in request.call_args_list], ['POST', 'GET', 'POST', 'GET'])
+
+    def test_agent_loss_before_execution_is_retried(self):
+        replies = [RuntimeError('QEMU guest agent is not running'), {'pid': 3},
+                   {'exited': 1, 'exitcode': 0, 'out-data': '{}'}]
+        with patch.object(clone, 'request', side_effect=replies), patch.object(clone.time, 'sleep'):
+            self.assertEqual(clone.guest_snapshot({}, '/nodes/pve/qemu/100', clone.time.monotonic() + 10), {})
+
+    def test_agent_retry_keeps_original_deadline(self):
+        now = [0.0]
+        error = RuntimeError('QEMU guest agent is not running')
+        def sleep(duration):
+            now[0] += duration
+        with patch.object(clone, 'request', side_effect=error) as request, patch.object(clone.time, 'monotonic', side_effect=lambda: now[0]), patch.object(clone.time, 'sleep', side_effect=sleep):
+            with self.assertRaisesRegex(TimeoutError, 'verification deadline'):
+                clone.guest_snapshot({}, '/nodes/pve/qemu/100', 12)
+        self.assertEqual(now[0], 12)
+        self.assertEqual(request.call_count, 3)
+
+    def test_auth_other_api_errors_and_missing_token_are_not_retried(self):
+        failures = [RuntimeError('Proxmox GET /agent/exec-status failed (403): permission denied'),
+                    RuntimeError('Proxmox GET /agent/exec-status failed (500): unexpected server failure'),
+                    FileNotFoundError('Missing API token file')]
+        forbidden = RuntimeError('QEMU guest agent is not running')
+        forbidden.__cause__ = urllib.error.HTTPError('https://pve.invalid', 401, 'Unauthorized', {}, None)
+        failures.append(forbidden)
+        for failure in failures:
+            with self.subTest(failure=str(failure)), patch.object(clone, 'request', side_effect=failure) as request, patch.object(clone.time, 'sleep') as sleep:
+                with self.assertRaises(type(failure)):
+                    clone.guest_snapshot({}, '/nodes/pve/qemu/100', clone.time.monotonic() + 10)
+                self.assertEqual(request.call_count, 1)
+                sleep.assert_not_called()
+
+    def test_initial_ping_authorization_failure_fails_and_cleans_owned_clone(self):
+        class DeniedPingAPI(FakeAPI):
+            def __call__(self, config, method, path, body=None):
+                if path.endswith('/agent/ping'):
+                    raise RuntimeError('Proxmox POST /agent/ping failed (403): permission denied')
+                return super().__call__(config, method, path, body)
+        remote = DeniedPingAPI()
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'audit.json'
+            with self.assertRaisesRegex(RuntimeError, 'permission denied'):
+                self.run_verify(remote, output)
+            self.assertTrue(json.loads(output.read_text())['clone_removed'])
+        self.assertEqual(remote.executions, 0)
 
     def test_first_boot_failure_is_reported_and_clone_removed(self):
         guest = good_guest()
