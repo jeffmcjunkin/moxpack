@@ -117,6 +117,53 @@ class BuildTests(unittest.TestCase):
             self.assertTrue((run/'seed/scripts/Test-WindowsImage.ps1').is_file())
             self.assertEqual((run/'seed/Autounattend.xml').stat().st_mode & 0o777,0o600)
 
+    def test_server_inbox_supplement_cannot_replace_newer_catalog_patch_bundle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            patch_dir = directory/'patches/server2025'
+            (patch_dir/'packages').mkdir(parents=True)
+            (patch_dir/'packages/latest.msu').write_bytes(b'newer public Catalog CU')
+            catalog = {'schema_version':1,'profile_id':'server2025','minimum_build':'26100.33828','packages':[{'path':'packages/latest.msu','kb':'KB5136489'}]}
+            original = json.dumps(catalog,indent=2)+'\n'
+            (patch_dir/'bundle.json').write_text(original)
+            supplement = directory/'uup-server2025/post-install'
+            (supplement/'apps').mkdir(parents=True)
+            package=b'inbox framework fixture'
+            (supplement/'apps/framework.appx').write_bytes(package)
+            app={'name':'Microsoft.VCLibs.140.00','framework':True,'skip_license':True,'package':{'path':'apps/framework.appx','sha256':hashlib.sha256(package).hexdigest()},'dependencies':[]}
+            apps={'schema_version':1,'profile_id':'server2025','target_build':'26100.33822','apps':[app]}
+            (supplement/'inbox-apps.json').write_text(json.dumps(apps))
+            (supplement/'inbox-apps.lock.json').write_text(json.dumps({'schema_version':1,'files':[{'name':'framework.appx','sha256':app['package']['sha256'],'size':len(package)}]}))
+            # Even if a UUP OS-update manifest is present, this Server supplement
+            # must not replace the newer Catalog CU or require its older payload.
+            (supplement/'post-install-updates.json').write_text(json.dumps({'schema_version':1,'profile_id':'server2025','minimum_build':'26100.33822','packages':[{'path':'missing-old-update.msu'}]}))
+            config=json.loads((ROOT/'config.example.json').read_text())
+            config['media']['server2025'].update(sha256='a'*64,post_install_bundle=str(supplement))
+            config['virtio']['modern']['sha256']='b'*64
+            run=directory/'run'
+            run.mkdir()
+            with patch.object(build,'STATE',directory):
+                values,_=build.prepare('server2025',config,run)
+            self.assertEqual((run/'seed/patches/bundle.json').read_text(),original)
+            self.assertEqual((run/'seed/patches/packages/latest.msu').read_bytes(),b'newer public Catalog CU')
+            self.assertEqual(values['expected_build'],'26100.33828')
+            self.assertEqual(json.loads((run/'seed/patches/inbox-apps.json').read_text()),apps)
+            self.assertEqual((run/'seed/patches/apps/framework.appx').read_bytes(),package)
+
+    def test_inbox_profile_mismatch_fails_before_copying_any_apps(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory=Path(directory)
+            supplement=directory/'uup'
+            supplement.mkdir()
+            (supplement/'inbox-apps.json').write_text(json.dumps({'schema_version':1,'profile_id':'windows11-insider','apps':[{'name':'wrong-profile'}]}))
+            destination=directory/'patches'
+            destination.mkdir()
+            (destination/'bundle.json').write_text('unchanged Catalog manifest')
+            with self.assertRaisesRegex(ValueError,'Unexpected or empty'):
+                build.merge_inbox_bundle(destination,supplement,'server2025')
+            self.assertEqual((destination/'bundle.json').read_text(),'unchanged Catalog manifest')
+            self.assertEqual([p.name for p in destination.iterdir()],['bundle.json'])
+
     def test_eval_source_requires_explicit_conversion(self):
         config=json.loads((ROOT/'config.example.json').read_text())
         config['media']['server2025'].update(sha256='a'*64,evaluation=True)
@@ -195,6 +242,8 @@ class BuildTests(unittest.TestCase):
                     invoked.append(command)
                     if len(command) > 1 and command[1] == 'build':
                         variables = Path(next(arg.split('=',1)[1] for arg in command if arg.startswith('-var-file=')))
+                        self.assertEqual(kwargs['env']['TMPDIR'],str(variables.parent/'tmp'))
+                        self.assertEqual((variables.parent/'tmp').stat().st_mode & 0o777,0o700)
                         build.private_json(variables.parent/'audit.json', {'passed':True,'profile_id':'server2025'})
                     if any(str(arg).endswith('verify_clone.py') for arg in command):
                         output = Path(command[command.index('--output')+1])

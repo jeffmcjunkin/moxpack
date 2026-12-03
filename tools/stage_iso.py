@@ -16,7 +16,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / '.state'
 PROFILES = ('server2012r2', 'server2016', 'server2019', 'server2022', 'server2025', 'windows11-insider')
-VIRTIO_RELEASES = {'modern': ('0.1.285', '1'), 'legacy': ('0.1.215', '2')}
+VIRTIO_RELEASES = {'modern': ('0.1.285', '1'), 'legacy': ('0.1.215', '1')}
 ARCHIVE = 'https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/'
 
 # A single SSH command owns its temporary upload, verifies its bytes and links it
@@ -85,6 +85,12 @@ class SSH:
             self.prefix.extend(['-J', args.jump])
         if args.identity:
             self.prefix.extend(['-i', str(args.identity)])
+        if args.known_hosts:
+            known_hosts = str(args.known_hosts.expanduser().resolve())
+            # OpenSSH parses -o as ssh_config syntax. Quote the filename there
+            # as well as passing it as one argv item, so spaces stay literal.
+            known_hosts = known_hosts.replace('\\', '\\\\').replace('"', '\\"')
+            self.prefix.extend(['-o', 'UserKnownHostsFile="' + known_hosts + '"'])
         self.prefix.append(args.ssh_target)
         self.sudo = args.sudo
 
@@ -166,6 +172,8 @@ def validate_options(args):
             raise StageError('SSH targets must be hostnames or user@hostname, not shell options.')
     if not 1 <= args.ssh_port <= 65535:
         raise StageError('Invalid SSH port.')
+    if args.known_hosts and (any(ord(c) < 32 for c in str(args.known_hosts)) or not args.known_hosts.expanduser().is_file()):
+        raise StageError('--known-hosts must point to an existing file containing verified SSH host keys.')
     if args.profile and args.source is None:
         raise StageError('--profile requires --source pointing to your local installation ISO.')
     if args.sha256 and not re.fullmatch(r'[a-fA-F0-9]{64}', args.sha256):
@@ -272,6 +280,7 @@ def parser():
     result.add_argument('--jump', help='Optional SSH jump host or comma-separated jump chain')
     result.add_argument('--ssh-port', type=int, default=22)
     result.add_argument('--identity', type=Path)
+    result.add_argument('--known-hosts', type=Path, help='Existing verified host-key file for the destination; strict checking remains enabled')
     result.add_argument('--sudo', action='store_true', help='Use passwordless sudo for remote commands')
     return result
 

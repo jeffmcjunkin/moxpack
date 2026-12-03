@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 from pathlib import Path
 import tempfile
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -12,6 +13,70 @@ spec.loader.exec_module(uup)
 
 
 class UupMediaTests(unittest.TestCase):
+    def test_setup_boot_repair_removes_recovery_shell_and_verifies_startup(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            wim = Path(temporary) / "boot.wim"
+            wim.write_bytes(b"test")
+            state = {"custom_shell": True, "updated": False, "boot_index_set": False}
+            startup = b"[LaunchApps]\r\n%SYSTEMROOT%\\System32\\wpeinit.exe\r\n%SYSTEMDRIVE%\\sources\\setup.exe\r\n"
+            def command(args, **kwargs):
+                out = b""
+                if args[0] == "chntpw":
+                    if b"dv CustomShell" in kwargs["input"]:
+                        state["custom_shell"] = False
+                    elif state["custom_shell"]:
+                        out = b"Value <CustomShell> of type REG_SZ\nX:\\sources\\recovery\\RecEnv.exe\n"
+                elif args[1] == "info" and "--xml" in args:
+                    out = b'<WIM><IMAGE INDEX="2"><FLAGS>2</FLAGS></IMAGE></WIM>'
+                elif args[1] == "extract" and "--to-stdout" in args:
+                    self.assertTrue(state["updated"])
+                    out = b"hive" if "/Windows/System32/config/SOFTWARE" in args else startup
+                elif args[1] == "extract":
+                    destination = Path(next(a.split("=", 1)[1] for a in args if a.startswith("--dest-dir=")))
+                    (destination / "SOFTWARE").write_bytes(b"hive")
+                elif args[1] == "update":
+                    self.assertFalse(state["custom_shell"])
+                    self.assertIn(b"/Windows/System32/winpeshl.ini", kwargs["input"])
+                    state["updated"] = True
+                elif args[1] == "info" and "--boot" in args:
+                    state["boot_index_set"] = True
+                return subprocess.CompletedProcess(args, 0, stdout=out)
+            with patch.object(uup, "run", side_effect=command):
+                receipt = uup.setup_boot_wim(wim)
+            self.assertTrue(receipt["removed_recovery_custom_shell"])
+            self.assertTrue(state["boot_index_set"])
+
+    def test_setup_boot_repair_rejects_non_setup_image(self):
+        response = subprocess.CompletedProcess([], 0, stdout=b'<WIM><IMAGE INDEX="2"><FLAGS>9</FLAGS></IMAGE></WIM>')
+        with patch.object(uup, "run", return_value=response) as run:
+            with self.assertRaises(uup.MediaError):
+                uup.setup_boot_wim(Path("boot.wim"))
+            self.assertEqual(run.call_count, 1)
+
+    def test_server_resolves_non_eval_standard_and_rejects_wrong_product(self):
+        row = self.entry("20348.5870", title="Feature update to Microsoft server operating system, version 21H2")
+        row["uuid"] = uup.PROFILES["server2022"]["default_id"]
+        api = [{"builds": [row]}, {"editionList": ["SERVERSTANDARD"]},
+               {"arch": "amd64", "build": "20348.5870", "appxPresent": False,
+                "files": {"ServerStandard_en-us.esd": {"size": 5, "sha256": "a" * 64}}}]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(uup, "api", side_effect=api):
+            lock = uup.resolve(Path(tmp) / "lock.json", profile_id="server2022")
+            self.assertEqual(lock["edition"], "SERVERSTANDARD")
+            self.assertEqual(lock["profile_id"], "server2022")
+            self.assertEqual(uup.load_lock(Path(tmp) / "lock.json"), lock)
+        row["build"] = "26100.1"
+        with tempfile.TemporaryDirectory() as tmp, patch.object(uup, "api", return_value={"builds": [row]}):
+            with self.assertRaises(uup.MediaError):
+                uup.resolve(Path(tmp) / "lock.json", profile_id="server2022")
+
+    def test_server_download_does_not_replace_catalog_patch_contract(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "UUPs"
+            directory.mkdir()
+            output = uup.export_update_bundle({"profile_id": "server2025"}, directory)
+            self.assertTrue(output.is_dir())
+            self.assertFalse((output / "post-install-updates.json").exists())
+
     def entry(self, build, title="Windows 11 Insider Preview", arch="amd64", created=0):
         return {"build": build, "title": title, "arch": arch, "created": created,
                 "uuid": "096acf58-d51e-463f-8d35-75b9b452800c"}

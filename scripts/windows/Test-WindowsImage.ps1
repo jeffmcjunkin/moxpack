@@ -41,6 +41,7 @@ $provisionedApps = @()
 $inboxManifestPath = Join-Path $MoxpackRoot 'patches\inbox-apps.json'
 if (Test-Path -LiteralPath $inboxManifestPath) {
     $inboxManifest = Read-MoxpackManifest $inboxManifestPath
+    if ($inboxManifest.profile_id -ne $ProfileId) { throw 'Inbox-app manifest belongs to a different Windows profile' }
     $provisionedApps = @(Get-AppxProvisionedPackage -Online | Select-Object DisplayName,Version,Architecture,PackageName)
     foreach ($app in @($inboxManifest.apps)) {
         if ($app.framework) { continue }

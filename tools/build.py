@@ -5,6 +5,7 @@ import argparse
 import base64
 import datetime as dt
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -157,7 +158,6 @@ def merge_insider_bundle(patch_dir, supplement):
         raise ValueError('Unexpected UUP post-install manifest')
     if not re.fullmatch(r'\d+\.\d+', bundle.get('minimum_build', '')):
         raise ValueError('UUP bundle must pin the expected patched build')
-    import hashlib
     for package in bundle.get('packages', []):
         relative = Path(package['path'])
         if relative.is_absolute() or '..' in relative.parts:
@@ -174,64 +174,74 @@ def merge_insider_bundle(patch_dir, supplement):
         if source.resolve() != destination.resolve():
             shutil.copy2(source, destination)
     private_json(patch_dir / 'bundle.json', bundle)
-    apps_path = supplement / 'inbox-apps.json'
-    if apps_path.is_file():
-        apps = json.loads(apps_path.read_text(encoding='utf-8-sig'))
-        if apps.get('profile_id') != 'windows11-insider' or apps.get('schema_version') != 1 or not apps.get('apps'):
-            raise ValueError('Unexpected or empty UUP inbox-app manifest')
-        app_lock_path = supplement / 'inbox-apps.lock.json'
-        if not app_lock_path.is_file():
-            raise ValueError('Inbox apps require their complete payload lock, including sparse-bundle resource sidecars')
-        app_lock = json.loads(app_lock_path.read_text(encoding='utf-8-sig'))
-        if app_lock.get('schema_version') != 1 or not app_lock.get('files') or app_lock.get('update_id') != apps.get('update_id'):
-            raise ValueError('Inbox-app payload lock is empty or belongs to another UUP release')
-        copied = {}
-
-        def copy_app_payload(payload):
-            relative = Path(payload['path'])
-            if relative.is_absolute() or '..' in relative.parts or '\\' in str(relative) or ':' in str(relative):
-                raise ValueError('Inbox-app payload escapes its bundle')
-            expected = payload.get('sha256', '').lower()
-            if not re.fullmatch(r'[0-9a-f]{64}', expected):
-                raise ValueError('Inbox-app payload lacks SHA256: ' + str(relative))
-            if str(relative) in copied:
-                if copied[str(relative)] != expected:
-                    raise ValueError('Inbox-app payload has inconsistent hashes: ' + str(relative))
-                return
-            source = supplement / relative
-            source.resolve().relative_to(supplement.resolve())
-            checksum = hashlib.sha256()
-            with source.open('rb') as stream:
-                for block in iter(lambda: stream.read(4 * 1024 * 1024), b''):
-                    checksum.update(block)
-            if checksum.hexdigest() != expected or ('bytes' in payload and source.stat().st_size != payload['bytes']):
-                raise ValueError('Inbox-app payload hash mismatch: ' + str(relative))
-            destination = patch_dir / relative
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            if source.resolve() != destination.resolve():
-                shutil.copy2(source, destination)
-            copied[str(relative)] = expected
-
-        # Sparse bundles resolve main/resource files by adjacent filename. Copy
-        # the complete CompDB-verified composition, not just package arguments.
-        for payload in app_lock['files']:
-            name = payload['name']
-            if not name or Path(name).is_absolute() or '..' in Path(name).parts or any(char in name for char in ('\\', ':')):
-                raise ValueError('Invalid inbox-app payload filename')
-            copy_app_payload({'path':'apps/'+name,'sha256':payload['sha256'],'bytes':payload['size']})
-        for app in apps['apps']:
-            if not re.fullmatch(r'[A-Za-z0-9_.-]+', app.get('name', '')):
-                raise ValueError('Inbox app requires its actual package identity name')
-            if bool(app.get('license')) == bool(app.get('skip_license')):
-                raise ValueError('Each inbox app needs a license or explicit skip_license=true')
-            payloads = [app['package']] + app.get('dependencies', [])
-            if app.get('license'):
-                payloads.append(app['license'])
-            for payload in payloads:
-                copy_app_payload(payload)
-        private_json(patch_dir / 'inbox-apps.lock.json', app_lock)
-        private_json(patch_dir / 'inbox-apps.json', apps)
+    if (supplement / 'inbox-apps.json').is_file():
+        merge_inbox_bundle(patch_dir, supplement, 'windows11-insider')
     return bundle
+
+
+def merge_inbox_bundle(patch_dir, supplement, profile_id):
+    """Merge only inbox applications; never replace the OS patch manifest."""
+    if profile_id not in ('windows11-insider', 'server2025'):
+        raise ValueError('Inbox-app supplements are unsupported for ' + profile_id)
+    apps_path = supplement / 'inbox-apps.json'
+    if not apps_path.is_file():
+        raise ValueError('Missing inbox-app manifest: ' + str(apps_path))
+    apps = json.loads(apps_path.read_text(encoding='utf-8-sig'))
+    if apps.get('profile_id') != profile_id or apps.get('schema_version') != 1 or not apps.get('apps'):
+        raise ValueError('Unexpected or empty UUP inbox-app manifest')
+    app_lock_path = supplement / 'inbox-apps.lock.json'
+    if not app_lock_path.is_file():
+        raise ValueError('Inbox apps require their complete payload lock, including sparse-bundle resource sidecars')
+    app_lock = json.loads(app_lock_path.read_text(encoding='utf-8-sig'))
+    if app_lock.get('schema_version') != 1 or not app_lock.get('files') or app_lock.get('update_id') != apps.get('update_id'):
+        raise ValueError('Inbox-app payload lock is empty or belongs to another UUP release')
+    copied = {}
+
+    def copy_app_payload(payload):
+        relative = Path(payload['path'])
+        if relative.is_absolute() or '..' in relative.parts or '\\' in str(relative) or ':' in str(relative):
+            raise ValueError('Inbox-app payload escapes its bundle')
+        expected = payload.get('sha256', '').lower()
+        if not re.fullmatch(r'[0-9a-f]{64}', expected):
+            raise ValueError('Inbox-app payload lacks SHA256: ' + str(relative))
+        if str(relative) in copied:
+            if copied[str(relative)] != expected:
+                raise ValueError('Inbox-app payload has inconsistent hashes: ' + str(relative))
+            return
+        source = supplement / relative
+        source.resolve().relative_to(supplement.resolve())
+        checksum = hashlib.sha256()
+        with source.open('rb') as stream:
+            for block in iter(lambda: stream.read(4 * 1024 * 1024), b''):
+                checksum.update(block)
+        if checksum.hexdigest() != expected or ('bytes' in payload and source.stat().st_size != payload['bytes']):
+            raise ValueError('Inbox-app payload hash mismatch: ' + str(relative))
+        destination = patch_dir / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if source.resolve() != destination.resolve():
+            shutil.copy2(source, destination)
+        copied[str(relative)] = expected
+
+    # Sparse bundles resolve main/resource files by adjacent filename. Copy
+    # the complete CompDB-verified composition, not just package arguments.
+    for payload in app_lock['files']:
+        name = payload['name']
+        if not name or Path(name).is_absolute() or '..' in Path(name).parts or any(char in name for char in ('\\', ':')):
+            raise ValueError('Invalid inbox-app payload filename')
+        copy_app_payload({'path':'apps/'+name,'sha256':payload['sha256'],'bytes':payload['size']})
+    for app in apps['apps']:
+        if not re.fullmatch(r'[A-Za-z0-9_.-]+', app.get('name', '')):
+            raise ValueError('Inbox app requires its actual package identity name')
+        if bool(app.get('license')) == bool(app.get('skip_license')):
+            raise ValueError('Each inbox app needs a license or explicit skip_license=true')
+        payloads = [app['package']] + app.get('dependencies', [])
+        if app.get('license'):
+            payloads.append(app['license'])
+        for payload in payloads:
+            copy_app_payload(payload)
+    private_json(patch_dir / 'inbox-apps.lock.json', app_lock)
+    private_json(patch_dir / 'inbox-apps.json', apps)
+    return apps
 
 
 def prepare(profile_id, config, run_dir, password=None):
@@ -271,6 +281,13 @@ def prepare(profile_id, config, run_dir, password=None):
             raise ValueError('Insider media requires the UUP inbox-app bundle, or explicit inbox_apps_embedded=true for media that already contains those applications')
     else:
         bundle = json.loads((seed_dir / 'patches/bundle.json').read_text(encoding='utf-8-sig'))
+        if profile_id == 'server2025' and media.get('post_install_bundle'):
+            supplement = Path(media['post_install_bundle']).expanduser()
+            if not supplement.is_absolute():
+                supplement = ROOT / supplement
+            # The public complete UUP release can predate the newest Catalog CU.
+            # Only apps come from this supplement; Catalog remains authoritative.
+            merge_inbox_bundle(seed_dir / 'patches', supplement, profile_id)
     if conversion:
         target = conversion.get('target_edition', 'ServerStandard')
         if target not in ('ServerStandard', 'ServerDatacenter'):
@@ -476,6 +493,11 @@ def main():
             env = os.environ.copy()
             env['PROXMOX_API_TOKEN'] = token_for(config)
             env['MOXPACK_VM_PASSWORD'] = password
+            # Generated CDs can be several GiB. Keep Packer's temporary copies
+            # on the run filesystem instead of filling a shared /tmp tmpfs.
+            temporary_dir = run_dir / 'tmp'
+            temporary_dir.mkdir(mode=0o700)
+            env['TMPDIR'] = str(temporary_dir)
             # Packer debug logs can contain request bodies; use the redacted log.
             env.pop('PACKER_LOG_PATH', None)
             env.pop('PACKER_LOG', None)

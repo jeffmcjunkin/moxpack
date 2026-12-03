@@ -7,6 +7,18 @@ param(
     [switch]$Execute
 )
 . (Join-Path $PSScriptRoot 'Common.ps1')
+function Protect-MoxpackConversionLogs([string]$Directory, [string]$ProductKey) {
+    # DISM can echo its command line to its diagnostic log. Retain diagnostics
+    # while removing the exact supplied key, including on failed conversions.
+    foreach ($name in @('edition-conversion.log','edition-conversion.stdout','edition-conversion.stderr')) {
+        $path = Join-Path $Directory $name
+        if (Test-Path -LiteralPath $path) {
+            $contents = [System.IO.File]::ReadAllText($path)
+            $redacted = [regex]::Replace($contents, [regex]::Escape($ProductKey), '[REDACTED]', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+            [System.IO.File]::WriteAllText($path, $redacted, (New-Object System.Text.UTF8Encoding($false)))
+        }
+    }
+}
 $current = (Get-WindowsEdition -Online).Edition
 $targets = @(& "$env:SystemRoot\System32\dism.exe" /English /Online /Get-TargetEditions)
 if ($LASTEXITCODE -ne 0) { throw 'Cannot query supported edition conversions' }
@@ -35,7 +47,9 @@ try {
     Write-MoxpackJson $report (Join-Path $MoxpackRoot 'edition-conversion.json')
     Write-Output 'Edition conversion completed; reboot and verify the non-evaluation edition before patching/sealing.'
 } finally {
-    $key = $null
-    Remove-Item -LiteralPath $ProductKeyFile -Force -ErrorAction SilentlyContinue
+    try { Protect-MoxpackConversionLogs -Directory $private -ProductKey $key } finally {
+        $key = $null
+        Remove-Item -LiteralPath $ProductKeyFile -Force -ErrorAction SilentlyContinue
+    }
 }
 exit 3010

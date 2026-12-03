@@ -40,4 +40,23 @@ Expect-Action $ambiguous 'server2012r2' 'include' $allowlisted
 $failedClosed = $false
 try { Test-MoxpackUpdateIncluded $ambiguous 'server2012r2' '' | Out-Null } catch { $failedClosed = $true }
 if (-not $failedClosed) { throw 'Unknown public/ESU eligibility must stop provisioning for review' }
-Write-Output ('Parsed {0} guest scripts and passed 12 update-policy cases.' -f $scripts.Count)
+# Exercise log redaction without importing the administrator-only conversion
+# script or invoking DISM. The function handles both UTF-16 and UTF-8 logs.
+$conversionTokens = $null
+$conversionErrors = $null
+$conversionAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'scripts/windows/Convert-ServerEdition.ps1'), [ref]$conversionTokens, [ref]$conversionErrors)
+$redactor = $conversionAst.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Protect-MoxpackConversionLogs' }, $true)
+. ([scriptblock]::Create($redactor.Extent.Text))
+$scratch = Join-Path ([System.IO.Path]::GetTempPath()) ('moxpack-conversion-test-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory $scratch | Out-Null
+try {
+    $fixtureKey = 'AAAAA-BBBBB-CCCCC-DDDDD-EEEEE'
+    [System.IO.File]::WriteAllText((Join-Path $scratch 'edition-conversion.log'), ('diagnostic /ProductKey:' + $fixtureKey), [System.Text.Encoding]::Unicode)
+    [System.IO.File]::WriteAllText((Join-Path $scratch 'edition-conversion.stdout'), ('result ' + $fixtureKey.ToLowerInvariant()), [System.Text.Encoding]::UTF8)
+    Protect-MoxpackConversionLogs $scratch $fixtureKey
+    foreach ($file in Get-ChildItem -LiteralPath $scratch) {
+        $contents = [System.IO.File]::ReadAllText($file.FullName)
+        if ($contents -match [regex]::Escape($fixtureKey) -or $contents -notmatch '\[REDACTED\]') { throw 'Conversion diagnostics retained the supplied product key' }
+    }
+} finally { Remove-Item -LiteralPath $scratch -Recurse -Force }
+Write-Output ('Parsed {0} guest scripts, passed 12 update-policy cases, and verified conversion-log redaction.' -f $scripts.Count)

@@ -23,7 +23,7 @@ try {
     }
     $inboxApps = Join-Path $MoxpackRoot 'patches\inbox-apps.json'
     if (Test-Path -LiteralPath $inboxApps) {
-        & (Join-Path $PSScriptRoot 'Install-InboxApps.ps1') -ManifestPath $inboxApps
+        & (Join-Path $PSScriptRoot 'Install-InboxApps.ps1') -ManifestPath $inboxApps -ProfileId $ProfileId
     }
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     & tzutil.exe /s $TimeZone

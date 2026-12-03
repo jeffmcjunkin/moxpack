@@ -26,6 +26,11 @@ import uup_media as media
 NS = {"i": "http://schemas.microsoft.com/embedded/2004/10/ImageUpdate"}
 APP_COMPDB = "DesktopTargetCompDB_App_Neutral.xml"
 EDITION_COMPDB = "DesktopTargetCompDB_professional_en-us.xml"
+COMPDBS = {
+    "windows11-insider": (APP_COMPDB, EDITION_COMPDB),
+    "server2025": ("ServerTargetCompDB_App_Neutral.xml",
+                   "ServerTargetCompDB_ServerStandard_en-us.xml"),
+}
 
 
 def extract_member(cab: Path, member: str) -> bytes:
@@ -39,6 +44,9 @@ def extract_member(cab: Path, member: str) -> bytes:
 
 
 def read_composition(lock: dict, directory: Path) -> tuple[bytes, bytes]:
+    profile_id = lock.get("profile_id", "windows11-insider")
+    if profile_id not in COMPDBS:
+        raise media.MediaError("This profile has no supported separate inbox-app composition: " + profile_id)
     candidates = [f for f in lock["files"] if f["name"].lower().endswith(".aggregatedmetadata.cab")]
     if len(candidates) != 1:
         raise media.MediaError("Expected one locked AggregatedMetadata CAB")
@@ -47,15 +55,16 @@ def read_composition(lock: dict, directory: Path) -> tuple[bytes, bytes]:
     if not media.verify_payload(cab, entry):
         raise media.MediaError("Missing/corrupt AggregatedMetadata CAB; run UUP download first")
     documents = []
-    with tempfile.TemporaryDirectory(prefix="uup-app-metadata-") as temporary:
-        for name in (APP_COMPDB, EDITION_COMPDB):
+    with tempfile.TemporaryDirectory(prefix="uup-app-metadata-", dir=directory.parent) as temporary:
+        for name in COMPDBS[profile_id]:
             nested = Path(temporary) / (name + ".cab")
             nested.write_bytes(extract_member(cab, name + ".cab"))
             documents.append(extract_member(nested, name))
     return tuple(documents)
 
 
-def composition(app_xml: bytes, edition_xml: bytes, api_files: dict) -> tuple[list[dict], list[dict], dict[str, bytes]]:
+def composition(app_xml: bytes, edition_xml: bytes, api_files: dict,
+                profile_id: str = "windows11-insider") -> tuple[list[dict], list[dict], dict[str, bytes]]:
     app_root = ET.fromstring(app_xml)
     edition_root = ET.fromstring(edition_xml)
     for root in (app_root, edition_root):
@@ -67,6 +76,21 @@ def composition(app_xml: bytes, edition_xml: bytes, api_files: dict) -> tuple[li
     packages = {p.attrib["ID"]: p for p in app_root.findall("i:Packages/i:Package", NS)}
     wanted = [f.attrib["FeatureID"] for f in edition_root.findall(".//i:Feature", NS)
               if f.attrib.get("Group") == "PreinstalledApps"]
+    if not wanted and profile_id == "server2025":
+        # Server's full-media CompDB has no app feature references. Its
+        # Server_Apps CompDB declares the preinstalled applications directly.
+        # Limit this route to the known Standard Desktop Experience profile.
+        edition_features = edition_root.findall("i:Features/i:Feature", NS)
+        valid = (app_root.attrib.get("Product") == "Server"
+                 and edition_root.attrib.get("Product") == "Server"
+                 and any(f.attrib.get("FeatureID") == "ServerStandard_en-us"
+                         and f.attrib.get("Type") == "DesktopMediaFull"
+                         and f.attrib.get("Family") == "Server" for f in edition_features))
+        if not valid:
+            raise media.MediaError("Expected Server Standard Desktop Experience app composition")
+        wanted = [identity for identity, f in features.items()
+                  if f.attrib.get("Group") == "PreinstalledApps"
+                  and f.attrib.get("Type") != "MSIXFramework"]
     if not wanted:
         raise media.MediaError("Edition CompDB contains no inbox apps")
     ordered, visiting, done = [], set(), set()
@@ -85,7 +109,13 @@ def composition(app_xml: bytes, edition_xml: bytes, api_files: dict) -> tuple[li
 
     for identity in wanted:
         visit(identity)
-    available = {f["name"]: f for f in media.file_manifest(api_files)}
+    # The unfiltered Server release includes unrelated FODs whose filenames
+    # differ only by case. Validate only the exact names referenced by this
+    # signed app CompDB; unrelated OS payloads are not part of this bundle.
+    app_names = {PureWindowsPath(p.attrib["Path"]).name
+                 for p in app_root.findall("i:Packages/i:Package/i:Payload/i:PayloadItem", NS)}
+    available = {f["name"]: f for f in media.file_manifest(
+        {name: props for name, props in api_files.items() if name in app_names})}
     payloads, licenses, apps, primary = {}, {}, [], {}
 
     def framework_dependencies(identity: str) -> list[str]:
@@ -207,13 +237,20 @@ def export(lock: dict, directory: Path, output: Path, jobs: int = 4, plan_only: 
     if not 1 <= jobs <= 8:
         raise media.MediaError("Download concurrency must be between 1 and 8")
     app_xml, edition_xml = read_composition(lock, directory)
-    live = media.api("get.php", id=lock["update_id"], lang="neutral", edition="APP", noLinks=int(plan_only))
-    apps, payloads, licenses = composition(app_xml, edition_xml, live.get("files"))
+    # Server APP selection currently exposes frameworks only even though the
+    # complete release file set includes its app bundles and resources.
+    if lock.get("profile_id") == "server2025":
+        live = media.api("get.php", id=lock["update_id"], noLinks=int(plan_only))
+    else:
+        live = media.api("get.php", id=lock["update_id"], lang="neutral", edition="APP", noLinks=int(plan_only))
+    apps, payloads, licenses = composition(app_xml, edition_xml, live.get("files"),
+                                         lock.get("profile_id", "windows11-insider"))
     app_dir = output / "apps"
     app_dir.mkdir(parents=True, exist_ok=True)
-    manifest = {"schema_version": 1, "profile_id": "windows11-insider", "apps": apps,
+    profile_id = lock.get("profile_id", "windows11-insider")
+    manifest = {"schema_version": 1, "profile_id": profile_id, "apps": apps,
                 "update_id": lock["update_id"], "target_build": lock["build"], "source": lock["source"]}
-    app_lock = {"schema_version": 1, "update_id": lock["update_id"], "files": payloads,
+    app_lock = {"schema_version": 1, "profile_id": profile_id, "update_id": lock["update_id"], "files": payloads,
                 "app_compdb_sha256": hashlib.sha256(app_xml).hexdigest(),
                 "edition_compdb_sha256": hashlib.sha256(edition_xml).hexdigest()}
     media.write_json(output / "inbox-apps.plan.lock.json", app_lock)

@@ -71,6 +71,13 @@ from Microsoft, and converts them into an ISO. Linux conversion does not integra
 cumulative updates: its post-install bundle is applied inside Windows and the
 final build number is verified. Keep the lock to reproduce the same image later.
 
+The UUP helper also obtains non-evaluation Server 2022 and 2025 Standard media.
+For Server 2012 R2, 2016, and 2019, the optional
+[official evaluation-media and conversion workflow](docs/evaluation-conversion.md)
+downloads Microsoft's installers and configures supported edition conversion.
+Conversion requires explicit opt-in; the final audit still rejects evaluation
+editions. Neither media path supplies activation or a license.
+
 ## What “updated” means
 
 The normal build refreshes the current OS cumulative update from Microsoft's

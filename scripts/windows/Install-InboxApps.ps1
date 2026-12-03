@@ -1,8 +1,11 @@
 #Requires -RunAsAdministrator
-param([Parameter(Mandatory=$true)][string]$ManifestPath)
+param(
+    [Parameter(Mandatory=$true)][string]$ManifestPath,
+    [Parameter(Mandatory=$true)][ValidateSet('windows11-insider','server2025')][string]$ProfileId
+)
 . (Join-Path $PSScriptRoot 'Common.ps1')
 $manifest = Read-MoxpackManifest $ManifestPath
-if ($manifest.profile_id -ne 'windows11-insider' -or -not $manifest.apps) { throw 'Unexpected or empty inbox-app manifest' }
+if ($manifest.profile_id -ne $ProfileId -or -not $manifest.apps) { throw 'Inbox-app manifest is empty or belongs to a different Windows profile' }
 $bundleRoot = (Resolve-Path (Split-Path -Parent $ManifestPath)).Path.TrimEnd('\') + '\'
 
 function Get-VerifiedAppPayload($Payload) {

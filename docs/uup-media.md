@@ -1,7 +1,8 @@
-# Windows 11 Insider media
+# Non-evaluation UUP media
 
 `tools/uup_media.py` obtains Windows 11 Pro x64 (`PROFESSIONAL`, `en-us`)
-installation media from [UUP dump](https://uupdump.net/). It uses their
+installation media, plus Windows Server 2022/2025 Standard Desktop Experience,
+from [UUP dump](https://uupdump.net/). It uses their
 [public JSON API](https://git.uupdump.net/uup-dump/json-api), and downloads the
 payloads from Microsoft's delivery servers. It does not download a third-party
 prebuilt Windows ISO or supply an activation entitlement.
@@ -15,7 +16,7 @@ fails instead of silently falling back to an older release.
 
 ## Build media on Linux
 
-Install Python 3.9+, curl and the upstream converter's dependencies. On Debian or
+Install Python 3.9+, curl 7.71+ and the upstream converter's dependencies. On Debian or
 Ubuntu:
 
 ```sh
@@ -35,20 +36,80 @@ payload sizes and SHA256 hashes. Downloading re-fetches expiring Microsoft URLs,
 requires that the payload manifest still matches the lock, and verifies every
 payload before using it. Downloads use four concurrent transfers by default;
 `download --jobs 1` through `--jobs 8` controls concurrency. A repeated download
-skips verified files. Keep the lock
+skips verified files and resumes interrupted `.partial` files. Keep the lock
 to rebuild the same release; rerun `resolve` explicitly to select a newer one.
 Use `resolve --id UUID` to pin a particular listed Insider release.
 
 Allow at least 30 GiB of working disk space. Conversion uses a pinned, hash-checked
 version of the official [multiplatform converter](https://git.uupdump.net/uup-dump/converter)
-in its own temporary directory. Existing output ISOs are never overwritten.
+in its own temporary directory on the output filesystem, including the upstream
+converter's `TMPDIR`; large image work does not consume a shared `/tmp` tmpfs.
+Existing output ISOs are never overwritten.
 Conversion creates both `windows11-insider.iso` and
 `windows11-insider.manifest.json` with the ISO's SHA256 and the base/target builds.
 On Debian, the helper adds `genisoimage -allow-limited-size` through a scoped
 wrapper so installation WIMs larger than 4 GiB can be represented in the ISO's
 UDF filesystem. The pinned upstream converter itself is not modified.
+Before ISO creation, the same wrapper repairs Setup boot index 2: it removes
+WinRE's inherited `CustomShell` and adds `winpeshl.ini` to launch `wpeinit.exe`
+then `sources/setup.exe`. Without this, recent WinRE-derived images can boot
+the recovery keyboard screen despite being labeled Windows Setup. The startup
+file is read back from the WIM, and index 2 is marked bootable.
+Both WIMs also pass `wimlib-imagex verify` resource integrity checks before packing.
 If conversion fails, its temporary workspace is retained and its path printed for
 diagnosis. Successful conversion removes only its own temporary workspace.
+
+## Windows Server 2022 and 2025
+
+These profiles select real `SERVERSTANDARD` media, with no evaluation conversion.
+They pin known complete releases rather than claiming that the media is fully
+patched. Existing Catalog patch bundles remain authoritative for the installed
+guest's final minimum build.
+
+| Profile | Default UUP UUID | Base image | Complete release |
+| --- | --- | --- | --- |
+| `server2022` | `20038707-61c3-4a93-ba52-ef3625cd44b7` | 20348.1 | 20348.5870 |
+| `server2025` | `5d8b7dca-51fa-476c-8832-717bd618a211` | 26100.1 | 26100.33822 |
+
+```sh
+python3 tools/uup_media.py resolve --profile server2022 --output .state/uup-server2022/lock.json
+python3 tools/uup_media.py download --lock .state/uup-server2022/lock.json --directory .state/uup-server2022/UUPs --jobs 4
+python3 tools/uup_media.py convert --lock .state/uup-server2022/lock.json --directory .state/uup-server2022/UUPs --output .state/uup-server2022/server2022.iso
+
+python3 tools/uup_media.py resolve --profile server2025 --output .state/uup-server2025/lock.json
+python3 tools/uup_media.py download --lock .state/uup-server2025/lock.json --directory .state/uup-server2025/UUPs --jobs 4
+python3 tools/uup_media.py convert --lock .state/uup-server2025/lock.json --directory .state/uup-server2025/UUPs --output .state/uup-server2025/server2025.iso
+python3 tools/uup_apps.py --lock .state/uup-server2025/lock.json --directory .state/uup-server2025/UUPs --output .state/uup-server2025/post-install --jobs 4
+```
+
+`resolve --profile ... --id UUID` permits an explicit release override only
+within that Server product's build family and x64 architecture, with a complete
+non-evaluation Standard metadata ESD. The converter checks the ESD's edition,
+architecture, build family, and Desktop Experience installation type.
+
+Server 2022 has no separate inbox-app bundle. Server 2025's Server App CompDB
+declares four preinstalled apps (App Installer, Feedback Hub, Windows Security,
+Terminal) and their framework dependencies. Its edition CompDB does not repeat
+the app references, so the exporter uses those Server preinstalled features.
+The UUP API's filtered APP view omits these app bundles; the exporter matches
+their exact CompDB hashes against the complete release file set instead.
+The resulting supplement contains only inbox apps, never a replacement Catalog
+patch manifest. Configure `media.server2025.post_install_bundle` to its output.
+
+## Repairing previously generated Setup media
+
+Existing UUP ISOs created before the boot startup correction can be repacked
+without downloading UUPs or recompressing `install.wim`:
+
+```sh
+python3 tools/uup_media.py repair-boot --iso .state/uup/windows11-insider.iso --output .state/uup/windows11-insider-setup.iso
+```
+
+This requires `7z` or `7zz` in addition to the conversion tools. It extracts the
+complete UDF filesystem (preserving files larger than 4 GiB), changes only the
+Setup startup in `boot.wim`, hashes `install.wim` before/after, and creates a new
+bootable ISO with a new checksum manifest. Keep the source until the replacement
+has successfully booted Windows Setup.
 
 ## Updating the installed guest
 

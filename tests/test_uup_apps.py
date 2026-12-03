@@ -101,6 +101,23 @@ class InboxCompositionTests(unittest.TestCase):
         with self.assertRaises(apps.media.MediaError):
             apps.composition(ET.tostring(root), ET.tostring(edition), api)
 
+    def test_server_full_media_uses_preinstalled_app_features_and_filters_unrelated_fods(self):
+        root, edition, api, _ = self.fixture()
+        root.set("Product", "Server")
+        edition.set("Product", "Server")
+        for feature in root.findall("i:Features/i:Feature", apps.NS):
+            feature.set("Group", "PreinstalledApps")
+        feature = edition.find("i:Features/i:Feature", apps.NS)
+        feature.attrib = {"FeatureID": "ServerStandard_en-us", "Type": "DesktopMediaFull", "Family": "Server"}
+        api["unrelated.cab"] = {"size": 1, "sha256": "a" * 64}
+        api["UNRELATED.cab"] = {"size": 1, "sha256": "b" * 64}
+        result, files, _ = apps.composition(ET.tostring(root), ET.tostring(edition), api, "server2025")
+        self.assertEqual([x["name"] for x in result], ["Microsoft.Framework", "Microsoft.Example"])
+        self.assertEqual(len(files), 4)
+        feature.set("FeatureID", "ServerStandardCore_en-us")
+        with self.assertRaises(apps.media.MediaError):
+            apps.composition(ET.tostring(root), ET.tostring(edition), api, "server2025")
+
     def test_sparse_bundle_nested_stub_alias_and_missing_payload(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)

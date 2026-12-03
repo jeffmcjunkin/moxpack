@@ -160,6 +160,28 @@ class MediaStagingTests(unittest.TestCase):
             self.assertIn('root@bastion.example.test', argv)
             self.assertNotIn('shell', run.call_args.kwargs)
 
+    def test_private_known_hosts_is_passed_without_relaxing_host_checking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            known_hosts = Path(tmp) / 'verified host keys'
+            known_hosts.write_text('pve.example.test ssh-ed25519 verified-fixture-key\n')
+            args, _, _ = self.fixture(Path(tmp), '--known-hosts', str(known_hosts))
+            stage.validate_options(args)
+            remote = stage.SSH(args)
+            self.assertIn('UserKnownHostsFile="' + str(known_hosts.resolve()) + '"', remote.prefix)
+            self.assertIn('StrictHostKeyChecking=yes', remote.prefix)
+            self.assertNotIn('StrictHostKeyChecking=no', remote.prefix)
+            self.assertEqual(known_hosts.read_text(), 'pve.example.test ssh-ed25519 verified-fixture-key\n')
+
+    def test_missing_known_hosts_fails_before_connecting_or_changing_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args, config, _ = self.fixture(Path(tmp), '--known-hosts', str(Path(tmp) / 'missing'))
+            before = config.read_bytes()
+            remote = FakeSSH()
+            with self.assertRaisesRegex(stage.StageError, 'verified SSH host keys'):
+                stage.stage(args, remote)
+            self.assertEqual(remote.calls, [])
+            self.assertEqual(config.read_bytes(), before)
+
     def test_virtio_download_is_cached_and_pin_enforced(self):
         with tempfile.TemporaryDirectory() as tmp:
             pin = ('fixture.iso', stage.ARCHIVE + 'fixture/fixture.iso', CHECKSUM['sha256'])
