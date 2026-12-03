@@ -43,7 +43,10 @@ def load_module(name, path):
 
 
 def profiles():
-    return {p.stem: json.loads(p.read_text()) for p in sorted((ROOT / 'profiles').glob('*.json'))}
+    # macOS archive/copy tools can add AppleDouble ._*.json metadata sidecars.
+    # Hidden files are not OS profiles and need not contain JSON.
+    return {p.stem: json.loads(p.read_text()) for p in sorted((ROOT / 'profiles').glob('*.json'))
+            if not p.name.startswith('.')}
 
 
 def selected(names):
