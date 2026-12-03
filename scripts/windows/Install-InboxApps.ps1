@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory=$true)][ValidateSet('windows11-insider','server2025')][string]$ProfileId
 )
 . (Join-Path $PSScriptRoot 'Common.ps1')
+. (Join-Path $PSScriptRoot 'InboxAppVersions.ps1')
 $manifest = Read-MoxpackManifest $ManifestPath
 if ($manifest.profile_id -ne $ProfileId -or -not $manifest.apps) { throw 'Inbox-app manifest is empty or belongs to a different Windows profile' }
 $bundleRoot = (Resolve-Path (Split-Path -Parent $ManifestPath)).Path.TrimEnd('\') + '\'
@@ -47,10 +48,8 @@ try {
         # Provision for every user's first sign-in. Avoid Store per-user installs,
         # which can leave packages that prevent Sysprep from generalizing Windows.
         Add-AppxProvisionedPackage @arguments | Out-Null
-        $installed = @(Get-AppxProvisionedPackage -Online | Where-Object { $_.DisplayName -eq $app.name })
-        if ($installed.Count -eq 0) { throw ('Inbox app was not provisioned: ' + $app.name) }
-        if ($app.version -and -not @($installed | Where-Object { [version]$_.Version -ge [version]$app.version }).Count) { throw ('Inbox app version is older than its manifest: ' + $app.name) }
-        $receipt.packages += @{name=$app.name; package_sha256=$app.package.sha256; provisioned=@($installed | Select-Object DisplayName,Version,Architecture,PackageName)}
+        $versions = Get-MoxpackInboxAppVersions $app
+        $receipt.packages += @{name=$app.name; package_sha256=$app.package.sha256; provisioned=$versions.provisioned; versions=$versions}
     }
     $receipt.passed = $true
     $receipt.completed_at = [DateTime]::UtcNow.ToString('o')

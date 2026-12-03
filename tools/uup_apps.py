@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 from pathlib import Path, PureWindowsPath
+import re
 import shutil
 import subprocess
 import sys
@@ -162,16 +163,25 @@ def composition(app_xml: bytes, edition_xml: bytes, api_files: dict,
         if selected is None:
             raise media.MediaError("Inbox app has no installable package: " + identity)
         primary[identity] = selected[0]
-        # Provisioned-package queries report the main package version, which
-        # can differ from its sparse bundle's version (for example Store).
-        version = choices.get("MSIXMainPackage", selected)[1]
+        # DISM reports the provisioned container's version; Appx Main reports
+        # the application version. Store is one example where they differ.
+        bundled = "MSIXBundlePackage" in choices
+        main = choices.get("MSIXMainPackage") if bundled else selected
+        version = main[1] if main else None
         app = {"name": identity.rsplit("_", 1)[0], "version": version,
+               "main_version": version, "provisioned_version": selected[1],
+               "bundle_version": selected[1] if bundled else None,
+               "package_kind": "bundle" if bundled else "main",
+               "main_architecture": None,
                "package": selected[0], "dependencies": [primary[name]
                for name in framework_dependencies(identity)]}
+        if main:
+            app["main_package"] = main[0]
         if feature.attrib.get("Type") == "MSIXFramework":
             # DISM installs frameworks through an application's dependency
             # list, not as independently provisioned applications.
             app["framework"] = True
+            app["package_kind"] = "framework"
         license_text = next((c.text for c in feature.findall("i:CustomInformation/i:CustomInfo", NS)
                              if c.attrib.get("Key") == "licensedata"), None)
         if license_text:
@@ -187,6 +197,71 @@ def composition(app_xml: bytes, edition_xml: bytes, api_files: dict,
             raise media.MediaError("Non-framework inbox app has no offline license: " + identity)
         apps.append(app)
     return apps, sorted(payloads.values(), key=lambda p: p["name"]), licenses
+
+
+def verify_package_versions(output: Path, apps: list[dict]) -> None:
+    """Bind both expected versions to the manifests in the locked packages.
+
+    A complete bundle may embed its main packages (Clipchamp), whereas sparse
+    bundles reference separately locked main payloads. Both layouts retain
+    distinct signed bundle and application identities.
+    """
+    def document(reference: dict, member: str) -> tuple[ET.Element, set[str]]:
+        path = output / reference["path"]
+        if not media.verify_payload(path, {"size":reference["bytes"], "sha256":reference["sha256"]}):
+            raise media.MediaError("Unverified app version payload: " + reference["path"])
+        with zipfile.ZipFile(path) as archive:
+            return ET.fromstring(archive.read(member)), set(archive.namelist())
+
+    def require_version(value: str) -> str:
+        if not isinstance(value, str) or not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", value):
+            raise media.MediaError("App manifest lacks a four-part version")
+        return value
+
+    for app in apps:
+        bundled = app["package_kind"] == "bundle"
+        if (bundled and app.get("bundle_version") != app["provisioned_version"]) or (not bundled and app.get("bundle_version")):
+            raise media.MediaError("Inconsistent expected container version: " + app["name"])
+        member = "AppxMetadata/AppxBundleManifest.xml" if bundled else "AppxManifest.xml"
+        root, members = document(app["package"], member)
+        identity = root.find("{*}Identity")
+        if (identity is None or identity.get("Name") != app["name"] or
+                identity.get("Version") != app["provisioned_version"]):
+            raise media.MediaError("CompDB/package identity or version mismatch: " + app["name"])
+        require_version(identity.get("Version"))
+        if bundled:
+            candidates = [p for p in root.findall("{*}Packages/{*}Package") if p.get("Type") == "application"]
+            if app.get("main_package"):
+                name = PureWindowsPath(app["main_package"]["path"]).name
+                candidates = [p for p in candidates if p.get("FileName", "").replace("\\", "/") == name]
+            else:
+                # Full bundles can embed architecture-specific application
+                # packages without separate CompDB MSIXMainPackage entries.
+                candidates = [p for p in candidates if p.get("FileName") in members]
+                candidates = next(([p for p in candidates if p.get("Architecture") == arch]
+                                   for arch in ("x64", "neutral", "x86")
+                                   if any(p.get("Architecture") == arch for p in candidates)), [])
+            if len(candidates) != 1:
+                raise media.MediaError("Ambiguous/missing signed main package: " + app["name"])
+            main_identity = candidates[0]
+            main_version = require_version(main_identity.get("Version"))
+            architecture = main_identity.get("Architecture")
+            if app.get("main_package"):
+                main_root, _ = document(app["main_package"], "AppxManifest.xml")
+                direct = main_root.find("{*}Identity")
+                if (direct is None or direct.get("Name") != app["name"] or
+                        direct.get("Version") != main_version or
+                        direct.get("ProcessorArchitecture") != architecture):
+                    raise media.MediaError("Signed bundle/main identity mismatch: " + app["name"])
+        else:
+            main_version = require_version(identity.get("Version"))
+            architecture = identity.get("ProcessorArchitecture")
+        if architecture not in ("x64", "x86", "neutral"):
+            raise media.MediaError("Unsupported selected inbox application architecture: " + str(architecture))
+        if app.get("main_version") and app["main_version"] != main_version:
+            raise media.MediaError("CompDB/package main version mismatch: " + app["name"])
+        app["main_version"] = app["version"] = main_version
+        app["main_architecture"] = architecture
 
 
 def bundle_sidecars(directory: Path, payloads: list[dict]) -> list[dict]:
@@ -279,6 +354,7 @@ def export(lock: dict, directory: Path, output: Path, jobs: int = 4, plan_only: 
                 print("Verified inbox payloads: %d/%d" % (completed, len(outstanding)), flush=True)
     for name, data in licenses.items():
         (app_dir / name).write_bytes(data)
+    verify_package_versions(output, apps)
     aliases = bundle_sidecars(app_dir, payloads)
     app_lock["files"] += aliases
     media.write_json(output / "inbox-apps.lock.json", app_lock)

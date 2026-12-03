@@ -176,9 +176,24 @@ are included in the lock and must retain their relative directories. Frameworks
 are installed through each app's transitive dependency list; DISM does not
 support provisioning frameworks as standalone applications.
 
-The Windows provisioner installs full apps for all users before updating and Sysprep,
-then verifies provisioned package identities and main-package versions. It does
-not trigger per-user Microsoft Store downloads. Settings is part of the OS image.
+The Windows provisioner installs full apps for all users before updating and Sysprep.
+Bundle versions and main application versions are separate signed identities:
+for example, Store's bundle can be `2026.1113.647.0` while its x64 main package is
+`22604.1400.0.0`. The exporter records `provisioned_version`, `bundle_version`,
+`main_version`, and `main_architecture`, checking the identities in the locked
+bundle/main manifests. Full bundles with embedded main packages are supported.
+The legacy `version` field remains an alias for `main_version`.
+
+Installation and final audit both verify the provisioned container using
+`Get-AppxProvisionedPackage`, the application using `Get-AppxPackage -AllUsers
+-PackageTypeFilter Main`, and bundled containers using `-PackageTypeFilter Bundle`.
+Each version must meet its own expected minimum; the provisioned and deployed
+bundle versions must also match. Receipts preserve both identities. Regenerate
+older app manifests before building; an ambiguous single-version manifest is
+not accepted. This follows Microsoft's separate [provisioned image](https://learn.microsoft.com/en-us/powershell/module/dism/get-appxprovisionedpackage?view=windowsserver2025-ps)
+and [all-user package APIs](https://learn.microsoft.com/en-us/powershell/module/appx/get-appxpackage?view=windows-11).
+The workflow does not trigger per-user Microsoft Store downloads. Settings is
+part of the OS image.
 
 For build 29712.1013, this is 58 apps/frameworks, 2,757 payloads, approximately
 1.99 GB, and 50 signed offline app licenses. The composition is derived afresh

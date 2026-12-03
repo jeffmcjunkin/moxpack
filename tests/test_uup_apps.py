@@ -1,4 +1,5 @@
 import base64
+import copy
 import hashlib
 import importlib.util
 from pathlib import Path
@@ -53,9 +54,51 @@ class InboxCompositionTests(unittest.TestCase):
         self.assertTrue(result[0]["framework"])
         self.assertEqual(result[1]["package"]["path"], "apps/example.msixbundle")
         self.assertEqual(result[1]["version"], "3.0.0.0")
+        self.assertEqual(result[1]["main_version"], "3.0.0.0")
+        self.assertEqual(result[1]["provisioned_version"], "1.0.0.0")
+        self.assertEqual(result[1]["bundle_version"], "1.0.0.0")
         self.assertEqual(result[1]["dependencies"][0]["path"], "apps/framework.appx")
         self.assertEqual(len(payloads), 4)
         self.assertEqual(licenses["Microsoft.Example_publisher.xml"], license_text.encode())
+
+    def test_signed_bundle_and_main_versions_are_independent_and_both_verified(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            (output/'apps').mkdir()
+            def payload(name, member, content):
+                path=output/'apps'/name
+                with zipfile.ZipFile(path,'w') as archive:
+                    archive.writestr(member,content)
+                return {'path':'apps/'+name,'bytes':path.stat().st_size,'sha256':hashlib.sha256(path.read_bytes()).hexdigest()}
+            main=payload('main.msix','AppxManifest.xml','<Package><Identity Name="Microsoft.WindowsStore" Version="22604.1400.0.0" ProcessorArchitecture="x64"/></Package>')
+            bundle=payload('store.msixbundle','AppxMetadata/AppxBundleManifest.xml','<Bundle><Identity Name="Microsoft.WindowsStore" Version="2026.1113.647.0"/><Packages><Package Type="application" Version="22604.1400.0.0" Architecture="x64" FileName="main.msix"/></Packages></Bundle>')
+            original={'name':'Microsoft.WindowsStore','package_kind':'bundle','package':bundle,'main_package':main,'main_version':'22604.1400.0.0','provisioned_version':'2026.1113.647.0','bundle_version':'2026.1113.647.0'}
+            app=copy.deepcopy(original)
+            apps.verify_package_versions(output,[app])
+            self.assertEqual(app['version'],'22604.1400.0.0')
+            self.assertEqual(app['main_architecture'],'x64')
+            self.assertEqual(app['provisioned_version'],'2026.1113.647.0')
+            for field in ('main_version','provisioned_version','bundle_version','name'):
+                invalid=copy.deepcopy(original)
+                invalid[field]='1.0.0.0'
+                with self.subTest(field=field),self.assertRaises(apps.media.MediaError):
+                    apps.verify_package_versions(output,[invalid])
+            (output/main['path']).write_bytes(b'changed signed package')
+            with self.assertRaisesRegex(apps.media.MediaError,'Unverified'):
+                apps.verify_package_versions(output,[copy.deepcopy(original)])
+
+    def test_complete_bundle_uses_its_embedded_x64_application_version(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output=Path(temporary)
+            path=output/'clipchamp.msixbundle'
+            with zipfile.ZipFile(path,'w') as archive:
+                archive.writestr('AppxMetadata/AppxBundleManifest.xml','<Bundle><Identity Name="Clipchamp.Clipchamp" Version="4.5.10920.0"/><Packages><Package Type="application" Version="4.5.10921.0" Architecture="arm64" FileName="arm.msix"/><Package Type="application" Version="4.5.10922.0" Architecture="x64" FileName="x64.msix"/></Packages></Bundle>')
+                archive.writestr('arm.msix',b'embedded arm package')
+                archive.writestr('x64.msix',b'embedded x64 package')
+            app={'name':'Clipchamp.Clipchamp','package_kind':'bundle','provisioned_version':'4.5.10920.0','bundle_version':'4.5.10920.0','main_version':None,'package':{'path':path.name,'bytes':path.stat().st_size,'sha256':hashlib.sha256(path.read_bytes()).hexdigest()}}
+            apps.verify_package_versions(output,[app])
+            self.assertEqual(app['main_version'],'4.5.10922.0')
+            self.assertEqual(app['main_architecture'],'x64')
 
     def test_missing_or_mismatched_sidecar_fails(self):
         for change in ("missing", "hash", "size"):

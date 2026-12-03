@@ -8,6 +8,7 @@ param(
 )
 . (Join-Path $PSScriptRoot 'Common.ps1')
 . (Join-Path $PSScriptRoot 'UpdatePolicy.ps1')
+. (Join-Path $PSScriptRoot 'InboxAppVersions.ps1')
 $manifest = Read-MoxpackManifest $ManifestPath
 if ($manifest.profile_id -ne $ProfileId) { throw 'Patch manifest belongs to a different Windows profile' }
 $configuration = Get-Content (Join-Path $MoxpackRoot 'configuration.json') -Raw | ConvertFrom-Json
@@ -38,16 +39,21 @@ foreach ($kb in @($manifest.required_kbs)) {
 $agent = Get-Service -Name 'QEMU-GA' -ErrorAction SilentlyContinue
 if (-not $agent -or $agent.Status -ne 'Running') { $failures.Add('QEMU guest agent is not running') }
 $provisionedApps = @()
+$inboxAppVersions = @()
 $inboxManifestPath = Join-Path $MoxpackRoot 'patches\inbox-apps.json'
 if (Test-Path -LiteralPath $inboxManifestPath) {
     $inboxManifest = Read-MoxpackManifest $inboxManifestPath
     if ($inboxManifest.profile_id -ne $ProfileId) { throw 'Inbox-app manifest belongs to a different Windows profile' }
     $provisionedApps = @(Get-AppxProvisionedPackage -Online | Select-Object DisplayName,Version,Architecture,PackageName)
+    $mainApps = @(Get-AppxPackage -AllUsers -PackageTypeFilter Main)
+    $bundleApps = @(Get-AppxPackage -AllUsers -PackageTypeFilter Bundle)
     foreach ($app in @($inboxManifest.apps)) {
         if ($app.framework) { continue }
-        $matching = @($provisionedApps | Where-Object { $_.DisplayName -eq $app.name })
-        if (-not $matching.Count) { $failures.Add('Required inbox app is absent: ' + $app.name) }
-        if ($app.version -and -not @($matching | Where-Object { [version]$_.Version -ge [version]$app.version }).Count) { $failures.Add('Required inbox app version is absent: ' + $app.name + ' ' + $app.version) }
+        try {
+            $inboxAppVersions += Assert-MoxpackInboxAppVersions -App $app -Provisioned $provisionedApps -MainPackages $mainApps -BundlePackages $bundleApps
+        } catch {
+            $failures.Add('Inbox application verification failed: ' + $_.Exception.Message)
+        }
     }
 }
 $missing = @()
@@ -83,7 +89,7 @@ $audit = @{
     schema_version=1; profile_id=$ProfileId; verified_at=[DateTime]::UtcNow.ToString('o'); passed=($failures.Count -eq 0); failures=@($failures.ToArray());
     os=@{caption=$osInfo.Caption; edition=$edition; version=$osInfo.Version; build=$actualBuild; architecture=$osInfo.OSArchitecture; installation_type=$version.InstallationType; machine_sid=(Get-MoxpackMachineSid)};
     regional=@{timezone=$timezoneValue; keyboard=$tips; system_locale=(Get-WinSystemLocale).Name; culture=(Get-Culture).Name};
-    licensing=$licenses; installed_kbs=$kbs; enabled_features=$features; pending_reboot=$pendingReboot; provisioned_apps=$provisionedApps;
+    licensing=$licenses; installed_kbs=$kbs; enabled_features=$features; pending_reboot=$pendingReboot; provisioned_apps=$provisionedApps; inbox_app_versions=$inboxAppVersions;
     windows_update=@{scan_succeeded=$searchSucceeded; missing=$missing; excluded=$excluded; cutoff=$manifest.windows_update_cutoff};
     kernel=@{version=$kernel.VersionInfo.FileVersion; sha256=(Get-FileHash $kernel.FullName -Algorithm SHA256).Hash.ToLowerInvariant()};
     package_manifest_sha256=(Get-FileHash $ManifestPath -Algorithm SHA256).Hash.ToLowerInvariant();
