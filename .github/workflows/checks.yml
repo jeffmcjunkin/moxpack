@@ -1,0 +1,31 @@
+name: Repository checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Test build orchestration and media verification
+        run: |
+          python3 -m unittest discover -s tests -v
+          python3 -m unittest discover -s patches -p 'test_*.py' -v
+          python3 -m py_compile tools/*.py patches/*.py
+          pwsh -NoLogo -NoProfile -File tests/test_windows_policy.ps1
+          git diff --check
+      - name: Install pinned Packer
+        run: |
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/packer.zip" https://releases.hashicorp.com/packer/1.16.3/packer_1.16.3_linux_amd64.zip
+          printf '%s  %s\n' 9d625866a239583652e6ea210234abfd6416a27459cd482e5a03a845b9726d6c "$RUNNER_TEMP/packer.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/packer.zip" -d "$RUNNER_TEMP/packer-bin"
+      - name: Validate Packer configuration
+        run: |
+          "$RUNNER_TEMP/packer-bin/packer" fmt -check windows
+          "$RUNNER_TEMP/packer-bin/packer" init windows
+          "$RUNNER_TEMP/packer-bin/packer" validate -syntax-only windows

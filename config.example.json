@@ -1,0 +1,50 @@
+{
+  "proxmox_api_url": "https://pve.example.com:8006/api2/json",
+  "proxmox_api_token_id": "moxpack@pve!builder",
+  "token_env": "PROXMOX_API_TOKEN",
+  "proxmox_node": "pve",
+  "proxmox_storage_pool": "local-lvm",
+  "proxmox_iso_storage_pool": "local",
+  "proxmox_storage_format": "raw",
+  "network_bridge": "vmbr0",
+  "proxmox_skip_tls_verify": false,
+  "vmid_base": 9200,
+  "vm_cpu_cores": 4,
+  "vm_memory": 8192,
+  "media": {
+    "server2012r2": {
+      "iso_file": "local:iso/server2012r2.iso",
+      "sha256": "REPLACE_WITH_SHA256"
+    },
+    "server2016": {
+      "iso_file": "local:iso/server2016.iso",
+      "sha256": "REPLACE_WITH_SHA256"
+    },
+    "server2019": {
+      "iso_file": "local:iso/server2019.iso",
+      "sha256": "REPLACE_WITH_SHA256"
+    },
+    "server2022": {
+      "iso_file": "local:iso/server2022.iso",
+      "sha256": "REPLACE_WITH_SHA256"
+    },
+    "server2025": {
+      "iso_file": "local:iso/server2025.iso",
+      "sha256": "REPLACE_WITH_SHA256"
+    },
+    "windows11-insider": {
+      "iso_file": "local:iso/windows11-insider.iso",
+      "sha256": "REPLACE_WITH_SHA256"
+    }
+  },
+  "virtio": {
+    "modern": {
+      "iso_file": "local:iso/virtio-win-0.1.285.iso",
+      "sha256": "e14cf2b94492c3e925f0070ba7fdfedeb2048c91eea9c5a5afb30232a3976331"
+    },
+    "legacy": {
+      "iso_file": "local:iso/virtio-win-0.1.215.iso",
+      "sha256": "055597643f56c58f8fe657492d5d821acea570f8b7f7308c56892de3beb6223e"
+    }
+  }
+}

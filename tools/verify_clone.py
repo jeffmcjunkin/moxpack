@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""Boot a disposable clone and verify its generalization and unattended first boot."""
+import argparse
+import base64
+import json
+from pathlib import Path
+import re
+import secrets
+import time
+import urllib.parse
+
+from build import api_request as request, private_json, STATE
+
+
+# QGA runs this as SYSTEM, so inspect the logon desktop's keyboard rather than
+# mistaking SYSTEM's current-user language settings for Administrator's settings.
+GUEST_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+. 'C:\ProgramData\Moxpack\scripts\Common.ps1'
+$setup = Get-ItemProperty 'HKLM:\SYSTEM\Setup'
+$imageState = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Setup\State').ImageState
+$auditPath = Join-Path $MoxpackRoot 'audit.json'
+$audit = Get-Content -LiteralPath $auditPath -Raw | ConvertFrom-Json
+$seal = Get-Content -LiteralPath (Join-Path $MoxpackRoot 'seal.json') -Raw | ConvertFrom-Json
+$firstBoot = $null
+$firstBootPath = Join-Path $MoxpackRoot 'first-boot.json'
+if (Test-Path -LiteralPath $firstBootPath) {
+    $firstBoot = Get-Content -LiteralPath $firstBootPath -Raw | ConvertFrom-Json
+}
+$result = @{
+    image_state = $imageState
+    setup_in_progress = $setup.SystemSetupInProgress
+    oobe_in_progress = $setup.OOBEInProgress
+    preseal_audit_passed = $audit.passed
+    preseal_build = $audit.os.build
+    preseal_edition = $audit.os.edition
+    preseal_machine_sid = $audit.os.machine_sid
+    audit_sha256 = (Get-FileHash -LiteralPath $auditPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    seal = $seal
+    first_boot = $firstBoot
+}
+if ($imageState -eq 'IMAGE_STATE_COMPLETE' -and -not $setup.SystemSetupInProgress -and -not $setup.OOBEInProgress -and $firstBoot.passed) {
+    $keyboard = Get-Item 'Registry::HKEY_USERS\.DEFAULT\Keyboard Layout\Preload'
+    $admin = @(Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True' | Where-Object { $_.SID -match '^S-1-5-21-\d+-\d+-\d+-500$' })
+    $result.edition = (Get-WindowsEdition -Online).Edition
+    $result.build = Get-MoxpackBuild
+    $result.machine_sid = Get-MoxpackMachineSid
+    $result.administrator_enabled = ($admin.Count -eq 1 -and -not $admin[0].Disabled)
+    $result.temporary_oobe_account_present = (@(Get-CimInstance Win32_UserAccount -Filter "LocalAccount=True AND Name='moxpack-oobe'").Count -ne 0)
+    $result.pending_reboot = @(Get-MoxpackPendingReboot)
+    $result.timezone = (& tzutil.exe /g | Out-String).Trim()
+    $result.system_locale = (Get-WinSystemLocale).Name
+    $result.keyboard = $keyboard.GetValue('1')
+    $result.keyboard_layouts = @($keyboard.GetValueNames() | ForEach-Object { $keyboard.GetValue($_) })
+    $result.autologon = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon').AutoAdminLogon
+    $result.secret_files_present = @(@(
+        (Join-Path $MoxpackRoot 'final-unattend.xml'),
+        (Join-Path $MoxpackRoot 'scripts\edition-product-key.txt'),
+        "$env:SystemRoot\Panther\unattend.xml",
+        "$env:SystemRoot\Panther\Unattend\unattend.xml"
+    ) | Where-Object { Test-Path -LiteralPath $_ })
+}
+$result | ConvertTo-Json -Depth 8 -Compress
+"""
+
+
+def wait_task(config, node, upid, timeout=900):
+    if not isinstance(upid, str) or not upid.startswith('UPID:'):
+        raise RuntimeError('Proxmox did not return a task identifier')
+    end = time.monotonic() + timeout
+    path = '/nodes/' + node + '/tasks/' + urllib.parse.quote(upid, safe='') + '/status'
+    while time.monotonic() < end:
+        state = request(config, 'GET', path)
+        if state.get('status') == 'stopped':
+            if state.get('exitstatus') != 'OK':
+                raise RuntimeError('Proxmox task failed: ' + state.get('exitstatus', 'unknown'))
+            return
+        time.sleep(3)
+    raise TimeoutError('Proxmox task is still running: ' + upid)
+
+
+def require_identity(config, prefix, name, description):
+    identity = request(config, 'GET', prefix + '/config')
+    if (identity.get('name') != name or identity.get('description') != description or
+            identity.get('template') or identity.get('lock')):
+        raise RuntimeError('Disposable clone identity changed or is locked; refusing to modify it')
+    return identity
+
+
+def guest_snapshot(config, prefix, deadline):
+    encoded = base64.b64encode(GUEST_SCRIPT.encode('utf-16le')).decode('ascii')
+    # The Proxmox API requires a JSON array, not a JSON string in form data.
+    execution = request(config, 'POST', prefix + '/agent/exec', {
+        'command': ['powershell.exe', '-NoLogo', '-NoProfile', '-NonInteractive',
+                    '-EncodedCommand', encoded],
+    })
+    pid = execution.get('pid')
+    if type(pid) is not int or pid < 1:
+        raise RuntimeError('Guest agent did not return a process ID')
+    while time.monotonic() < deadline:
+        report = request(config, 'GET', prefix + '/agent/exec-status?pid=' + str(pid))
+        if report.get('exited'):
+            if report.get('exitcode') != 0:
+                raise RuntimeError('Clone audit command failed with exit code ' + str(report.get('exitcode')))
+            if report.get('out-truncated') or report.get('err-truncated'):
+                raise RuntimeError('Guest agent truncated the clone audit output')
+            try:
+                guest = json.loads(report.get('out-data', '').lstrip('\ufeff'))
+            except (AttributeError, TypeError, ValueError):
+                raise RuntimeError('Guest agent returned an invalid clone audit') from None
+            if not isinstance(guest, dict):
+                raise RuntimeError('Guest agent returned an invalid clone audit')
+            return guest
+        time.sleep(2)
+    raise TimeoutError('Clone audit command did not finish')
+
+
+def oobe_complete(guest):
+    return (guest.get('image_state') == 'IMAGE_STATE_COMPLETE' and
+            guest.get('setup_in_progress') == 0 and guest.get('oobe_in_progress') == 0)
+
+
+def validate_guest(guest):
+    """Fail closed when any required evidence is absent or contradictory."""
+    seal = guest.get('seal') or {}
+    first_boot = guest.get('first_boot') or {}
+    if not isinstance(seal, dict) or not isinstance(first_boot, dict):
+        raise RuntimeError('Post-Sysprep verification failed: invalid seal or first-boot record')
+    sid = guest.get('machine_sid')
+    old_sid = guest.get('preseal_machine_sid')
+    valid_sid = lambda value: isinstance(value, str) and bool(re.fullmatch(r'S-1-5-21-\d+-\d+-\d+', value))
+    audit_hash = guest.get('audit_sha256')
+    edition = guest.get('edition')
+    build = guest.get('build')
+    checks = [
+        (oobe_complete(guest), 'specialize/OOBE is incomplete'),
+        (guest.get('preseal_audit_passed') is True, 'source image audit did not pass'),
+        (seal.get('schema_version') == 1 and seal.get('passed') is True, 'Sysprep seal did not pass'),
+        (seal.get('sysprep_exit_code') == 0 and seal.get('image_state') == 'IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE', 'Sysprep did not successfully generalize the source'),
+        (isinstance(audit_hash, str) and bool(re.fullmatch(r'[0-9a-f]{64}', audit_hash)) and audit_hash == seal.get('audit_sha256'), 'source audit SHA-256 does not match the seal'),
+        (isinstance(build, str) and bool(re.fullmatch(r'\d+\.\d+', build)) and build == guest.get('preseal_build') == seal.get('audited_build'), 'Windows build changed after the source audit'),
+        (isinstance(edition, str) and bool(edition) and 'eval' not in edition.lower() and edition == guest.get('preseal_edition'), 'Windows edition is evaluation or differs from the source audit'),
+        (valid_sid(sid) and valid_sid(old_sid) and old_sid == seal.get('preseal_machine_sid') and sid != old_sid, 'clone machine SID was not regenerated'),
+        (first_boot.get('schema_version') == 1 and first_boot.get('passed') is True, 'first-boot cleanup did not pass'),
+        (first_boot.get('machine_sid') == sid and first_boot.get('image_state') == 'IMAGE_STATE_COMPLETE', 'first-boot record does not match the running clone'),
+        (guest.get('timezone') == 'Pacific Standard Time', 'wrong timezone'),
+        (guest.get('system_locale') == 'en-US', 'wrong system locale'),
+        (guest.get('keyboard') == '00000409' and guest.get('keyboard_layouts') == ['00000409'], 'expected only the US logon keyboard'),
+        (guest.get('autologon') in (None, '', '0', 0), 'automatic logon is enabled'),
+        (guest.get('administrator_enabled') is True, 'built-in Administrator is disabled'),
+        (guest.get('temporary_oobe_account_present') is False, 'temporary OOBE account remains or account evidence is missing'),
+        (guest.get('pending_reboot') == [], 'Windows requires a reboot or reboot evidence is missing'),
+        (guest.get('secret_files_present') == [], 'cached answer files remain or cleanup evidence is missing'),
+    ]
+    failures = [message for passed, message in checks if not passed]
+    if failures:
+        raise RuntimeError('Post-Sysprep verification failed: ' + '; '.join(failures))
+
+
+def verify(config, template, output, timeout=2700):
+    node = config['proxmox_node']
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', node):
+        raise ValueError('Invalid Proxmox node')
+    if type(template) is not int or not 100 <= template <= 999999999:
+        raise ValueError('Invalid template VMID')
+    base = '/nodes/' + node + '/qemu/'
+    master = request(config, 'GET', base + str(template) + '/config')
+    if not master.get('template') or not master.get('name', '').startswith('moxpack-'):
+        raise ValueError('Refusing to clone a non-Moxpack template')
+    vmid = int(request(config, 'GET', '/cluster/nextid'))
+    if vmid == template or not 100 <= vmid <= 999999999:
+        raise RuntimeError('Proxmox returned an invalid disposable VMID')
+    nonce = secrets.token_hex(16)
+    name = 'moxpack-smoke-' + str(template) + '-' + nonce
+    description = 'Moxpack disposable clone verification; source VMID=' + str(template) + '; nonce=' + nonce
+    prefix = base + str(vmid)
+    attempted = False
+    result = {'template_vmid': template, 'clone_vmid': vmid, 'clone_name': name,
+              'clone_description': description, 'node': node, 'passed': False}
+    try:
+        # A lost HTTP response can still leave a clone. Its unguessable identity
+        # allows conservative cleanup even when creation's outcome is ambiguous.
+        attempted = True
+        upid = request(config, 'POST', base + str(template) + '/clone', {
+            'newid': vmid, 'name': name, 'description': description, 'full': 0,
+            'pool': config.get('proxmox_pool') or 'moxpack',
+        })
+        wait_task(config, node, upid)
+        require_identity(config, prefix, name, description)
+        wait_task(config, node, request(config, 'POST', prefix + '/status/start', {}))
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                request(config, 'POST', prefix + '/agent/ping', {})
+                break
+            except (RuntimeError, OSError):
+                time.sleep(10)
+        else:
+            raise TimeoutError('Cloned Windows guest agent did not become ready')
+        while time.monotonic() < deadline:
+            guest = guest_snapshot(config, prefix, deadline)
+            result['guest'] = guest
+            first_boot = guest.get('first_boot')
+            if isinstance(first_boot, dict) and first_boot.get('passed') is False:
+                raise RuntimeError('Clone first-boot cleanup failed: ' + str(first_boot.get('error', 'unknown error')))
+            if oobe_complete(guest) and isinstance(first_boot, dict) and first_boot.get('passed') is True:
+                validate_guest(guest)
+                result['passed'] = True
+                return result
+            time.sleep(10)
+        raise TimeoutError('Cloned Windows did not finish specialize/OOBE and first-boot cleanup')
+    except Exception as exc:
+        result['error'] = str(exc)
+        raise
+    finally:
+        cleanup_error = None
+        if attempted:
+            try:
+                require_identity(config, prefix, name, description)
+                state = request(config, 'GET', prefix + '/status/current')
+                if state.get('status') not in ('running', 'stopped'):
+                    raise RuntimeError('Disposable clone status is unknown; refusing cleanup')
+                if state['status'] != 'stopped':
+                    require_identity(config, prefix, name, description)
+                    wait_task(config, node, request(config, 'POST', prefix + '/status/stop', {}))
+                require_identity(config, prefix, name, description)
+                wait_task(config, node, request(config, 'DELETE', prefix, {'purge': 1}))
+                result['clone_removed'] = True
+            except Exception as exc:
+                cleanup_error = exc
+                result['cleanup_error'] = str(exc)
+        was_passed = result['passed']
+        if cleanup_error:
+            result['passed'] = False
+        private_json(output, result)
+        if cleanup_error and was_passed:
+            raise RuntimeError('Clone verified but cleanup failed: ' + str(cleanup_error)) from cleanup_error
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--config', type=Path, default=STATE / 'config.json')
+    parser.add_argument('--template', type=int, required=True)
+    parser.add_argument('--output', type=Path, required=True)
+    args = parser.parse_args(argv)
+    config_path = args.config.expanduser().resolve()
+    config = json.loads(config_path.read_text())
+    if config.get('token_file'):
+        token_path = Path(config['token_file']).expanduser()
+        config['token_file'] = str(token_path if token_path.is_absolute() else (config_path.parent / token_path).resolve())
+    result = verify(config, args.template, args.output)
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == '__main__':
+    main()

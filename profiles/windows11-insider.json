@@ -1,0 +1,14 @@
+{
+  "id": "windows11-insider",
+  "description": "Latest Windows 11 Insider x64 Professional",
+  "image_name": "Windows 11 Professional",
+  "product_key": "W269N-WFGWX-YVC9B-4J6C9-T83GX",
+  "os": "win11",
+  "driver_os": "w11",
+  "offset": 5,
+  "bios": "ovmf",
+  "virtio_family": "modern",
+  "secure_boot": true,
+  "tpm": true,
+  "expected_build": ""
+}

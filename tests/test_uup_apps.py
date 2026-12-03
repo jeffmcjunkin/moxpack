@@ -1,0 +1,86 @@
+import base64
+import hashlib
+import importlib.util
+from pathlib import Path
+import sys
+import unittest
+import xml.etree.ElementTree as ET
+
+TOOLS = Path(__file__).resolve().parents[1] / "tools"
+sys.path.insert(0, str(TOOLS))
+import uup_apps as apps
+
+
+class InboxCompositionTests(unittest.TestCase):
+    def fixture(self):
+        ns = apps.NS["i"]
+        def sub(parent, tag, **attrs):
+            return ET.SubElement(parent, "{" + ns + "}" + tag, attrs)
+        root = ET.Element("{" + ns + "}CompDB", BuildArch="amd64", BuildID="same")
+        features, packages = sub(root, "Features"), sub(root, "Packages")
+        framework = sub(features, "Feature", FeatureID="Microsoft.Framework_publisher", Type="MSIXFramework")
+        app = sub(features, "Feature", FeatureID="Microsoft.Example_publisher", Type="MSIXBundle")
+        sub(sub(app, "Dependencies"), "Feature", FeatureID="Microsoft.Framework_publisher")
+        license_text = '<License>  signed &amp; unchanged\n</License>'
+        sub(sub(app, "CustomInformation"), "CustomInfo", Key="licensedata").text = license_text
+        api = {}
+        def package(feature, name, kind, version):
+            reference = feature.find("i:Packages", apps.NS)
+            if reference is None:
+                reference = sub(feature, "Packages")
+            sub(reference, "Package", ID=name, PackageType=kind)
+            package = sub(packages, "Package", ID=name, Version=version)
+            payload = name.encode()
+            digest = hashlib.sha256(payload).digest()
+            sub(sub(package, "Payload"), "PayloadItem", Path="UUP\\Apps\\" + name,
+                PayloadHash=base64.b64encode(digest).decode(), PayloadSize=str(len(payload)))
+            api[name] = {"sha256": digest.hex(), "size": len(payload)}
+        package(framework, "framework.appx", "MSIXFrameworkPackage", "2.0.0.0")
+        package(app, "example.msixbundle", "MSIXBundlePackage", "1.0.0.0")
+        package(app, "example.msix", "MSIXMainPackage", "3.0.0.0")
+        package(app, "example.en-us.msix", "MSIXResourcePackage", "3.0.0.0")
+        edition = ET.Element("{" + ns + "}CompDB", BuildArch="amd64", BuildID="same")
+        sub(sub(edition, "Features"), "Feature", FeatureID="Microsoft.Example_publisher", Group="PreinstalledApps")
+        return root, edition, api, license_text
+
+    def test_dependencies_first_signed_license_and_sparse_sidecars_preserved(self):
+        root, edition, api, license_text = self.fixture()
+        result, payloads, licenses = apps.composition(ET.tostring(root), ET.tostring(edition), api)
+        self.assertEqual([a["name"] for a in result], ["Microsoft.Framework", "Microsoft.Example"])
+        self.assertTrue(result[0]["skip_license"])
+        self.assertEqual(result[1]["package"]["path"], "apps/example.msixbundle")
+        self.assertEqual(result[1]["version"], "3.0.0.0")
+        self.assertEqual(result[1]["dependencies"][0]["path"], "apps/framework.appx")
+        self.assertEqual(len(payloads), 4)
+        self.assertEqual(licenses["Microsoft.Example_publisher.xml"], license_text.encode())
+
+    def test_missing_or_mismatched_sidecar_fails(self):
+        for change in ("missing", "hash", "size"):
+            root, edition, api, _ = self.fixture()
+            if change == "missing":
+                del api["example.en-us.msix"]
+            else:
+                api["example.en-us.msix"]["sha256" if change == "hash" else "size"] = "a" * 64 if change == "hash" else 99
+            with self.subTest(change=change), self.assertRaises(apps.media.MediaError):
+                apps.composition(ET.tostring(root), ET.tostring(edition), api)
+
+    def test_missing_dependency_and_license_fail(self):
+        root, edition, api, _ = self.fixture()
+        root.find("i:Features", apps.NS).remove(root.find("i:Features/i:Feature", apps.NS))
+        with self.assertRaises(apps.media.MediaError):
+            apps.composition(ET.tostring(root), ET.tostring(edition), api)
+        root, edition, api, _ = self.fixture()
+        app = root.findall("i:Features/i:Feature", apps.NS)[1]
+        app.remove(app.find("i:CustomInformation", apps.NS))
+        with self.assertRaises(apps.media.MediaError):
+            apps.composition(ET.tostring(root), ET.tostring(edition), api)
+
+    def test_build_mismatch_fails(self):
+        root, edition, api, _ = self.fixture()
+        edition.set("BuildID", "other")
+        with self.assertRaises(apps.media.MediaError):
+            apps.composition(ET.tostring(root), ET.tostring(edition), api)
+
+
+if __name__ == "__main__":
+    unittest.main()

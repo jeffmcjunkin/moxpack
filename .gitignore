@@ -1,2 +1,13 @@
 private_templates/
 variables.auto.pkrvars.hcl
+.state/
+.local/
+.venv/
+__pycache__/
+*.pyc
+packer_cache/
+*.iso
+*.msu
+*.cab
+*.vma*
+*.log

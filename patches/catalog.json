@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "reviewed_at": "2026-12-03",
+  "release_history": "https://learn.microsoft.com/en-us/windows/release-health/windows-server-release-info",
+  "policy": "Applicable Microsoft software updates, including public Catalog-only fixes. Drivers are pinned separately. No paid ESU enrollment or activation bypass is performed.",
+  "profiles": {
+    "server2012r2": {
+      "minimum_build": null,
+      "required_kbs": ["KB2919355", "KB5031419"],
+      "windows_update_cutoff": "2023-10-11T00:00:00Z",
+      "packages": [
+        {"kb": "KB5030329", "title_pattern": "Windows Server 2012 R2.*x64", "purpose": "Servicing-stack prerequisite for the final ordinary public rollup"},
+        {"kb": "KB5031419", "title_pattern": "Windows Server 2012 R2.*x64", "purpose": "October 2023 monthly rollup"}
+      ]
+    },
+    "server2016": {
+      "minimum_build": "14393.9688",
+      "required_kbs": [],
+      "windows_update_cutoff": null,
+      "packages": [{"kb": "KB5131291", "title_pattern": "Windows Server 2016.*x64", "purpose": "Current public cumulative update"}]
+    },
+    "server2019": {
+      "minimum_build": "17763.9488",
+      "required_kbs": [],
+      "windows_update_cutoff": null,
+      "packages": [{"kb": "KB5136490", "title_pattern": "Windows Server 2019.*x64", "purpose": "Public out-of-band cumulative update"}]
+    },
+    "server2022": {
+      "minimum_build": "20348.5873",
+      "required_kbs": [],
+      "windows_update_cutoff": null,
+      "packages": [{"kb": "KB5136487", "title_pattern": "(server operating system version 21H2|Windows Server 2022).*x64", "purpose": "Public out-of-band cumulative update"}]
+    },
+    "server2025": {
+      "minimum_build": "26100.33828",
+      "required_kbs": [],
+      "windows_update_cutoff": null,
+      "checkpoint_builds": {"KB5043080": "26100.1742"},
+      "packages": [{"kb": "KB5136489", "title_pattern": "(server operating system version 24H2|Windows Server 2025).*x64", "purpose": "Public out-of-band cumulative update"}]
+    },
+    "windows11-insider": {
+      "minimum_build": null,
+      "required_kbs": [],
+      "windows_update_cutoff": null,
+      "packages": [],
+      "note": "Merge the selected UUP build's post-install-updates.json; the build-specific MSU and expected build come from UUP metadata."
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "id": "server2016",
+  "description": "Windows Server 2016 SERVERSTANDARD (Desktop Experience)",
+  "image_name": "Windows Server 2016 SERVERSTANDARD",
+  "product_key": "WC2BQ-8NRM3-FDDYY-2BFGV-KHKQY",
+  "os": "win10",
+  "driver_os": "2k16",
+  "offset": 1,
+  "bios": "ovmf",
+  "virtio_family": "modern",
+  "secure_boot": true,
+  "tpm": false,
+  "expected_build": "14393.9688"
+}

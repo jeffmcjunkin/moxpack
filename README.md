@@ -1,79 +1,128 @@
-# MoxPack
+# Moxpack: unattended, patched Windows templates for Proxmox
 
-![logo.png](./img/logo.png)
+A standalone fork of [Orange-Cyberdefense/moxpack](https://github.com/Orange-Cyberdefense/moxpack).
+It installs Windows from ISO without console interaction, applies public Microsoft
+updates, verifies the result, and produces reusable Proxmox templates. It has no
+runtime dependency on another project.
 
-A Qemu Proxmox Template builder project using Packer 📦
+Supported x64 profiles:
 
-## Prerequisites
-- [Packer](https://developer.hashicorp.com/packer)
-- Python3
-- Create a user and an associated api token in proxmox (be sure to give the user enough privileges)
+| Profile | Default edition |
+| --- | --- |
+| `server2012r2` | Server 2012 R2 Standard with Update, full GUI |
+| `server2016` | Server 2016 Standard, Desktop Experience |
+| `server2019` | Server 2019 Standard, Desktop Experience |
+| `server2022` | Server 2022 Standard, Desktop Experience |
+| `server2025` | Server 2025 Standard, Desktop Experience |
+| `windows11-insider` | Latest Windows 11 Insider Professional from UUP dump |
 
-## Usage
-- Copy variables.auto.pkrvars.hcl.template to variables.auto.pkrvars.hcl
-- Run ./create_symlinks.sh
-- Complete the informations on variables.auto.pkrvars.hcl
-- Run `./moxpack.sh status`
+Every profile uses English (United States), **US keyboard only**, and Windows
+**Pacific Standard Time** (US/Pacific, including automatic daylight-saving changes).
+Windows 2003 and 2008 R2 are outside this fork's supported build matrix.
 
-![screenshot.png](./img/screenshot.png)
+## Quick start
 
-## Template to build GOAD
-- Windows Server 2016 - x64 - eval no update : 201600
-- Windows Server 2019 - x64 - eval updated   : 201901
-- Windows Server 2019 - x64 - eval no update : 201900
-- Windows 10 22h2 - x64 - eval updated       : 102221
-- Ubuntu server 24.04                        : 924040
+Use a Linux build runner that can reach both the Proxmox API and the guests'
+DHCP addresses. The runner needs Python 3.9+, Packer 1.14+, and `xorriso` or
+`genisoimage`. Packer plugins are pinned and installed by `init`. No Ansible or
+Python packages are required for the supported Windows workflow.
 
+For a new cluster, the optional [Proxmox setup helper](docs/proxmox-setup.md)
+creates the scoped build account, token, pool and private configuration over SSH.
+
+```sh
+git clone https://github.com/jeffmcjunkin/moxpack.git
+cd moxpack
+./moxpack.sh configure
+# Edit .state/config.json for your Proxmox node, storage, network, and ISO media.
+export PROXMOX_API_TOKEN='your-token-secret'
+./moxpack.sh init
+./moxpack.sh build all
 ```
-# prepare your template for GOAD installation on proxmox
-./moxpack.sh build 201600 201901 201900 102221 924040
+
+Build one profile with `./moxpack.sh build server2025`, list profiles with
+`./moxpack.sh profiles`, and inspect deployed templates with `./moxpack.sh status`.
+The build runner must be able to reach guest TCP 5986. Guests need DHCP, DNS, and
+outbound access to Microsoft Update during provisioning.
+
+The `media` entries in `.state/config.json` identify existing Proxmox ISO volume
+IDs and SHA-256 hashes. Supply the exact WIM image name with `image_name` when
+using media whose edition names differ from the defaults. Media, licenses,
+credentials, generated seed ISOs, and logs are never committed to this repository.
+The [media staging helper](docs/media-staging.md) uploads licensed ISOs, downloads
+the pinned VirtIO drivers, verifies destination hashes, and fills in these entries.
+
+## Licensing and media
+
+The supported final images must be **non-evaluation editions**. Profiles include
+Microsoft's public generic KMS client setup keys; these select the edition and
+**do not provide a Windows license or activation**. Use your legitimate KMS or
+MAK entitlement. A per-media `product_key` override stays in your private config.
+
+Server 2012 R2 media must include the April 2014 Update (KB2919355). Its drivers
+are pinned separately from modern Windows. Installation images and VirtIO media
+must match their configured hashes. The modern driver ISO is 0.1.285; 2012 R2
+uses 0.1.215. The build checks guest driver installation and agent health.
+
+For Insider media, follow [the automated UUP workflow](docs/uup-media.md).
+The helper selects the highest available Windows 11 Insider x64 build with a
+complete OS payload, locks the UUP UUID and SHA-256 digests, downloads the payloads
+from Microsoft, and converts them into an ISO. Linux conversion does not integrate
+cumulative updates: its post-install bundle is applied inside Windows and the
+final build number is verified. Keep the lock to reproduce the same image later.
+
+## What “updated” means
+
+The normal build refreshes the current OS cumulative update from Microsoft's
+release history, runs Windows/Microsoft Update repeatedly with reboots, applies
+Catalog-only public fixes, then scans again. It includes nonsecurity updates and
+installed Microsoft component updates. It excludes OS-generation upgrades and
+uses separately pinned virtual-device drivers.
+
+Server 2012 R2 targets the ordinary public support baseline through October 10,
+2023, plus explicitly configured public exceptions. It does not enroll in paid
+ESU. The audit records excluded offers; it never labels an ESU baseline as installed.
+See [patch policy and manifests](patches/README.md) for details and prerequisites.
+
+Pass `--locked` to use the checked-in servicing snapshot instead of resolving a
+newer cumulative update. Successful builds retain the exact downloaded package
+manifest and hashes under `.state/runs/` for reproducibility.
+
+## Verification and output
+
+The build fails if Windows is the wrong generation or architecture, remains an
+evaluation edition, has outstanding in-scope updates, requires another reboot,
+has the wrong regional settings, or lacks a running QEMU guest agent. It exports
+an audit containing the OS build, installed KBs, enabled features, kernel hash,
+licensing state, and update-scan results before Sysprep.
+
+A generated password is stored only in the run's private `credentials.json`.
+Temporary installer autologon is removed. Sysprep must finish and Windows must
+shut down before Packer converts the VM into a template. A disposable linked clone
+then verifies that unattended first boot completes with the expected settings.
+
+Generated files live in `.state/`, which is ignored by Git. Use a private backup
+location for that directory: generated answer files necessarily contain the VM's
+initial administrator password. Build logs redact the API token and VM password.
+
+The builder refuses to overwrite an existing VMID. Failed builds retain their VM
+for inspection; inspect the run log and VM before deleting or selecting another
+ID. Existing unrelated VMs, networks, templates, and storage are not modified.
+
+For reuse across nodes, see [template distribution](docs/distribution.md). Build
+and patch once, then distribute the verified image and its audit together.
+
+## Development
+
+```sh
+python3 -m unittest discover -s tests -v
+python3 -m unittest discover -s patches -p 'test_*.py' -v
+pwsh -NoLogo -NoProfile -File tests/test_windows_policy.ps1
+packer fmt -check windows
 ```
 
-## Templates ID:
+The original upstream recipes remain under `templates/` for reference. The
+supported entry point is `moxpack.sh`, which uses `profiles/`, `windows/`, and
+`scripts/windows/`; old evaluation/security-only recipes are not selected by it.
 
-| vm_id  | template name                                     |
-|--------|---------------------------------------------------|
-| 102220 | windows-10-22h2-x64-enterprise-eval-noup-template |
-| 102221 | windows-10-22h2-x64-enterprise-template           |
-| 102221 | windows-10-22h2-x64-enterprise-eval-template      |
-| 112420 | windows-11-24h2-x64-enterprise-eval-noup-template |
-| 112422 | windows-11-24h2-x64-enterprise-template           |
-| 112520 | windows-11-25h2-x64-enterprise-eval-noup-template |
-| 112522 | windows-11-25h2-x64-enterprise-template           |
-| 201600 | windows-server-2016-x64-eval-noup-template        |
-| 201601 | windows-server-2016-x64-eval-template             |
-| 201602 | windows-server-2016-x64-template                  |
-| 201900 | windows-server-2019-x64-eval-noup-template        |
-| 201901 | windows-server-2019-x64-eval-template             |
-| 201902 | windows-server-2019-x64-template                  |
-| 202200 | windows-server-2022-x64-eval-noup-template        |
-| 202201 | windows-server-2022-x64-eval-template             |
-| 202202 | windows-server-2022-x64-template                  |
-| 202500 | windows-server-2025-x64-eval-noup-template        |
-| 202501 | windows-server-2025-x64-eval-template             |
-| 202502 | windows-server-2025-x64-template                  |
-| 813000 | debian-13-x64-template                            |
-| 922040 | ubuntu-22.04-x64-server-template                  |
-| 924040 | ubuntu-24.04-x64-server-template                  |
-
-
-## Windows templates
-
-- The windows template are created using evaluation version : 180 days for server / 90 days for workstation
-- The Windows templates are cloudInit Ready and sysprepared
-- Default language is EN-US
-- Default keyboards are US + FR
-- Default timezone is Europe/Paris
-
-## Usage with key
-- If you install a windows not "eval" you should enter a key once the vm is cloned to activate windows.
-
-## Firewall settings
-- Vm using MoxPack must be allowed to access the vms created with winrm (5985/5986)
-- The vm created must be able to access the vm running proxmox pack with http on ports 8000-9000
-
-## Thanks
-- This project was inspired by those projects, thanks to them !
-- Ludus: [https://gitlab.com/badsectorlabs/ludus/-/tree/main/templates](https://gitlab.com/badsectorlabs/ludus/-/tree/main/templates)
-- proxmox-packer-templates : [https://github.com/Pumba98/proxmox-packer-templates](https://github.com/Pumba98/proxmox-packer-templates)
-- And of course all my previous work on GOAD [https://github.com/Orange-Cyberdefense/GOAD](https://github.com/Orange-Cyberdefense/GOAD)
+GPL-3.0; see [LICENSE](LICENSE). Upstream attribution and history are preserved.

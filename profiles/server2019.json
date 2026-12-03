@@ -1,0 +1,14 @@
+{
+  "id": "server2019",
+  "description": "Windows Server 2019 SERVERSTANDARD (Desktop Experience)",
+  "image_name": "Windows Server 2019 SERVERSTANDARD",
+  "product_key": "N69G4-B89J2-4G8F4-WWYCC-J464C",
+  "os": "win10",
+  "driver_os": "2k19",
+  "offset": 2,
+  "bios": "ovmf",
+  "virtio_family": "modern",
+  "secure_boot": true,
+  "tpm": false,
+  "expected_build": "17763.9488"
+}

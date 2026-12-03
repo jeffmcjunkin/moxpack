@@ -1,0 +1,260 @@
+"""Clone proof and cleanup tests; no Proxmox or Windows guest is contacted."""
+import base64
+import contextlib
+import copy
+import importlib.util
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+try:
+    spec = importlib.util.spec_from_file_location('moxpack_verify_clone', ROOT / 'tools/verify_clone.py')
+    clone = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(clone)
+finally:
+    sys.path.pop(0)
+
+
+def good_guest():
+    return {
+        'image_state': 'IMAGE_STATE_COMPLETE', 'setup_in_progress': 0, 'oobe_in_progress': 0,
+        'preseal_audit_passed': True, 'preseal_build': '26100.33828', 'build': '26100.33828',
+        'preseal_edition': 'ServerDatacenter', 'edition': 'ServerDatacenter',
+        'preseal_machine_sid': 'S-1-5-21-1-2-3', 'machine_sid': 'S-1-5-21-4-5-6',
+        'audit_sha256': 'a' * 64,
+        'seal': {'schema_version': 1, 'passed': True, 'sysprep_exit_code': 0,
+                 'image_state': 'IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE',
+                 'audit_sha256': 'a' * 64, 'audited_build': '26100.33828',
+                 'preseal_machine_sid': 'S-1-5-21-1-2-3'},
+        'first_boot': {'schema_version': 1, 'passed': True, 'machine_sid': 'S-1-5-21-4-5-6',
+                       'image_state': 'IMAGE_STATE_COMPLETE'},
+        'timezone': 'Pacific Standard Time', 'system_locale': 'en-US',
+        'keyboard': '00000409', 'keyboard_layouts': ['00000409'], 'autologon': '0',
+        'pending_reboot': [], 'secret_files_present': [], 'administrator_enabled': True,
+        'temporary_oobe_account_present': False,
+    }
+
+
+class FakeAPI:
+    def __init__(self, snapshots=None, identity_change=None, lost_clone_response=False):
+        self.calls = []
+        self.identity = None
+        self.identity_reads = 0
+        self.identity_change = identity_change
+        self.snapshots = snapshots or [good_guest()]
+        self.executions = 0
+        self.running = False
+        self.lost_clone_response = lost_clone_response
+
+    def __call__(self, config, method, path, body=None):
+        self.calls.append((method, path, copy.deepcopy(body)))
+        if path == '/nodes/pve/qemu/9200/config':
+            return {'template': 1, 'name': 'moxpack-server2025'}
+        if path == '/cluster/nextid':
+            return '100'
+        if path.endswith('/clone'):
+            self.identity = {'name': body['name'], 'description': body['description']}
+            if self.lost_clone_response:
+                raise OSError('Connection lost after clone creation')
+            return 'UPID:pve:clone'
+        if '/tasks/' in path:
+            return {'status': 'stopped', 'exitstatus': 'OK'}
+        if path == '/nodes/pve/qemu/100/config':
+            self.identity_reads += 1
+            identity = dict(self.identity)
+            if self.identity_change:
+                self.identity_change(identity, self.identity_reads)
+            return identity
+        if path.endswith('/status/current'):
+            return {'status': 'running' if self.running else 'stopped'}
+        if path.endswith('/status/start'):
+            self.running = True
+            return 'UPID:pve:start'
+        if path.endswith('/status/stop'):
+            self.running = False
+            return 'UPID:pve:stop'
+        if path.endswith('/agent/ping'):
+            return {'result': {}}
+        if path.endswith('/agent/exec'):
+            self.executions += 1
+            return {'pid': self.executions}
+        if '/agent/exec-status?' in path:
+            guest = self.snapshots[min(self.executions - 1, len(self.snapshots) - 1)]
+            return {'exited': 1, 'exitcode': 0, 'out-data': json.dumps(guest)}
+        if method == 'DELETE':
+            return 'UPID:pve:delete'
+        raise AssertionError((method, path, body))
+
+
+class CloneVerificationTests(unittest.TestCase):
+    def run_verify(self, remote, output):
+        with patch.object(clone, 'request', side_effect=remote), patch.object(clone.time, 'sleep'):
+            return clone.verify({'proxmox_node': 'pve', 'proxmox_pool': 'moxpack'}, 9200, output)
+
+    def test_success_uses_array_arguments_unique_identity_and_private_evidence(self):
+        remote = FakeAPI()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'audit.json'
+            result = self.run_verify(remote, path)
+            self.assertTrue(result['passed'])
+            self.assertTrue(result['clone_removed'])
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertTrue(json.loads(path.read_text())['passed'])
+        body = next(body for _, path, body in remote.calls if path.endswith('/clone'))
+        self.assertRegex(body['name'], r'^moxpack-smoke-9200-[a-f0-9]{32}$')
+        self.assertIn(body['name'].rsplit('-', 1)[1], body['description'])
+        command = next(body['command'] for _, path, body in remote.calls if path.endswith('/agent/exec'))
+        self.assertIsInstance(command, list)
+        self.assertEqual(command[0], 'powershell.exe')
+        self.assertEqual(base64.b64decode(command[-1]).decode('utf-16le'), clone.GUEST_SCRIPT)
+        self.assertGreaterEqual(remote.identity_reads, 4)
+        self.assertEqual([path for method, path, _ in remote.calls if method == 'DELETE'], ['/nodes/pve/qemu/100'])
+
+    def test_each_required_guest_proof_fails_closed(self):
+        mutations = [
+            ('seal.passed', False), ('seal.sysprep_exit_code', 1), ('seal.image_state', 'IMAGE_STATE_COMPLETE'),
+            ('seal.audit_sha256', 'b' * 64), ('audit_sha256', ''), ('preseal_audit_passed', False),
+            ('machine_sid', 'S-1-5-21-1-2-3'), ('machine_sid', None),
+            ('seal.preseal_machine_sid', 'S-1-5-21-9-9-9'),
+            ('build', '26100.1'), ('edition', 'ServerDatacenterEval'),
+            ('first_boot.passed', False), ('first_boot.machine_sid', 'S-1-5-21-9-9-9'),
+            ('first_boot.image_state', 'IMAGE_STATE_SPECIALIZE_RESEAL_TO_OOBE'),
+            ('image_state', 'IMAGE_STATE_SPECIALIZE_RESEAL_TO_OOBE'),
+            ('setup_in_progress', None), ('oobe_in_progress', 1),
+            ('timezone', 'UTC'), ('system_locale', 'en-GB'),
+            ('keyboard_layouts', ['00000409', '00000809']), ('autologon', '1'),
+            ('pending_reboot', ['WindowsUpdate.RebootRequired']), ('pending_reboot', None),
+            ('secret_files_present', ['C:\\Windows\\Panther\\unattend.xml']),
+            ('administrator_enabled', False), ('temporary_oobe_account_present', True),
+        ]
+        clone.validate_guest(good_guest())
+        for field, value in mutations:
+            guest = good_guest()
+            target = guest
+            parts = field.split('.')
+            for part in parts[:-1]:
+                target = target[part]
+            target[parts[-1]] = value
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                clone.validate_guest(guest)
+
+    def test_waits_for_oobe_and_delayed_first_boot_cleanup(self):
+        pending = good_guest()
+        pending.update(image_state='IMAGE_STATE_SPECIALIZE_RESEAL_TO_OOBE', setup_in_progress=1, first_boot=None)
+        oobe_done = good_guest()
+        oobe_done['first_boot'] = None
+        remote = FakeAPI([pending, oobe_done, good_guest()])
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertTrue(self.run_verify(remote, Path(tmp) / 'audit.json')['passed'])
+        self.assertEqual(remote.executions, 3)
+
+    def test_first_boot_failure_is_reported_and_clone_removed(self):
+        guest = good_guest()
+        guest['first_boot'].update(passed=False, error='answer cleanup failed')
+        remote = FakeAPI([guest])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'audit.json'
+            with self.assertRaisesRegex(RuntimeError, 'answer cleanup failed'):
+                self.run_verify(remote, path)
+            report = json.loads(path.read_text())
+            self.assertFalse(report['passed'])
+            self.assertTrue(report['clone_removed'])
+
+    def test_rejects_changed_name_description_template_and_lock_before_cleanup(self):
+        for changed in ({'name': 'another-vm'}, {'description': 'another owner'}, {'template': 1}, {'lock': 'clone'}):
+            def change(identity, reads):
+                if reads >= 2:
+                    identity.update(changed)
+            remote = FakeAPI(identity_change=change)
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'audit.json'
+                with self.assertRaisesRegex(RuntimeError, 'cleanup failed'):
+                    self.run_verify(remote, path)
+                report = json.loads(path.read_text())
+                self.assertFalse(report['passed'])
+                self.assertIn('cleanup_error', report)
+            self.assertFalse(any(method == 'DELETE' or path.endswith('/status/stop') for method, path, _ in remote.calls))
+
+    def test_identity_is_rechecked_after_stop_before_delete(self):
+        def change(identity, reads):
+            if reads == 4:
+                identity['description'] = 'ownership changed while stopping'
+        remote = FakeAPI(identity_change=change)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(RuntimeError, 'cleanup failed'):
+                self.run_verify(remote, Path(tmp) / 'audit.json')
+        self.assertTrue(any(path.endswith('/status/stop') for _, path, _ in remote.calls))
+        self.assertFalse(any(method == 'DELETE' for method, _, _ in remote.calls))
+
+    def test_lost_creation_response_only_cleans_up_exact_nonce_clone(self):
+        remote = FakeAPI(lost_clone_response=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'audit.json'
+            with self.assertRaisesRegex(OSError, 'Connection lost'):
+                self.run_verify(remote, path)
+            self.assertTrue(json.loads(path.read_text())['clone_removed'])
+        self.assertFalse(any(path.endswith('/status/start') for _, path, _ in remote.calls))
+
+    def test_creation_race_never_stops_or_deletes_another_vm(self):
+        def change(identity, reads):
+            identity['name'] = 'unrelated-workload'
+            identity['description'] = 'belongs to another operation'
+        remote = FakeAPI(lost_clone_response=True, identity_change=change)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'audit.json'
+            with self.assertRaisesRegex(OSError, 'Connection lost'):
+                self.run_verify(remote, path)
+            self.assertIn('cleanup_error', json.loads(path.read_text()))
+        self.assertFalse(any(method == 'DELETE' or path.endswith('/status/stop') for method, path, _ in remote.calls))
+
+    def test_real_api_helper_sends_guest_command_as_json_array(self):
+        api = sys.modules[clone.request.__module__]
+        replies = [io.StringIO(json.dumps({'data': {'pid': 123}})),
+                   io.StringIO(json.dumps({'data': {'exited': 1, 'exitcode': 0, 'out-data': '{}'}}))]
+        config = {'proxmox_api_url': 'https://pve.example.test:8006/api2/json',
+                  'proxmox_api_token_id': 'moxpack@pve!builder'}
+        with patch.object(api, 'token_for', return_value='private-token'), patch.object(api.urllib.request, 'urlopen', side_effect=replies) as urlopen:
+            clone.guest_snapshot(config, '/nodes/pve/qemu/100', clone.time.monotonic() + 10)
+        outgoing = urlopen.call_args_list[0].args[0]
+        self.assertEqual(outgoing.get_header('Content-type'), 'application/json')
+        self.assertIsInstance(json.loads(outgoing.data)['command'], list)
+
+    def test_guest_output_must_be_complete_json_and_successful(self):
+        reports = [
+            {'exited': 1, 'exitcode': 1},
+            {'exited': 1, 'exitcode': 0, 'out-truncated': 1, 'out-data': '{}'},
+            {'exited': 1, 'exitcode': 0, 'out-data': 'not JSON'},
+            {'exited': 1, 'exitcode': 0, 'out-data': '[]'},
+        ]
+        for report in reports:
+            with self.subTest(report=report), patch.object(clone, 'request', side_effect=[{'pid': 1}, report]):
+                with self.assertRaises(RuntimeError):
+                    clone.guest_snapshot({}, '/nodes/pve/qemu/100', clone.time.monotonic() + 10)
+
+    def test_relative_token_path_uses_config_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'private/config.json'
+            path.parent.mkdir()
+            path.write_text(json.dumps({'token_file': 'api.token'}))
+            with patch.object(clone, 'verify', return_value={'passed': True}) as verify, contextlib.redirect_stdout(io.StringIO()):
+                clone.main(['--config', str(path), '--template', '9200', '--output', str(Path(tmp) / 'out.json')])
+            self.assertEqual(verify.call_args[0][0]['token_file'], str((path.parent / 'api.token').resolve()))
+
+    def test_non_template_or_invalid_allocated_id_never_mutates(self):
+        for replies in ([{'template': 0, 'name': 'moxpack-test'}],
+                        [{'template': 1, 'name': 'other-template'}],
+                        [{'template': 1, 'name': 'moxpack-test'}, '9200']):
+            with patch.object(clone, 'request', side_effect=replies) as request:
+                with self.assertRaises((ValueError, RuntimeError)):
+                    clone.verify({'proxmox_node': 'pve'}, 9200, Path('/unused'))
+                self.assertTrue(all(call.args[1] == 'GET' for call in request.call_args_list))
+
+
+if __name__ == '__main__':
+    unittest.main()

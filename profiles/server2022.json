@@ -1,0 +1,14 @@
+{
+  "id": "server2022",
+  "description": "Windows Server 2022 SERVERSTANDARD (Desktop Experience)",
+  "image_name": "Windows Server 2022 SERVERSTANDARD",
+  "product_key": "VDYBN-27WPP-V4HQT-9VMD4-VMK7H",
+  "os": "win11",
+  "driver_os": "2k22",
+  "offset": 3,
+  "bios": "ovmf",
+  "virtio_family": "modern",
+  "secure_boot": true,
+  "tpm": false,
+  "expected_build": "20348.5873"
+}

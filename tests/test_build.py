@@ -1,0 +1,170 @@
+"""Tests of secret handling, profile boundaries, and UUP bundle integration."""
+import hashlib
+import importlib.util
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('moxpack_build', ROOT / 'tools/build.py')
+build = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(build)
+
+
+class BuildTests(unittest.TestCase):
+    def test_profile_matrix_is_exact_and_rejects_misspellings(self):
+        self.assertEqual(set(build.selected(['all'])), {'server2012r2','server2016','server2019','server2022','server2025','windows11-insider'})
+        with self.assertRaises(ValueError):
+            build.selected(['server2008r2'])
+        with self.assertRaises(ValueError):
+            build.selected(['server2025','server2025'])
+
+    def test_private_output_permissions_and_redaction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'credentials.json'
+            build.private_json(path, {'password':'private-password'})
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(build.redact('token=SECRET key=AAAAA-BBBBB-CCCCC-DDDDD-EEEEE', ['SECRET']), 'token=[REDACTED] key=[PRODUCT-KEY]')
+
+    def test_media_requires_checksum_and_unambiguous_iso_volume(self):
+        for entry in ({'iso_file':'local:iso/windows.iso'}, {'iso_file':'/tmp/windows.iso','sha256':'a'*64}, {'iso_file':'local:iso/../windows.iso','sha256':'a'*64}):
+            with self.assertRaises(ValueError):
+                build.validate_media(entry, 'test')
+        build.validate_media({'iso_file':'local:iso/windows.iso','sha256':'a'*64}, 'test')
+
+    def test_insider_bundle_becomes_the_actual_install_bundle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            supplement, destination = directory/'uup', directory/'patches'
+            (supplement/'packages').mkdir(parents=True)
+            payload = b'fixture-uup-cumulative-update'
+            (supplement/'packages/update.msu').write_bytes(payload)
+            manifest = {'schema_version':1,'profile_id':'windows11-insider','minimum_build':'29712.1013','packages':[{'path':'packages/update.msu','sha256':hashlib.sha256(payload).hexdigest()}]}
+            (supplement/'post-install-updates.json').write_text(json.dumps(manifest))
+            build.merge_insider_bundle(destination, supplement)
+            self.assertEqual(json.loads((destination/'bundle.json').read_text())['minimum_build'], '29712.1013')
+            self.assertEqual((destination/'packages/update.msu').read_bytes(), payload)
+            (supplement/'packages/update.msu').write_bytes(b'corrupt')
+            with self.assertRaises(ValueError):
+                build.merge_insider_bundle(directory/'bad', supplement)
+
+    def test_inbox_apps_copy_hash_checked_dependencies_and_license(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            supplement = directory/'uup'
+            (supplement/'apps').mkdir(parents=True)
+            (supplement/'post-install-updates.json').write_text(json.dumps({'schema_version':1,'profile_id':'windows11-insider','minimum_build':'29712.1013','packages':[]}))
+
+            def payload(name, content):
+                (supplement/'apps'/name).write_bytes(content)
+                return {'path':'apps/'+name,'sha256':hashlib.sha256(content).hexdigest()}
+
+            app = {'name':'Microsoft.SecHealthUI','version':'1000.1.0.0','package':payload('security.appx',b'app'),'dependencies':[payload('framework.appx',b'framework')],'license':payload('license.xml',b'<License/>')}
+            # This resource is resolved by the sparse bundle and is deliberately
+            # absent from package/dependency/license arguments.
+            sidecar = payload('security_resource.en-US.appx',b'localized resource')
+            (supplement/'apps/AppxMetadata/Stub').mkdir(parents=True)
+            stub = payload('AppxMetadata/Stub/security.msix',b'stub resource')
+            manifest = {'schema_version':1,'profile_id':'windows11-insider','apps':[app]}
+            (supplement/'inbox-apps.json').write_text(json.dumps(manifest))
+            lock = {'schema_version':1,'files':[{'name':item['path'][len('apps/'):],'sha256':item['sha256'],'size':(supplement/item['path']).stat().st_size} for item in [app['package'],*app['dependencies'],sidecar,stub]]}
+            (supplement/'inbox-apps.lock.json').write_text(json.dumps(lock))
+            destination = directory/'ready'
+            build.merge_insider_bundle(destination,supplement)
+            self.assertEqual(json.loads((destination/'inbox-apps.json').read_text()),manifest)
+            self.assertEqual((destination/'apps/framework.appx').read_bytes(),b'framework')
+            self.assertEqual((destination/'apps/license.xml').read_bytes(),b'<License/>')
+            self.assertEqual((destination/'apps/security_resource.en-US.appx').read_bytes(),b'localized resource')
+            self.assertEqual((destination/'apps/AppxMetadata/Stub/security.msix').read_bytes(),b'stub resource')
+            self.assertEqual(json.loads((destination/'inbox-apps.lock.json').read_text()),lock)
+            (supplement/'apps/framework.appx').write_bytes(b'corrupt')
+            with self.assertRaisesRegex(ValueError,'payload hash mismatch'):
+                build.merge_insider_bundle(directory/'rejected',supplement)
+            self.assertFalse((directory/'rejected/inbox-apps.json').exists())
+
+    def test_seed_prepare_does_not_put_vm_password_in_packer_vars(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            patch_dir = directory/'patches/server2025'
+            patch_dir.mkdir(parents=True)
+            (patch_dir/'bundle.json').write_text(json.dumps({'schema_version':1,'profile_id':'server2025','minimum_build':'26100.33828','packages':[]}))
+            config = json.loads((ROOT/'config.example.json').read_text())
+            config['media']['server2025']['sha256']='a'*64
+            config['virtio']['modern']['sha256']='b'*64
+            run = directory/'run'
+            run.mkdir()
+            password='sensitive!Password456'
+            with patch.object(build, 'STATE', directory):
+                values, returned = build.prepare('server2025', config, run, password)
+            self.assertEqual(returned,password)
+            self.assertNotIn(password,(run/'build.pkrvars.json').read_text())
+            self.assertNotIn(password,(run/'input-manifest.json').read_text())
+            self.assertEqual(values['expected_build'],'26100.33828')
+            self.assertTrue((run/'seed/scripts/Test-WindowsImage.ps1').is_file())
+            self.assertEqual((run/'seed/Autounattend.xml').stat().st_mode & 0o777,0o600)
+
+    def test_eval_source_requires_explicit_conversion(self):
+        config=json.loads((ROOT/'config.example.json').read_text())
+        config['media']['server2025'].update(sha256='a'*64,evaluation=True)
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(ValueError,'explicit edition-conversion'):
+                build.prepare('server2025', config, Path(directory))
+
+    def test_config_relative_token_is_independent_of_working_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            (directory/'token').write_text('private-api-token\n')
+            (directory/'config.json').write_text(json.dumps({'token_file':'token'}))
+            self.assertEqual(build.token_for(build.load_config(directory/'config.json')), 'private-api-token')
+
+    def test_init_uses_the_configured_packer_binary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory)/'config.json'
+            config.write_text(json.dumps({'packer_binary':'/private/tools/packer'}))
+            with patch.object(build.sys, 'argv', ['build.py', 'init', '--config', str(config)]), patch.object(build.shutil, 'which', return_value='/private/tools/packer'), patch.object(build, 'run_command') as command:
+                self.assertEqual(build.main(), 0)
+            self.assertEqual(command.call_args.args[0][:2], ['/private/tools/packer','init'])
+
+    def test_build_requires_successful_clone_and_owned_cleanup_before_success(self):
+        for clone_state in ('passed', 'failed', 'wrong-template', 'not-removed'):
+            with self.subTest(clone_state=clone_state), tempfile.TemporaryDirectory() as directory:
+                directory = Path(directory)
+                config = json.loads((ROOT/'config.example.json').read_text())
+                config['media']['server2025']['sha256'] = 'a'*64
+                config['virtio']['modern']['sha256'] = 'b'*64
+                config.pop('token_file', None)
+                config_path = directory/'config.json'
+                config_path.write_text(json.dumps(config))
+                patch_dir = directory/'patches/server2025'
+                patch_dir.mkdir(parents=True)
+                (patch_dir/'bundle.json').write_text(json.dumps({'schema_version':1,'profile_id':'server2025','minimum_build':'26100.33828','packages':[]}))
+                invoked = []
+
+                def execute(command, **kwargs):
+                    invoked.append(command)
+                    if len(command) > 1 and command[1] == 'build':
+                        variables = Path(next(arg.split('=',1)[1] for arg in command if arg.startswith('-var-file=')))
+                        build.private_json(variables.parent/'audit.json', {'passed':True,'profile_id':'server2025'})
+                    if any(str(arg).endswith('verify_clone.py') for arg in command):
+                        output = Path(command[command.index('--output')+1])
+                        vmid = int(command[command.index('--template')+1])
+                        build.private_json(output, {'passed':clone_state!='failed','template_vmid':vmid if clone_state!='wrong-template' else vmid+1,'clone_removed':clone_state!='not-removed'})
+
+                with patch.object(build, 'STATE', directory), patch.object(build, 'resolve_patch_bundle', return_value=patch_dir), patch.object(build, 'packer_binary', return_value='packer'), patch.object(build, 'api_get', return_value=[]), patch.object(build, 'run_command', side_effect=execute), patch.object(build.sys, 'argv', ['build.py','build','server2025','--config',str(config_path)]), patch.dict(os.environ, {'PROXMOX_API_TOKEN':'private-api-token'}), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    code = build.main()
+                run = next((directory/'runs').iterdir())
+                state = json.loads((run/'state.json').read_text())
+                self.assertEqual(code, 0 if clone_state=='passed' else 1)
+                self.assertEqual(state['status'], 'build_passed' if clone_state=='passed' else 'build_failed')
+                self.assertTrue((run/'credentials.json').is_file())
+                self.assertEqual((run/'seed/Autounattend.xml').exists(), clone_state!='passed')
+                self.assertTrue(any(str(arg).endswith('verify_clone.py') for command in invoked for arg in command))
+
+
+if __name__=='__main__':
+    unittest.main()

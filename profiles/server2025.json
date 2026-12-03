@@ -1,0 +1,14 @@
+{
+  "id": "server2025",
+  "description": "Windows Server 2025 SERVERSTANDARD (Desktop Experience)",
+  "image_name": "Windows Server 2025 SERVERSTANDARD",
+  "product_key": "TVRH6-WHNXV-R9WG3-9XRFY-MY832",
+  "os": "win11",
+  "driver_os": "2k25",
+  "offset": 4,
+  "bios": "ovmf",
+  "virtio_family": "modern",
+  "secure_boot": true,
+  "tpm": false,
+  "expected_build": "26100.33828"
+}

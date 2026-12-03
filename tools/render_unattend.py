@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Render escaped, private Windows installation and Sysprep answer files."""
+import argparse
+import base64
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import xml.etree.ElementTree as ET
+
+NS = 'urn:schemas-microsoft-com:unattend'
+WCM = 'http://schemas.microsoft.com/WMIConfig/2002/State'
+ET.register_namespace('', NS)
+ET.register_namespace('wcm', WCM)
+PROFILE_DRIVERS = {
+    'server2012r2': '2k12R2', 'server2016': '2k16',
+    'server2019': '2k19', 'server2022': '2k22',
+    'server2025': '2k25', 'windows11-insider': 'w11',
+}
+
+
+def element(parent, tag, value=None, **attributes):
+    child = ET.SubElement(parent, '{%s}%s' % (NS, tag), attributes)
+    if value is not None:
+        child.text = str(value)
+    return child
+
+
+def component(settings, name):
+    return element(settings, 'component', name=name,
+                   processorArchitecture='amd64', publicKeyToken='31bf3856ad364e35',
+                   language='neutral', versionScope='nonSxS')
+
+
+def international(settings, winpe=False):
+    obj = component(settings, 'Microsoft-Windows-International-Core' + ('-WinPE' if winpe else ''))
+    if winpe:
+        element(element(obj, 'SetupUILanguage'), 'UILanguage', 'en-US')
+    element(obj, 'InputLocale', '0409:00000409')
+    for field in ('SystemLocale', 'UILanguage', 'UserLocale'):
+        element(obj, field, 'en-US')
+
+
+def password_element(parent, name, password):
+    obj = element(parent, name)
+    element(obj, 'Value', password)
+    element(obj, 'PlainText', 'true')
+
+
+def shell_settings(settings, password, *, computer_name=None, initial=False, temporary_account=False):
+    obj = component(settings, 'Microsoft-Windows-Shell-Setup')
+    if computer_name is not None:
+        element(obj, 'ComputerName', computer_name)
+    element(obj, 'TimeZone', 'Pacific Standard Time')
+    if settings.attrib['pass'] != 'oobeSystem':
+        return obj
+    oobe = element(obj, 'OOBE')
+    for key in ('HideEULAPage', 'HideLocalAccountScreen', 'HideOEMRegistrationScreen',
+                'HideOnlineAccountScreens', 'HideWirelessSetupInOOBE'):
+        element(oobe, key, 'true')
+    element(oobe, 'ProtectYourPC', '1')
+    accounts = element(obj, 'UserAccounts')
+    password_element(accounts, 'AdministratorPassword', password)
+    if temporary_account:
+        # Client OOBE skips account creation only when Unattend creates an
+        # account (or enables AutoLogon). First-boot SYSTEM cleanup removes this
+        # marked temporary account after enabling the built-in Administrator.
+        account = element(element(accounts, 'LocalAccounts'), 'LocalAccount',
+                          **{'{%s}action' % WCM: 'add'})
+        password_element(account, 'Password', 'Aa9!' + secrets.token_urlsafe(32))
+        element(account, 'Description', 'Moxpack temporary unattended OOBE account')
+        element(account, 'DisplayName', 'Moxpack temporary OOBE account')
+        element(account, 'Group', 'Users')
+        element(account, 'Name', 'moxpack-oobe')
+    if initial:
+        logon = element(obj, 'AutoLogon')
+        password_element(logon, 'Password', password)
+        element(logon, 'Username', 'Administrator')
+        element(logon, 'Enabled', 'true')
+        element(logon, 'LogonCount', '1')
+        script = (
+            "$ErrorActionPreference='Stop';"
+            "$media=@(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=5' | "
+            "Where-Object {$_.VolumeName -eq 'MOXPACK'});"
+            "if($media.Count -ne 1){throw 'Moxpack seed ISO missing or ambiguous'};"
+            "& ($media[0].DeviceID+'\\Bootstrap.ps1')"
+        )
+        encoded = base64.b64encode(script.encode('utf-16le')).decode('ascii')
+        first = element(obj, 'FirstLogonCommands')
+        command = element(first, 'SynchronousCommand', **{'{%s}action' % WCM: 'add'})
+        element(command, 'Order', '1')
+        element(command, 'Description', 'Initialize Moxpack build environment')
+        element(command, 'CommandLine', 'powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + encoded)
+        element(command, 'RequiresUserInput', 'false')
+    return obj
+
+
+def deployment(settings):
+    obj = component(settings, 'Microsoft-Windows-Deployment')
+    commands = element(obj, 'RunSynchronous')
+    command = element(commands, 'RunSynchronousCommand', **{'{%s}action' % WCM: 'add'})
+    element(command, 'Order', '1')
+    element(command, 'Path', 'cmd.exe /c net user Administrator /active:yes')
+    element(command, 'Description', 'Enable the configured local Administrator account')
+    element(command, 'WillReboot', 'Never')
+
+
+def disk_configuration(setup, uefi):
+    config = element(setup, 'DiskConfiguration')
+    disk = element(config, 'Disk', **{'{%s}action' % WCM: 'add'})
+    element(disk, 'DiskID', '0')
+    element(disk, 'WillWipeDisk', 'true')
+    creates = element(disk, 'CreatePartitions')
+    partitions = [('EFI', 260), ('MSR', 128), ('Primary', None)] if uefi else [('Primary', 500), ('Primary', None)]
+    for index, (kind, size) in enumerate(partitions, 1):
+        part = element(creates, 'CreatePartition', **{'{%s}action' % WCM: 'add'})
+        element(part, 'Order', index)
+        element(part, 'Type', kind)
+        element(part, 'Extend' if size is None else 'Size', 'true' if size is None else size)
+    changes = element(disk, 'ModifyPartitions')
+    for order, index in enumerate([1, len(partitions)], 1):
+        part = element(changes, 'ModifyPartition', **{'{%s}action' % WCM: 'add'})
+        element(part, 'Order', order)
+        element(part, 'PartitionID', index)
+        element(part, 'Format', 'FAT32' if uefi and index == 1 else 'NTFS')
+        element(part, 'Label', 'System' if index == 1 else 'Windows')
+        if index == 1 and not uefi:
+            element(part, 'Active', 'true')
+        if index == len(partitions):
+            element(part, 'Letter', 'C')
+    element(config, 'WillShowUI', 'OnError')
+    return len(partitions)
+
+
+def write_xml(root, path):
+    tree = ET.ElementTree(root)
+    if hasattr(ET, 'indent'):
+        ET.indent(tree, space='  ')
+    tree.write(path, encoding='utf-8', xml_declaration=True)
+    path.chmod(0o600)
+
+
+def render_unattend(profile, image_name, product_key, password, seed_dir):
+    """Write answers/bootstrap.json; the caller adds scripts and patch packages.
+
+    profile requires id; bios, virtio_folder and computer_name are optional.
+    A blank product_key lets evaluation media install for an explicit, supported
+    edition-conversion stage; final image verification must still reject Eval.
+    """
+    profile_id = profile['id']
+    if profile_id not in PROFILE_DRIVERS:
+        raise ValueError('Unsupported Windows profile: ' + profile_id)
+    if not image_name or len(image_name) > 160:
+        raise ValueError('An exact installation image name is required')
+    if len(password) < 14 or any(ord(ch) < 32 for ch in password):
+        raise ValueError('Administrator password must have at least 14 non-control characters')
+    if product_key and not re.fullmatch(r'[A-Za-z0-9]{5}(?:-[A-Za-z0-9]{5}){4}', product_key):
+        raise ValueError('Invalid Windows product key format')
+    bios = profile.get('bios', 'ovmf')
+    if bios not in ('ovmf', 'seabios'):
+        raise ValueError('Unsupported firmware')
+    driver = profile.get('virtio_folder', PROFILE_DRIVERS[profile_id])
+    if driver not in set(PROFILE_DRIVERS.values()):
+        raise ValueError('Unsupported VirtIO directory')
+    computer_name = profile.get('computer_name', 'MOXPACK-BUILD')
+    if not re.fullmatch(r'[A-Za-z][A-Za-z0-9-]{0,14}', computer_name):
+        raise ValueError('Computer name must be 1-15 ASCII letters/digits/hyphens, starting with a letter')
+    seed_dir = Path(seed_dir)
+    seed_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for name in ('Autounattend.xml', 'final-unattend.xml', 'bootstrap.json'):
+        if (seed_dir / name).is_symlink():
+            raise ValueError('Refusing to overwrite symlink: ' + name)
+
+    initial = ET.Element('{%s}unattend' % NS)
+    winpe = element(initial, 'settings', **{'pass': 'windowsPE'})
+    international(winpe, winpe=True)
+    setup = component(winpe, 'Microsoft-Windows-Setup')
+    target_partition = disk_configuration(setup, bios == 'ovmf')
+    os_image = element(element(setup, 'ImageInstall'), 'OSImage')
+    metadata = element(element(os_image, 'InstallFrom'), 'MetaData', **{'{%s}action' % WCM: 'add'})
+    element(metadata, 'Key', '/IMAGE/NAME')
+    element(metadata, 'Value', image_name)
+    target = element(os_image, 'InstallTo')
+    element(target, 'DiskID', '0')
+    element(target, 'PartitionID', target_partition)
+    element(os_image, 'WillShowUI', 'OnError')
+    user = element(setup, 'UserData')
+    key = element(user, 'ProductKey')
+    if product_key:
+        element(key, 'Key', product_key)
+    element(key, 'WillShowUI', 'OnError')
+    element(user, 'AcceptEula', 'true')
+    element(user, 'FullName', 'Administrator')
+    element(user, 'Organization', 'Moxpack')
+    specialize = element(initial, 'settings', **{'pass': 'specialize'})
+    shell_settings(specialize, password, computer_name=computer_name)
+    deployment(specialize)
+    oobe = element(initial, 'settings', **{'pass': 'oobeSystem'})
+    international(oobe)
+    shell_settings(oobe, password, initial=True)
+
+    final = ET.Element('{%s}unattend' % NS)
+    specialize = element(final, 'settings', **{'pass': 'specialize'})
+    shell_settings(specialize, password, computer_name='*')
+    deployment(specialize)
+    oobe = element(final, 'settings', **{'pass': 'oobeSystem'})
+    international(oobe)
+    shell_settings(oobe, password, temporary_account=profile_id == 'windows11-insider')
+    initial_path = seed_dir / 'Autounattend.xml'
+    final_path = seed_dir / 'final-unattend.xml'
+    write_xml(initial, initial_path)
+    write_xml(final, final_path)
+    config_path = seed_dir / 'bootstrap.json'
+    config_path.write_text(json.dumps({'schema_version': 1, 'profile_id': profile_id, 'virtio_folder': driver}, indent=2) + '\n', encoding='utf-8')
+    config_path.chmod(0o600)
+    return {'autounattend': str(initial_path), 'final_unattend': str(final_path), 'bootstrap_config': str(config_path)}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--profile', required=True, type=Path)
+    parser.add_argument('--image-name', required=True)
+    parser.add_argument('--product-key', default='')
+    parser.add_argument('--seed-dir', required=True, type=Path)
+    args = parser.parse_args()
+    password = os.environ.get('MOXPACK_VM_PASSWORD', '')
+    paths = render_unattend(json.loads(args.profile.read_text()), args.image_name, args.product_key, password, args.seed_dir)
+    print(json.dumps(paths, indent=2))
+
+
+if __name__ == '__main__':
+    main()

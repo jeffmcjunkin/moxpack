@@ -1,0 +1,14 @@
+{
+  "id": "server2012r2",
+  "description": "Windows Server 2012 R2 SERVERSTANDARD (Desktop Experience)",
+  "image_name": "Windows Server 2012 R2 SERVERSTANDARD",
+  "product_key": "D2N9P-3P6X9-2R39C-7RTCD-MDVJX",
+  "os": "win8",
+  "driver_os": "2k12R2",
+  "offset": 0,
+  "bios": "seabios",
+  "virtio_family": "legacy",
+  "secure_boot": false,
+  "tpm": false,
+  "expected_build": ""
+}

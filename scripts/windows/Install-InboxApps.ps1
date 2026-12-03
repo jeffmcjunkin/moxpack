@@ -1,0 +1,59 @@
+#Requires -RunAsAdministrator
+param([Parameter(Mandatory=$true)][string]$ManifestPath)
+. (Join-Path $PSScriptRoot 'Common.ps1')
+$manifest = Read-MoxpackManifest $ManifestPath
+if ($manifest.profile_id -ne 'windows11-insider' -or -not $manifest.apps) { throw 'Unexpected or empty inbox-app manifest' }
+$bundleRoot = (Resolve-Path (Split-Path -Parent $ManifestPath)).Path.TrimEnd('\') + '\'
+
+function Get-VerifiedAppPayload($Payload) {
+    $candidate = [IO.Path]::GetFullPath((Join-Path $bundleRoot $Payload.path))
+    if (-not $candidate.StartsWith($bundleRoot, [StringComparison]::OrdinalIgnoreCase)) { throw 'Inbox-app payload escapes its bundle' }
+    if ($Payload.sha256 -notmatch '^[a-fA-F0-9]{64}$') { throw 'Inbox-app payload lacks SHA256' }
+    if ((Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash -ne $Payload.sha256) { throw ('Inbox-app payload hash mismatch: ' + $Payload.path) }
+    if ($Payload.bytes -and (Get-Item -LiteralPath $candidate).Length -ne $Payload.bytes) { throw ('Inbox-app payload size mismatch: ' + $Payload.path) }
+    return $candidate
+}
+
+$receipt = @{schema_version=1; profile_id=$manifest.profile_id; packages=@(); passed=$false}
+$receiptPath = Join-Path $MoxpackRoot 'inbox-apps-receipt.json'
+# Initialize-Windows already owns the transcript for this nested provisioning step.
+try {
+    $lockPath = Join-Path $bundleRoot 'inbox-apps.lock.json'
+    $lock = Read-MoxpackManifest $lockPath
+    if (-not $lock.files -or $lock.update_id -ne $manifest.update_id) { throw 'Inbox-app payload lock is empty or belongs to another UUP release' }
+    foreach ($file in @($lock.files)) {
+        # Main/resource sidecars remain next to the sparse bundle, with the exact
+        # original names. They are not framework DependencyPackagePath arguments.
+        Get-VerifiedAppPayload @{path=('apps\' + $file.name);sha256=$file.sha256;bytes=$file.size} | Out-Null
+    }
+    $receipt.payload_lock_sha256 = (Get-FileHash -LiteralPath $lockPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $receipt.verified_payload_count = @($lock.files).Count
+    foreach ($app in @($manifest.apps)) {
+        if (([bool]$app.license) -eq ([bool]$app.skip_license)) { throw ('Specify a license or explicit skip_license for ' + $app.name) }
+        if ($app.framework) {
+            # DISM only stages framework/dependency packages as dependencies of
+            # an application, not as standalone provisioned applications.
+            Get-VerifiedAppPayload $app.package | Out-Null
+            $receipt.packages += @{name=$app.name; package_sha256=$app.package.sha256; result='dependency_payload_verified'}
+            continue
+        }
+        $arguments = @{Online=$true; PackagePath=(Get-VerifiedAppPayload $app.package); StubPackageOption='InstallFull'; ErrorAction='Stop'}
+        $dependencies = @($app.dependencies | ForEach-Object { Get-VerifiedAppPayload $_ })
+        if ($dependencies.Count) { $arguments.DependencyPackagePath = $dependencies }
+        if ($app.license) { $arguments.LicensePath = Get-VerifiedAppPayload $app.license } else { $arguments.SkipLicense = $true }
+        # Provision for every user's first sign-in. Avoid Store per-user installs,
+        # which can leave packages that prevent Sysprep from generalizing Windows.
+        Add-AppxProvisionedPackage @arguments | Out-Null
+        $installed = @(Get-AppxProvisionedPackage -Online | Where-Object { $_.DisplayName -eq $app.name })
+        if ($installed.Count -eq 0) { throw ('Inbox app was not provisioned: ' + $app.name) }
+        if ($app.version -and -not @($installed | Where-Object { [version]$_.Version -ge [version]$app.version }).Count) { throw ('Inbox app version is older than its manifest: ' + $app.name) }
+        $receipt.packages += @{name=$app.name; package_sha256=$app.package.sha256; provisioned=@($installed | Select-Object DisplayName,Version,Architecture,PackageName)}
+    }
+    $receipt.passed = $true
+    $receipt.completed_at = [DateTime]::UtcNow.ToString('o')
+    Write-MoxpackJson $receipt $receiptPath
+} catch {
+    $receipt.error = $_.Exception.Message
+    Write-MoxpackJson $receipt $receiptPath
+    throw
+}
