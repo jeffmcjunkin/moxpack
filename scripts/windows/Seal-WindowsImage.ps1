@@ -35,6 +35,11 @@ $sealPath = Join-Path $MoxpackRoot 'seal.json'
 $seal = @{schema_version=1; passed=$false; started_at=[DateTime]::UtcNow.ToString('o'); audited_build=$audit.os.build; preseal_machine_sid=(Get-MoxpackMachineSid); audit_sha256=(Get-FileHash $auditPath -Algorithm SHA256).Hash.ToLowerInvariant()}
 Write-MoxpackJson $seal $sealPath
 try {
+    if ($audit.profile_id -eq 'windows11-insider') {
+        . (Join-Path $PSScriptRoot 'Prepare-OsEncryption.ps1')
+        $seal.encryption_preparation = Invoke-MoxpackPrepareOsEncryption -ProfileId $audit.profile_id -ReceiptPath (Join-Path $MoxpackRoot 'encryption-preparation.json')
+        Write-MoxpackJson $seal $sealPath
+    }
     . (Join-Path $PSScriptRoot 'BuildManagement.ps1')
     $seal.build_management = Remove-MoxpackBuildWinRM -BootstrapPath (Join-Path $MoxpackRoot 'bootstrap-result.json') -ProfileId $audit.profile_id
     Write-MoxpackJson $seal $sealPath
@@ -49,6 +54,11 @@ try {
 
     # /quit lets us require Sysprep's successful completion before shutting down.
     # A stopped VM alone is not proof that generalization succeeded.
+    if ($audit.profile_id -eq 'windows11-insider') {
+        $seal.encryption_preparation.before_sysprep = Get-MoxpackOsEncryptionState -MountPoint $seal.encryption_preparation.mount_point
+        if (-not (Test-MoxpackOsEncryptionReady $seal.encryption_preparation.before_sysprep)) { throw 'Windows volume encryption changed before Sysprep' }
+        Write-MoxpackJson $seal $sealPath
+    }
     $process = Start-Process -FilePath "$env:SystemRoot\System32\Sysprep\Sysprep.exe" -ArgumentList @('/generalize','/oobe','/quiet','/quit',('/unattend:"' + $UnattendPath + '"')) -PassThru -Wait
     $seal.sysprep_exit_code = $process.ExitCode
     if ($process.ExitCode -ne 0) { throw ('Sysprep failed: ' + $process.ExitCode) }

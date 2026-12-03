@@ -224,6 +224,20 @@ For build 29712.1013, this is 58 apps/frameworks, 2,757 payloads, approximately
 1.99 GB, and 50 signed offline app licenses. The composition is derived afresh
 from each locked release rather than maintaining a handpicked app list.
 
+## Windows 11 sealing
+
+Windows 11 can automatically prepare BitLocker encryption even while protection
+is suspended. Sysprep rejects an encrypted OS volume. Immediately before sealing,
+the client profile uses Microsoft's supported
+[Disable-BitLocker](https://learn.microsoft.com/en-us/powershell/module/bitlocker/disable-bitlocker)
+on the verified Windows volume, waits up to 30 minutes, and requires
+`FullyDecrypted`, zero percent encrypted, and protection `Off`. The before/after
+states are recorded in `encryption-preparation.json` and the seal receipt, with
+another check immediately before Sysprep. Data volumes and persistent encryption
+policies are untouched; deployed clones retain normal Windows encryption
+eligibility. The separate Sysprep exit-code and generalized-image-state gates
+remain mandatory, since a provider failure can occur despite exit code zero.
+
 ## Existing ISO override
 
 The main builder can use an existing local or Proxmox ISO instead of downloading
