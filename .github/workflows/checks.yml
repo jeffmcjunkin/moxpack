@@ -25,6 +25,8 @@ jobs:
           printf '%s  %s\n' 9d625866a239583652e6ea210234abfd6416a27459cd482e5a03a845b9726d6c "$RUNNER_TEMP/packer.zip" | sha256sum --check
           unzip -q "$RUNNER_TEMP/packer.zip" -d "$RUNNER_TEMP/packer-bin"
       - name: Validate Packer configuration
+        env:
+          PACKER_GITHUB_API_TOKEN: ${{ github.token }}
         run: |
           "$RUNNER_TEMP/packer-bin/packer" fmt -check windows
           "$RUNNER_TEMP/packer-bin/packer" init windows
