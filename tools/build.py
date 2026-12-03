@@ -57,6 +57,45 @@ def selected(names):
     return names
 
 
+def reserved_vmids(config):
+    """Return the six master IDs and the separate, reusable clone-test ID."""
+    base = config.get('vmid_base', 9200)
+    if type(base) is not int or not 100 <= base <= 999999999 - 5:
+        raise ValueError('vmid_base must be an integer between 100 and 999999994')
+    masters = {name:base + profile['offset'] for name, profile in profiles().items()}
+    smoke = config.get('smoke_vmid', base + 6)
+    if type(smoke) is not int or not 100 <= smoke <= 999999999:
+        raise ValueError('smoke_vmid must be an integer between 100 and 999999999')
+    if smoke in masters.values():
+        raise ValueError('smoke_vmid must be outside the six template VM IDs')
+    return masters, smoke
+
+
+def preflight_build(config, targets):
+    """Reject occupied IDs and missing create permissions before staging media."""
+    masters, smoke = reserved_vmids(config)
+    requested = [(name, masters[name]) for name in targets] + [('disposable smoke clone', smoke)]
+    occupied = {int(vm['vmid']) for vm in api_get(config, '/cluster/resources?type=vm')}
+    conflicts = ['{0} ({1})'.format(vmid, name) for name, vmid in requested if vmid in occupied]
+    if conflicts:
+        raise ValueError('Reserved VM ID already exists: ' + ', '.join(conflicts) + '. Existing VMs are never overwritten; choose free configured IDs.')
+    missing = []
+    for name, vmid in requested:
+        path = '/vms/' + str(vmid)
+        response = api_get(config, '/access/permissions?' + urllib.parse.urlencode({'path':path}))
+        privileges = response.get(path, {}) if isinstance(response, dict) else {}
+        if not isinstance(privileges, dict):
+            privileges = {}
+        # The API values are propagation flags: a present privilege with value0
+        # is valid at this exact path. Check names, not boolean values.
+        absent = [permission for permission in ('VM.Allocate', 'VM.Config.Options') if permission not in privileges]
+        if absent:
+            missing.append(path + ': ' + ', '.join(absent))
+    if missing:
+        raise ValueError('API token lacks preallocation permissions (' + '; '.join(missing) + '). Grant the VM role at these exact reserved VM-ID paths for both the user and its privilege-separated token; pool membership alone is insufficient before VM creation.')
+    return masters, smoke
+
+
 def token_for(config):
     if config.get('token_file'):
         token = Path(config['token_file']).expanduser().read_text().strip()
@@ -197,6 +236,7 @@ def merge_insider_bundle(patch_dir, supplement):
 
 def prepare(profile_id, config, run_dir, password=None):
     profile = profiles()[profile_id]
+    masters, _ = reserved_vmids(config)
     media = config.get('media', {}).get(profile_id)
     if not media:
         raise ValueError('Configure installation media for ' + profile_id)
@@ -254,7 +294,7 @@ def prepare(profile_id, config, run_dir, password=None):
         'proxmox_storage_format': config.get('proxmox_storage_format', 'raw'),
         'proxmox_pool': config.get('proxmox_pool', ''), 'vlan_tag': config.get('vlan_tag', ''),
         'vm_cpu_cores': config.get('vm_cpu_cores', 4), 'vm_memory': config.get('vm_memory', 8192),
-        'vm_id': config.get('vmid_base', 9200) + profile['offset'], 'vm_name': 'moxpack-' + profile_id,
+        'vm_id': masters[profile_id], 'vm_name': 'moxpack-' + profile_id,
         'profile_id': profile_id, 'os': profile['os'], 'bios': profile['bios'],
         'machine': 'q35' if profile['bios'] == 'ovmf' else 'pc', 'tpm': profile.get('tpm', False),
         'vm_disk_size': config.get('vm_disk_size', '80G'),
@@ -408,22 +448,25 @@ def main():
         if not config_path.is_file():
             raise ValueError('Configuration missing: ' + str(config_path) + '; run ./moxpack.sh configure')
         config = load_config(config_path)
+        masters, smoke = reserved_vmids(config)
         if args.command == 'status':
             guests = {int(vm['vmid']):vm for vm in api_get(config, '/cluster/resources?type=vm')}
             for name, profile in profiles().items():
-                vmid = config.get('vmid_base', 9200) + profile['offset']
+                vmid = masters[name]
                 guest = guests.get(vmid)
                 print(json.dumps({'profile':name,'vm_id':vmid,'status':guest.get('status') if guest else 'available','name':guest.get('name') if guest else None,'template':bool(guest and guest.get('template')),'node':guest.get('node') if guest else config['proxmox_node']}))
+            guest = guests.get(smoke)
+            print(json.dumps({'profile':'smoke-test','vm_id':smoke,'status':guest.get('status') if guest else 'available','name':guest.get('name') if guest else None,'node':guest.get('node') if guest else config['proxmox_node']}))
             return 0
         targets = selected(args.profiles)
         if args.command == 'build':
+            preflight_build(config, targets)
             run_command([packer_binary(config), 'init', str(ROOT / 'windows')])
-        for profile_id in targets:
-            vmid = config.get('vmid_base', 9200) + profiles()[profile_id]['offset']
-            if args.command == 'build':
-                occupied = {int(vm['vmid']) for vm in api_get(config, '/cluster/resources?type=vm')}
-                if vmid in occupied:
-                    raise ValueError('VM ID {0} already exists; choose a free vmid_base. Existing VMs are never overwritten.'.format(vmid))
+        for index, profile_id in enumerate(targets):
+            if args.command == 'build' and index:
+                # Builds and their smoke clones run serially. Recheck the next
+                # pair after each completed profile, before another large seed.
+                preflight_build(config, [profile_id])
             resolve_patch_bundle(profile_id, locked=args.locked)
             run_dir = new_run(profile_id)
             values, password = prepare(profile_id, config, run_dir, os.environ.get('MOXPACK_VM_PASSWORD'))

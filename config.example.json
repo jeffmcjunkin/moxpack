@@ -9,6 +9,7 @@
   "network_bridge": "vmbr0",
   "proxmox_skip_tls_verify": false,
   "vmid_base": 9200,
+  "smoke_vmid": 9206,
   "vm_cpu_cores": 4,
   "vm_memory": 8192,
   "media": {

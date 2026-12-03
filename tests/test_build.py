@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+import urllib.parse
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,6 +18,14 @@ spec.loader.exec_module(build)
 
 
 class BuildTests(unittest.TestCase):
+    @staticmethod
+    def authorized_api(config, path):
+        if path == '/cluster/resources?type=vm':
+            return []
+        target = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)['path'][0]
+        # Zero is a propagation flag, not denied access to this exact VM ID.
+        return {target:{'VM.Allocate':0,'VM.Config.Options':0}}
+
     def test_profile_matrix_is_exact_and_rejects_misspellings(self):
         self.assertEqual(set(build.selected(['all'])), {'server2012r2','server2016','server2019','server2022','server2025','windows11-insider'})
         with self.assertRaises(ValueError):
@@ -122,6 +131,43 @@ class BuildTests(unittest.TestCase):
             (directory/'config.json').write_text(json.dumps({'token_file':'token'}))
             self.assertEqual(build.token_for(build.load_config(directory/'config.json')), 'private-api-token')
 
+    def test_reserved_smoke_id_is_separate_and_supports_legacy_config(self):
+        masters, smoke = build.reserved_vmids({'vmid_base':9300})
+        self.assertEqual(set(masters.values()),set(range(9300,9306)))
+        self.assertEqual(smoke,9306)
+        for config in ({'smoke_vmid':9205},{'smoke_vmid':True},{'smoke_vmid':99},{'smoke_vmid':'9206'},{'vmid_base':999999994}):
+            with self.subTest(config=config), self.assertRaises(ValueError):
+                build.reserved_vmids(config)
+        self.assertEqual(build.reserved_vmids({'vmid_base':999999994,'smoke_vmid':100})[1],100)
+
+    def test_preflight_checks_master_and_smoke_exact_paths_with_zero_propagation(self):
+        with patch.object(build,'api_get',side_effect=self.authorized_api) as api:
+            build.preflight_build({'vmid_base':9200,'smoke_vmid':9210},['windows11-insider'])
+        paths = [urllib.parse.parse_qs(urllib.parse.urlsplit(call.args[1]).query).get('path') for call in api.call_args_list[1:]]
+        self.assertEqual(paths,[['/vms/9205'],['/vms/9210']])
+
+    def test_occupied_smoke_id_or_missing_permissions_stop_before_media_staging(self):
+        for reason in ('occupied','permissions'):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
+                config_path = Path(directory)/'config.json'
+                config_path.write_text(json.dumps({'vmid_base':9200,'smoke_vmid':9206}))
+
+                def denied(config,path):
+                    if path == '/cluster/resources?type=vm':
+                        return [{'vmid':9206}] if reason=='occupied' else []
+                    target=urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)['path'][0]
+                    return {target:{'VM.Audit':1}}
+
+                error=io.StringIO()
+                with patch.object(build,'api_get',side_effect=denied), patch.object(build,'resolve_patch_bundle') as resolve, patch.object(build,'prepare') as prepare, patch.object(build,'run_command') as command, patch.object(build.sys,'argv',['build.py','build','windows11-insider','--config',str(config_path)]), contextlib.redirect_stderr(error):
+                    self.assertEqual(build.main(),1)
+                resolve.assert_not_called()
+                prepare.assert_not_called()
+                command.assert_not_called()
+                self.assertIn('9206',error.getvalue())
+                if reason=='permissions':
+                    self.assertIn('/vms/9205: VM.Allocate, VM.Config.Options',error.getvalue())
+
     def test_init_uses_the_configured_packer_binary(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory)/'config.json'
@@ -155,7 +201,7 @@ class BuildTests(unittest.TestCase):
                         vmid = int(command[command.index('--template')+1])
                         build.private_json(output, {'passed':clone_state!='failed','template_vmid':vmid if clone_state!='wrong-template' else vmid+1,'clone_removed':clone_state!='not-removed'})
 
-                with patch.object(build, 'STATE', directory), patch.object(build, 'resolve_patch_bundle', return_value=patch_dir), patch.object(build, 'packer_binary', return_value='packer'), patch.object(build, 'api_get', return_value=[]), patch.object(build, 'run_command', side_effect=execute), patch.object(build.sys, 'argv', ['build.py','build','server2025','--config',str(config_path)]), patch.dict(os.environ, {'PROXMOX_API_TOKEN':'private-api-token'}), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                with patch.object(build, 'STATE', directory), patch.object(build, 'resolve_patch_bundle', return_value=patch_dir), patch.object(build, 'packer_binary', return_value='packer'), patch.object(build, 'api_get', side_effect=self.authorized_api), patch.object(build, 'run_command', side_effect=execute), patch.object(build.sys, 'argv', ['build.py','build','server2025','--config',str(config_path)]), patch.dict(os.environ, {'PROXMOX_API_TOKEN':'private-api-token'}), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     code = build.main()
                 run = next((directory/'runs').iterdir())
                 state = json.loads((run/'state.json').read_text())

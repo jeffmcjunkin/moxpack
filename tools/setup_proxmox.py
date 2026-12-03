@@ -81,26 +81,35 @@ def validate_options(args):
             url.query or url.fragment or url.path.rstrip('/') != '/api2/json' or
             (port is not None and not 1 <= port <= 65535)):
         raise SetupError('API URL must be https://HOST:8006/api2/json without credentials or a query.')
-    if args.vmid_base is not None and not 100 <= args.vmid_base <= 999999999 - PROFILE_COUNT + 1:
-        raise SetupError('VMID base must leave room for all six IDs within the Proxmox range.')
+    count = PROFILE_COUNT + int(args.smoke_vmid is None)
+    if args.vmid_base is not None and not 100 <= args.vmid_base <= 999999999 - count + 1:
+        raise SetupError('VMID base must leave room for the template and smoke-clone IDs within the Proxmox range.')
+    if args.smoke_vmid is not None and not 100 <= args.smoke_vmid <= 999999999:
+        raise SetupError('Smoke-clone VMID must be within the Proxmox range.')
 
 
-def choose_vmid_base(used, requested=None):
+def choose_vmid_base(used, requested=None, smoke_vmid=None):
     used = {int(value) for value in used}
+    count = PROFILE_COUNT + int(smoke_vmid is None)
+    if smoke_vmid is not None:
+        if smoke_vmid in used:
+            raise SetupError('The requested smoke-clone VMID is already in use.')
+        # Also keep the explicitly selected clone ID out of the template range.
+        used.add(smoke_vmid)
     if requested is not None:
-        if any(value in used for value in range(requested, requested + PROFILE_COUNT)):
-            raise SetupError('The requested six-VM ID range is already in use.')
+        if any(value in used for value in range(requested, requested + count)):
+            raise SetupError('The requested template/smoke VMID range is in use or overlaps the smoke-clone ID.')
         return requested
     candidate = 10000
-    while candidate <= 999999999 - PROFILE_COUNT + 1:
-        conflicts = [x for x in range(candidate, candidate + PROFILE_COUNT) if x in used]
+    while candidate <= 999999999 - count + 1:
+        conflicts = [x for x in range(candidate, candidate + count) if x in used]
         if not conflicts:
             return candidate
         candidate = max(conflicts) + 1
-    raise SetupError('No available six-VM ID range was found.')
+    raise SetupError('No available template/smoke VMID range was found.')
 
 
-def acl_plan(args):
+def acl_plan(args, vmids):
     result = {}
     for path, roles in [
         ('/', ['PVEAuditor']),
@@ -110,6 +119,10 @@ def acl_plan(args):
         ('/sdn/zones/localnetwork', ['PVESDNUser']),
     ]:
         result.setdefault(path, set()).update(roles)
+    # Authorize initial configuration on these IDs without depending on pool
+    # request handling or membership, which does not exist before VM creation.
+    for vmid in vmids:
+        result['/vms/' + str(vmid)] = {'PVEVMAdmin'}
     return [(path, ','.join(sorted(roles))) for path, roles in result.items()]
 
 
@@ -143,8 +156,10 @@ def inspect_cluster(args, remote):
                network.get('type') in ('bridge', 'OVSBridge') for network in networks):
         raise SetupError('The requested build bridge is not an active bridge on the node.')
     resources = remote.run(['pvesh', 'get', '/cluster/resources', '--type', 'vm', '--output-format', 'json'], expect_json=True)
-    vmid_base = choose_vmid_base([resource['vmid'] for resource in resources], args.vmid_base)
-    return {'vmid_base': vmid_base, 'disk_format': disk_format, 'acl': acl_plan(args)}
+    vmid_base = choose_vmid_base([resource['vmid'] for resource in resources], args.vmid_base, args.smoke_vmid)
+    smoke_vmid = args.smoke_vmid if args.smoke_vmid is not None else vmid_base + PROFILE_COUNT
+    vmids = list(range(vmid_base, vmid_base + PROFILE_COUNT)) + [smoke_vmid]
+    return {'vmid_base': vmid_base, 'smoke_vmid': smoke_vmid, 'disk_format': disk_format, 'acl': acl_plan(args, vmids)}
 
 
 def private_write(path, text):
@@ -176,6 +191,7 @@ def setup(args, remote=None):
         'api_token_id': args.user + '!' + args.token_id,
         'config_path': str(config_path), 'token_file': str(token_path),
         'vmid_range': [plan['vmid_base'], plan['vmid_base'] + PROFILE_COUNT - 1],
+        'smoke_vmid': plan['smoke_vmid'],
         'permissions': [{'path': path, 'roles': roles.split(',')} for path, roles in plan['acl']],
     }
     if args.dry_run:
@@ -216,6 +232,7 @@ def setup(args, remote=None):
             'proxmox_storage_pool': args.storage, 'proxmox_iso_storage_pool': args.iso_storage,
             'proxmox_storage_format': plan['disk_format'], 'network_bridge': args.bridge,
             'proxmox_skip_tls_verify': args.insecure, 'vmid_base': plan['vmid_base'],
+            'smoke_vmid': plan['smoke_vmid'],
         })
         private_write(config_path, json.dumps(config, indent=2) + '\n')
         private_write(receipt_path, json.dumps({'complete': True, 'created': created, **summary}, indent=2) + '\n')
@@ -248,7 +265,8 @@ def parser():
     result.add_argument('--pool', default='moxpack')
     result.add_argument('--user', default='moxpack-builder@pve')
     result.add_argument('--token-id', default='builder')
-    result.add_argument('--vmid-base', type=int, help='Six consecutive unused IDs; otherwise select an available range starting at 10000')
+    result.add_argument('--vmid-base', type=int, help='First of six unused template IDs; default selects seven free IDs starting at 10000')
+    result.add_argument('--smoke-vmid', type=int, help='Dedicated unused clone-verification ID outside the six template IDs; default is vmid-base + 6')
     result.add_argument('--disk-format', choices=('raw', 'qcow2'), help='Defaults to qcow2 for file storage and raw for block storage')
     result.add_argument('--state-dir', type=Path, default=ROOT / '.state')
     result.add_argument('--insecure', action='store_true', help='Opt in to skipping Proxmox HTTPS certificate verification in the generated config')

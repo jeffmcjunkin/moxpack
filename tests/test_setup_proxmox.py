@@ -72,10 +72,12 @@ class ProxmoxSetupTests(unittest.TestCase):
             remote = FakeRemote(used=[10000, 10002])
             result = setup.setup(self.options(state), remote)
             self.assertEqual(result['vmid_range'], [10003, 10008])
+            self.assertEqual(result['smoke_vmid'], 10009)
             self.assertNotIn(SECRET, json.dumps(result))
             config = json.loads((state / 'config.json').read_text())
             self.assertEqual(config['proxmox_pool'], 'moxpack')
             self.assertEqual(config['proxmox_storage_format'], 'raw')
+            self.assertEqual(config['smoke_vmid'], 10009)
             self.assertFalse(config['proxmox_skip_tls_verify'])
             self.assertNotIn('token_env', config)
             self.assertEqual(Path(config['token_file']).read_text().strip(), SECRET)
@@ -84,8 +86,12 @@ class ProxmoxSetupTests(unittest.TestCase):
             for file in state.iterdir():
                 self.assertEqual(stat.S_IMODE(file.stat().st_mode), 0o600)
             acl = [call for call in remote.calls if call[:3] == ['pveum', 'acl', 'modify']]
-            self.assertEqual(len(acl), 10)
+            self.assertEqual(len(acl), 24)
+            vm_acl = [call for call in acl if call[3].startswith('/vms/')]
+            self.assertEqual({call[3] for call in vm_acl}, {'/vms/' + str(vmid) for vmid in range(10003, 10010)})
+            self.assertEqual(len(vm_acl), 14)
             for call in acl:
+                self.assertNotEqual(call[3], '/vms')
                 self.assertNotIn('Administrator', call)
                 self.assertNotIn('PVEAdmin', call)
                 if call[3] == '/':
@@ -122,12 +128,39 @@ class ProxmoxSetupTests(unittest.TestCase):
             self.assertEqual(target.read_text(), 'unchanged')
 
     def test_vmid_conflict_and_unavailable_storage_fail_before_mutation(self):
-        for remote in (FakeRemote(used=[12003]), FakeRemote(storage_active=False),
+        for remote in (FakeRemote(used=[12003]), FakeRemote(used=[12006]), FakeRemote(storage_active=False),
                        FakeRemote(missing_role='PVESDNUser')):
             with tempfile.TemporaryDirectory() as tmp:
                 with self.assertRaises(setup.SetupError):
                     setup.setup(self.options(Path(tmp) / 'state', '--vmid-base', '12000'), remote)
                 self.assertEqual(remote.mutations(), [])
+
+    def test_explicit_smoke_id_is_separate_and_granted_to_user_and_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = self.options(Path(tmp) / 'state', '--vmid-base', '12000', '--smoke-vmid', '15000')
+            remote = FakeRemote(used=[12006])
+            result = setup.setup(args, remote)
+            self.assertEqual(result['vmid_range'], [12000, 12005])
+            self.assertEqual(result['smoke_vmid'], 15000)
+            acl = [call for call in remote.calls if call[:4] == ['pveum', 'acl', 'modify', '/vms/15000']]
+            self.assertEqual(len(acl), 2)
+            self.assertEqual({call[4] for call in acl}, {'--users', '--tokens'})
+            self.assertTrue(all(call[call.index('--roles') + 1] == 'PVEVMAdmin' for call in acl))
+            self.assertFalse(any('/vms/12006' in call for call in remote.calls))
+
+    def test_smoke_overlap_occupied_id_and_out_of_range_fail_before_mutation(self):
+        cases = [('12005', FakeRemote()), ('15000', FakeRemote(used=[15000])),
+                 ('99', FakeRemote()), ('1000000000', FakeRemote())]
+        for value, remote in cases:
+            with self.subTest(smoke=value), tempfile.TemporaryDirectory() as tmp:
+                args = self.options(Path(tmp) / 'state', '--vmid-base', '12000', '--smoke-vmid', value)
+                with self.assertRaises(setup.SetupError):
+                    setup.setup(args, remote)
+                self.assertEqual(remote.mutations(), [])
+
+    def test_automatic_selection_leaves_room_for_the_seventh_id(self):
+        self.assertEqual(setup.choose_vmid_base([10006]), 10007)
+        self.assertEqual(setup.choose_vmid_base([10006], smoke_vmid=15000), 10000)
 
     def test_partial_failure_retains_private_token_and_incomplete_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:

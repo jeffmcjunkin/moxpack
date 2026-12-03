@@ -42,7 +42,7 @@ def good_guest():
 
 
 class FakeAPI:
-    def __init__(self, snapshots=None, identity_change=None, lost_clone_response=False):
+    def __init__(self, snapshots=None, identity_change=None, lost_clone_response=False, smoke_vmid=100, occupied=False):
         self.calls = []
         self.identity = None
         self.identity_reads = 0
@@ -51,13 +51,15 @@ class FakeAPI:
         self.executions = 0
         self.running = False
         self.lost_clone_response = lost_clone_response
+        self.smoke_vmid = smoke_vmid
+        self.occupied = occupied
 
     def __call__(self, config, method, path, body=None):
         self.calls.append((method, path, copy.deepcopy(body)))
         if path == '/nodes/pve/qemu/9200/config':
             return {'template': 1, 'name': 'moxpack-server2025'}
-        if path == '/cluster/nextid':
-            return '100'
+        if path == '/cluster/resources?type=vm':
+            return [{'vmid': self.smoke_vmid, 'type': 'lxc', 'node': 'other-node'}] if self.occupied else []
         if path.endswith('/clone'):
             self.identity = {'name': body['name'], 'description': body['description']}
             if self.lost_clone_response:
@@ -65,7 +67,7 @@ class FakeAPI:
             return 'UPID:pve:clone'
         if '/tasks/' in path:
             return {'status': 'stopped', 'exitstatus': 'OK'}
-        if path == '/nodes/pve/qemu/100/config':
+        if path == '/nodes/pve/qemu/' + str(self.smoke_vmid) + '/config':
             self.identity_reads += 1
             identity = dict(self.identity)
             if self.identity_change:
@@ -95,7 +97,7 @@ class FakeAPI:
 class CloneVerificationTests(unittest.TestCase):
     def run_verify(self, remote, output):
         with patch.object(clone, 'request', side_effect=remote), patch.object(clone.time, 'sleep'):
-            return clone.verify({'proxmox_node': 'pve', 'proxmox_pool': 'moxpack'}, 9200, output)
+            return clone.verify({'proxmox_node': 'pve', 'proxmox_pool': 'moxpack', 'smoke_vmid': remote.smoke_vmid}, 9200, output)
 
     def test_success_uses_array_arguments_unique_identity_and_private_evidence(self):
         remote = FakeAPI()
@@ -115,6 +117,7 @@ class CloneVerificationTests(unittest.TestCase):
         self.assertEqual(base64.b64decode(command[-1]).decode('utf-16le'), clone.GUEST_SCRIPT)
         self.assertGreaterEqual(remote.identity_reads, 4)
         self.assertEqual([path for method, path, _ in remote.calls if method == 'DELETE'], ['/nodes/pve/qemu/100'])
+        self.assertFalse(any('/cluster/nextid' in path for _, path, _ in remote.calls))
 
     def test_each_required_guest_proof_fails_closed(self):
         mutations = [
@@ -246,14 +249,35 @@ class CloneVerificationTests(unittest.TestCase):
                 clone.main(['--config', str(path), '--template', '9200', '--output', str(Path(tmp) / 'out.json')])
             self.assertEqual(verify.call_args[0][0]['token_file'], str((path.parent / 'api.token').resolve()))
 
-    def test_non_template_or_invalid_allocated_id_never_mutates(self):
+    def test_non_template_never_mutates(self):
         for replies in ([{'template': 0, 'name': 'moxpack-test'}],
-                        [{'template': 1, 'name': 'other-template'}],
-                        [{'template': 1, 'name': 'moxpack-test'}, '9200']):
+                        [{'template': 1, 'name': 'other-template'}]):
             with patch.object(clone, 'request', side_effect=replies) as request:
                 with self.assertRaises((ValueError, RuntimeError)):
                     clone.verify({'proxmox_node': 'pve'}, 9200, Path('/unused'))
                 self.assertTrue(all(call.args[1] == 'GET' for call in request.call_args_list))
+
+    def test_reserved_smoke_id_rejects_any_cluster_guest_before_mutation(self):
+        remote = FakeAPI(occupied=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(RuntimeError, 'is occupied'):
+                self.run_verify(remote, Path(tmp) / 'audit.json')
+        self.assertTrue(all(method == 'GET' for method, _, _ in remote.calls))
+
+    def test_invalid_or_overlapping_smoke_id_never_contacts_proxmox(self):
+        for value in (99, 1000000000, 9200, 9205, True, '9206'):
+            with self.subTest(value=value), patch.object(clone, 'request') as request:
+                with self.assertRaises(ValueError):
+                    clone.verify({'proxmox_node': 'pve', 'vmid_base': 9200, 'smoke_vmid': value}, 9200, Path('/unused'))
+                request.assert_not_called()
+
+    def test_default_smoke_id_uses_the_seventh_configured_id(self):
+        remote = FakeAPI(smoke_vmid=9206)
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(clone, 'request', side_effect=remote), patch.object(clone.time, 'sleep'):
+                report = clone.verify({'proxmox_node': 'pve', 'vmid_base': 9200}, 9200, Path(tmp) / 'audit.json')
+        self.assertEqual(report['clone_vmid'], 9206)
+        self.assertEqual(next(body['newid'] for _, path, body in remote.calls if path.endswith('/clone')), 9206)
 
 
 if __name__ == '__main__':

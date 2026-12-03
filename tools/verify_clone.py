@@ -9,7 +9,7 @@ import secrets
 import time
 import urllib.parse
 
-from build import api_request as request, private_json, STATE
+from build import api_request as request, private_json, reserved_vmids, STATE
 
 
 # QGA runs this as SYSTEM, so inspect the logon desktop's keyboard rather than
@@ -164,13 +164,16 @@ def verify(config, template, output, timeout=2700):
         raise ValueError('Invalid Proxmox node')
     if type(template) is not int or not 100 <= template <= 999999999:
         raise ValueError('Invalid template VMID')
+    _, vmid = reserved_vmids(config)
+    if vmid == template:
+        raise ValueError('smoke_vmid must not refer to the source template')
     base = '/nodes/' + node + '/qemu/'
     master = request(config, 'GET', base + str(template) + '/config')
     if not master.get('template') or not master.get('name', '').startswith('moxpack-'):
         raise ValueError('Refusing to clone a non-Moxpack template')
-    vmid = int(request(config, 'GET', '/cluster/nextid'))
-    if vmid == template or not 100 <= vmid <= 999999999:
-        raise RuntimeError('Proxmox returned an invalid disposable VMID')
+    resources = request(config, 'GET', '/cluster/resources?type=vm')
+    if any(int(resource['vmid']) == vmid for resource in resources):
+        raise RuntimeError('Reserved smoke-clone VMID ' + str(vmid) + ' is occupied; existing VMs are never reused or overwritten')
     nonce = secrets.token_hex(16)
     name = 'moxpack-smoke-' + str(template) + '-' + nonce
     description = 'Moxpack disposable clone verification; source VMID=' + str(template) + '; nonce=' + nonce
