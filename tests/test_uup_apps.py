@@ -3,8 +3,10 @@ import hashlib
 import importlib.util
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+import zipfile
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS))
@@ -48,6 +50,7 @@ class InboxCompositionTests(unittest.TestCase):
         result, payloads, licenses = apps.composition(ET.tostring(root), ET.tostring(edition), api)
         self.assertEqual([a["name"] for a in result], ["Microsoft.Framework", "Microsoft.Example"])
         self.assertTrue(result[0]["skip_license"])
+        self.assertTrue(result[0]["framework"])
         self.assertEqual(result[1]["package"]["path"], "apps/example.msixbundle")
         self.assertEqual(result[1]["version"], "3.0.0.0")
         self.assertEqual(result[1]["dependencies"][0]["path"], "apps/framework.appx")
@@ -69,6 +72,23 @@ class InboxCompositionTests(unittest.TestCase):
         root.find("i:Features", apps.NS).remove(root.find("i:Features/i:Feature", apps.NS))
         with self.assertRaises(apps.media.MediaError):
             apps.composition(ET.tostring(root), ET.tostring(edition), api)
+
+    def test_transitive_framework_dependencies_are_included(self):
+        root, edition, api, _ = self.fixture()
+        ns = "{" + apps.NS["i"] + "}"
+        features = root.find("i:Features", apps.NS)
+        original = features[0]
+        second = ET.fromstring(ET.tostring(original))
+        second.set("FeatureID", "Microsoft.SecondFramework_publisher")
+        # Reusing the same payload is sufficient to test dependency closure;
+        # the two feature names are separate DAG nodes.
+        ET.SubElement(ET.SubElement(second, ns + "Dependencies"), ns + "Feature",
+                      FeatureID="Microsoft.Framework_publisher")
+        features.append(second)
+        app_dependency = features[1].find("i:Dependencies/i:Feature", apps.NS)
+        app_dependency.set("FeatureID", "Microsoft.SecondFramework_publisher")
+        result, _, _ = apps.composition(ET.tostring(root), ET.tostring(edition), api)
+        self.assertEqual(len(result[-1]["dependencies"]), 2)
         root, edition, api, _ = self.fixture()
         app = root.findall("i:Features/i:Feature", apps.NS)[1]
         app.remove(app.find("i:CustomInformation", apps.NS))
@@ -80,6 +100,22 @@ class InboxCompositionTests(unittest.TestCase):
         edition.set("BuildID", "other")
         with self.assertRaises(apps.media.MediaError):
             apps.composition(ET.tostring(root), ET.tostring(edition), api)
+
+    def test_sparse_bundle_nested_stub_alias_and_missing_payload(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            bundle = directory / "example.msixbundle"
+            with zipfile.ZipFile(bundle, "w") as archive:
+                archive.writestr("AppxMetadata/AppxBundleManifest.xml", '<Bundle><Packages><Package FileName="AppxMetadata\\Stub\\example.msix" /></Packages></Bundle>')
+            payload = directory / "example.msix"
+            payload.write_bytes(b"signed-package-placeholder")
+            entries = [{"name": path.name, "size": path.stat().st_size, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+                       for path in (bundle, payload)]
+            aliases = apps.bundle_sidecars(directory, entries)
+            self.assertEqual(aliases[0]["name"], "AppxMetadata/Stub/example.msix")
+            self.assertEqual((directory / aliases[0]["name"]).read_bytes(), payload.read_bytes())
+            with self.assertRaises(apps.media.MediaError):
+                apps.bundle_sidecars(directory, entries[:1])
 
 
 if __name__ == "__main__":

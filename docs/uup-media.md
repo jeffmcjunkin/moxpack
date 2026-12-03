@@ -106,10 +106,16 @@ inspect the composition without downloading apps. Extraction requires
 
 The output includes `inbox-apps.json`, `inbox-apps.lock.json`, and `apps/` with
 packages, resources, and original signed offline licenses. Framework packages
-without licenses use explicit `skip_license`; missing licenses for regular apps
+without licenses use explicit `skip_license` and `framework=true`; missing licenses for regular apps
 are an error. Sparse MSIX bundles require their adjacent sidecar files: copy
 **every** payload in the lock, not just the primary package path in the manifest.
-The Windows provisioner installs apps for all users before updating and Sysprep,
+The export also verifies each sparse bundle's signed manifest references and
+creates nested stub sidecar paths such as `apps/AppxMetadata/Stub/`. These aliases
+are included in the lock and must retain their relative directories. Frameworks
+are installed through each app's transitive dependency list; DISM does not
+support provisioning frameworks as standalone applications.
+
+The Windows provisioner installs full apps for all users before updating and Sysprep,
 then verifies provisioned package identities and main-package versions. It does
 not trigger per-user Microsoft Store downloads. Settings is part of the OS image.
 
