@@ -53,6 +53,7 @@ class InboxCompositionTests(unittest.TestCase):
         self.assertTrue(result[0]["skip_license"])
         self.assertTrue(result[0]["framework"])
         self.assertEqual(result[1]["package"]["path"], "apps/example.msixbundle")
+        self.assertEqual(result[1]["package_family_name"], "Microsoft.Example_publisher")
         self.assertEqual(result[1]["version"], "3.0.0.0")
         self.assertEqual(result[1]["main_version"], "3.0.0.0")
         self.assertEqual(result[1]["provisioned_version"], "1.0.0.0")

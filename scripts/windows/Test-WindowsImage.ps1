@@ -50,7 +50,8 @@ if (Test-Path -LiteralPath $inboxManifestPath) {
     foreach ($app in @($inboxManifest.apps)) {
         if ($app.framework) { continue }
         try {
-            $inboxAppVersions += Assert-MoxpackInboxAppVersions -App $app -Provisioned $provisionedApps -MainPackages $mainApps -BundlePackages $bundleApps
+            $versions = Assert-MoxpackInboxAppVersions -App $app -Provisioned $provisionedApps -MainPackages $mainApps -BundlePackages $bundleApps
+            $inboxAppVersions += Complete-MoxpackInboxVersionEvidence -Versions $versions -MainPackages $mainApps
         } catch {
             $failures.Add('Inbox application verification failed: ' + $_.Exception.Message)
         }

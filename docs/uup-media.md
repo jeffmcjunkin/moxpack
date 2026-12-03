@@ -177,6 +177,19 @@ are installed through each app's transitive dependency list; DISM does not
 support provisioning frameworks as standalone applications.
 
 The Windows provisioner installs full apps for all users before updating and Sysprep.
+Windows Insider uses Microsoft's native signed-license import, full package
+staging with all resources, and all-user provisioning APIs. It checks the staged
+package family against the CompDB before provisioning. This avoids an observed
+DISM issue on builds 29712.1000 and 29712.1013: DISM drops a scale resource during
+online staging and then fails when provisioning that resource. Server 2025
+continues to use DISM. Neither route requests per-user installation/registration
+or alters signed payloads. Windows may retain newer signed packages of the same
+family during provisioning. Native operations have bounded waits
+and retain deployment activity IDs in the receipt. See Microsoft's
+[staging options](https://learn.microsoft.com/en-us/uwp/api/windows.management.deployment.stagepackageoptions),
+[license import](https://learn.microsoft.com/en-us/uwp/api/windows.applicationmodel.store.licensemanagement.licensemanager.addlicenseasync),
+and [all-user provisioning API](https://learn.microsoft.com/en-us/uwp/api/windows.management.deployment.packagemanager.provisionpackageforallusersasync).
+Regenerate Insider manifests made before `package_family_name` was recorded.
 Bundle versions and main application versions are separate signed identities:
 for example, Store's bundle can be `2026.1113.647.0` while its x64 main package is
 `22604.1400.0.0`. The exporter records `provisioned_version`, `bundle_version`,
@@ -192,8 +205,20 @@ bundle versions must also match. Receipts preserve both identities. Regenerate
 older app manifests before building; an ambiguous single-version manifest is
 not accepted. This follows Microsoft's separate [provisioned image](https://learn.microsoft.com/en-us/powershell/module/dism/get-appxprovisionedpackage?view=windowsserver2025-ps)
 and [all-user package APIs](https://learn.microsoft.com/en-us/powershell/module/appx/get-appxpackage?view=windows-11).
-The workflow does not trigger per-user Microsoft Store downloads. Settings is
-part of the OS image.
+For a neutral standalone source package, a strictly newer x64 replacement is
+accepted only with the exact package family, a trusted Windows signature kind,
+`IsDevelopmentMode=false`, `Status=Ok`, and matching actual provisioned/main
+versions. Equal-version replacements, x86/ARM packages, unsigned or development
+packages, and different publishers are rejected. Receipts retain the source
+identity and explain the actual architecture upgrade, including a valid
+`AppxSignature.p7x` certificate whose signer matches the package publisher.
+Microsoft's
+[architecture update rules](https://learn.microsoft.com/en-us/windows/msix/desktop/managing-your-msix-deployment-targetdevices)
+permit newer versions to change architecture; its
+[signature enumeration](https://learn.microsoft.com/en-us/uwp/api/windows.applicationmodel.packagesignaturekind)
+defines `Developer` as a trusted non-Store production signature, distinct from
+development mode. The exact download initiator of a retained newer package is
+not inferred from those identity checks. Settings is part of the OS image.
 
 For build 29712.1013, this is 58 apps/frameworks, 2,757 payloads, approximately
 1.99 GB, and 50 signed offline app licenses. The composition is derived afresh

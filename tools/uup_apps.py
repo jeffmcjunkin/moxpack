@@ -168,7 +168,7 @@ def composition(app_xml: bytes, edition_xml: bytes, api_files: dict,
         bundled = "MSIXBundlePackage" in choices
         main = choices.get("MSIXMainPackage") if bundled else selected
         version = main[1] if main else None
-        app = {"name": identity.rsplit("_", 1)[0], "version": version,
+        app = {"name": identity.rsplit("_", 1)[0], "package_family_name": identity, "version": version,
                "main_version": version, "provisioned_version": selected[1],
                "bundle_version": selected[1] if bundled else None,
                "package_kind": "bundle" if bundled else "main",

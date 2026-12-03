@@ -58,3 +58,60 @@ function Get-AppxPackage {
 if (-not (Get-MoxpackInboxAppVersions $script:fixture.App).passed -or ($script:queries -join ',') -ne 'Main,Bundle') { throw 'Matching Appx APIs were not both queried' }
 $script:cases++
 Write-Output ('Passed {0} inbox version cases: separate bundle/main identities, architecture, missing/old/mismatched evidence, and exact API filters.' -f $script:cases)
+
+function New-NeutralUpgradeFixture {
+    $family='Microsoft.OutlookForWindows_8wekyb3d8bbwe'
+    return @{
+        App=[pscustomobject]@{name='Microsoft.OutlookForWindows';package_family_name=$family;version='1.0.0.0';main_version='1.0.0.0';main_architecture='neutral';provisioned_version='1.0.0.0';bundle_version=$null;package_kind='main'}
+        Provisioned=@([pscustomobject]@{DisplayName='Microsoft.OutlookForWindows';Version='1.2026.1026.100';Architecture='x64';PackageName='outlook_main'})
+        MainPackages=@([pscustomobject]@{Name='Microsoft.OutlookForWindows';Version='1.2026.1026.100';Architecture='X64';PackageFullName='outlook_main';PackageFamilyName=$family;IsBundle=$false;IsResourcePackage=$false;IsFramework=$false;SignatureKind='Developer';IsDevelopmentMode=$false;Status='Ok'})
+        BundlePackages=@()
+    }
+}
+$upgradeCases=0
+foreach($kind in @('Developer','Enterprise','Store','System')) {
+    $f=New-NeutralUpgradeFixture;$f.MainPackages[0].SignatureKind=$kind
+    $result=Assert-MoxpackInboxAppVersions @f
+    if($result.architecture_upgrades.Count -ne 1 -or $result.architecture_upgrades[0].signature_kind -ne $kind -or $result.expected.main_architecture -ne 'neutral') {throw 'Trusted newer identity/source evidence was lost'}
+    $upgradeCases++
+}
+foreach($change in @('equal_version','older_version','wrong_family','no_family','unsigned','unknown_signature','arm64','x86','development','bad_status','unpaired_provisioned')) {
+    $f=New-NeutralUpgradeFixture
+    switch($change) {
+        equal_version {$f.MainPackages[0].Version='1.0.0.0';$f.Provisioned[0].Version='1.0.0.0'}
+        older_version {$f.MainPackages[0].Version='0.9.0.0'}
+        wrong_family {$f.MainPackages[0].PackageFamilyName='Microsoft.OutlookForWindows_0000000000000'}
+        no_family {$f.App.PSObject.Properties.Remove('package_family_name')}
+        unsigned {$f.MainPackages[0].SignatureKind='None'}
+        unknown_signature {$f.MainPackages[0].SignatureKind='Unknown'}
+        arm64 {$f.MainPackages[0].Architecture='Arm64'}
+        x86 {$f.MainPackages[0].Architecture='X86'}
+        development {$f.MainPackages[0].IsDevelopmentMode=$true}
+        bad_status {$f.MainPackages[0].Status='Modified'}
+        unpaired_provisioned {$f.Provisioned[0].Version='1.0.0.0'}
+    }
+    $rejected=$false;try {Assert-MoxpackInboxAppVersions @f|Out-Null}catch{$rejected=$true}
+    if(-not $rejected){throw ('Unsafe neutral architecture replacement accepted: '+$change)}
+    $upgradeCases++
+}
+Write-Output ('Passed {0} neutral-to-newer-x64 trust and identity cases.' -f $upgradeCases)
+
+$script:signature=[pscustomobject]@{Status='Valid';SignerCertificate=[pscustomobject]@{Subject='CN=Microsoft Corporation';Issuer='CN=Microsoft Code Signing PCA';Thumbprint='aabb'}}
+function Get-AuthenticodeSignature {param([string]$LiteralPath,[string]$ErrorAction) if(-not $LiteralPath.EndsWith('AppxSignature.p7x')){throw 'Expected signed package footprint'};return $script:signature}
+function New-SignatureFixture {
+    $f=New-NeutralUpgradeFixture
+    $f.MainPackages[0]|Add-Member Publisher 'CN=Microsoft Corporation'
+    $f.MainPackages[0]|Add-Member InstallLocation '/signed/outlook'
+    return $f
+}
+$f=New-SignatureFixture
+$e=Complete-MoxpackInboxVersionEvidence -Versions (Assert-MoxpackInboxAppVersions @f) -MainPackages $f.MainPackages
+if($e.architecture_upgrades[0].package_signature.status -ne 'Valid'){throw 'Package certificate evidence missing'}
+foreach($change in @('invalid','wrong_signer')) {
+    $script:signature=[pscustomobject]@{Status='Valid';SignerCertificate=[pscustomobject]@{Subject='CN=Microsoft Corporation';Issuer='CN=Microsoft Code Signing PCA';Thumbprint='aabb'}}
+    if($change -eq 'invalid'){$script:signature.Status='NotTrusted'}else{$script:signature.SignerCertificate.Subject='CN=Other Publisher'}
+    $f=New-SignatureFixture;$rejected=$false
+    try{Complete-MoxpackInboxVersionEvidence -Versions (Assert-MoxpackInboxAppVersions @f) -MainPackages $f.MainPackages|Out-Null}catch{$rejected=$true}
+    if(-not $rejected){throw ('Invalid package signature accepted: '+$change)}
+}
+Write-Output 'Passed 3 installed package signature evidence cases.'

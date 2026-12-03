@@ -5,6 +5,7 @@ param(
 )
 . (Join-Path $PSScriptRoot 'Common.ps1')
 . (Join-Path $PSScriptRoot 'InboxAppVersions.ps1')
+. (Join-Path $PSScriptRoot 'Provision-InboxApp.ps1')
 $manifest = Read-MoxpackManifest $ManifestPath
 if ($manifest.profile_id -ne $ProfileId -or -not $manifest.apps) { throw 'Inbox-app manifest is empty or belongs to a different Windows profile' }
 $bundleRoot = (Resolve-Path (Split-Path -Parent $ManifestPath)).Path.TrimEnd('\') + '\'
@@ -47,9 +48,18 @@ try {
         if ($app.license) { $arguments.LicensePath = Get-VerifiedAppPayload $app.license } else { $arguments.SkipLicense = $true }
         # Provision for every user's first sign-in. Avoid Store per-user installs,
         # which can leave packages that prevent Sysprep from generalizing Windows.
-        Add-AppxProvisionedPackage @arguments | Out-Null
+        $provisioning = @{method='dism'}
+        if ($ProfileId -eq 'windows11-insider') {
+            # Insider DISM re-staging can discard scale resources that its
+            # provisioner subsequently requires. Native staging preserves the
+            # complete signed resource set before all-user provisioning.
+            $provisioning = Invoke-MoxpackNativeInboxProvision -App $app -PackagePath $arguments.PackagePath -DependencyPaths $dependencies -LicensePath $arguments.LicensePath
+        } else {
+            Add-AppxProvisionedPackage @arguments | Out-Null
+        }
         $versions = Get-MoxpackInboxAppVersions $app
-        $receipt.packages += @{name=$app.name; package_sha256=$app.package.sha256; provisioned=$versions.provisioned; versions=$versions}
+        $receipt.packages += @{name=$app.name; package_sha256=$app.package.sha256; provisioned=$versions.provisioned; versions=$versions; provisioning=$provisioning}
+        Write-MoxpackJson $receipt $receiptPath
     }
     $receipt.passed = $true
     $receipt.completed_at = [DateTime]::UtcNow.ToString('o')
