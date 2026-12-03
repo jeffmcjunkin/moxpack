@@ -51,6 +51,9 @@ if ($imageState -eq 'IMAGE_STATE_COMPLETE' -and -not $setup.SystemSetupInProgres
     $result.administrator_enabled = ($admin.Count -eq 1 -and -not $admin[0].Disabled)
     $result.temporary_oobe_account_present = (@(Get-CimInstance Win32_UserAccount -Filter "LocalAccount=True AND Name='moxpack-oobe'").Count -ne 0)
     $result.pending_reboot = @(Get-MoxpackPendingReboot)
+    $result.boot_time = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o')
+    $renames = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction SilentlyContinue
+    $result.pending_file_renames = @($renames.PendingFileRenameOperations | Where-Object { $null -ne $_ })
     $result.timezone = (& tzutil.exe /g | Out-String).Trim()
     $result.system_locale = (Get-WinSystemLocale).Name
     $result.keyboard = $keyboard.GetValue('1')
@@ -184,7 +187,21 @@ def oobe_complete(guest):
             guest.get('setup_in_progress') == 0 and guest.get('oobe_in_progress') == 0)
 
 
-def validate_guest(guest):
+def valid_boot_time(value):
+    return isinstance(value, str) and bool(re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z', value))
+
+
+def file_rename_reboot_evidence(guest):
+    """Recognize a concrete first-boot rename queue, never a missing audit."""
+    paths = guest.get('pending_file_renames')
+    return (guest.get('pending_reboot') == ['PendingFileRenameOperations'] and
+            isinstance(paths, list) and len(paths) >= 2 and len(paths) % 2 == 0 and
+            all(isinstance(path, str) for path in paths) and
+            all(paths[index] for index in range(0, len(paths), 2)) and
+            valid_boot_time(guest.get('boot_time')))
+
+
+def validate_guest(guest, *, allow_pending_file_rename=False):
     """Fail closed when any required evidence is absent or contradictory."""
     seal = guest.get('seal') or {}
     first_boot = guest.get('first_boot') or {}
@@ -224,7 +241,7 @@ def validate_guest(guest):
         (guest.get('autologon') in (None, '', '0', 0), 'automatic logon is enabled'),
         (guest.get('administrator_enabled') is True, 'built-in Administrator is disabled'),
         (guest.get('temporary_oobe_account_present') is False, 'temporary OOBE account remains or account evidence is missing'),
-        (guest.get('pending_reboot') == [], 'Windows requires a reboot or reboot evidence is missing'),
+        (guest.get('pending_reboot') == [] or (allow_pending_file_rename and file_rename_reboot_evidence(guest)), 'Windows requires a reboot or reboot evidence is missing'),
         (guest.get('secret_files_present') == [], 'cached answer files remain or cleanup evidence is missing'),
     ]
     failures = [message for passed, message in checks if not passed]
@@ -284,6 +301,31 @@ def verify(config, template, output, timeout=2700):
             if isinstance(first_boot, dict) and first_boot.get('passed') is False:
                 raise RuntimeError('Clone first-boot cleanup failed: ' + str(first_boot.get('error', 'unknown error')))
             if oobe_complete(guest) and isinstance(first_boot, dict) and first_boot.get('passed') is True:
+                reboot = result.get('first_boot_reboot')
+                if reboot:
+                    if not valid_boot_time(guest.get('boot_time')):
+                        raise RuntimeError('Clone lacks boot-time evidence after its first-boot servicing reboot')
+                    if guest['boot_time'] == reboot['before']['boot_time']:
+                        # The reboot task can finish before the old QGA session
+                        # disappears. Wait for an observed new boot, not a delay.
+                        time.sleep(min(5, max(0, deadline - time.monotonic())))
+                        continue
+                    reboot['after'] = guest
+                    if guest.get('machine_sid') != reboot['before']['machine_sid']:
+                        raise RuntimeError('Clone machine SID changed during its first-boot servicing reboot')
+                elif file_rename_reboot_evidence(guest):
+                    # Specialize can queue inbox driver replacements after the
+                    # pristine source audit. Require every other proof before
+                    # allowing one ordinary reboot of this disposable clone.
+                    validate_guest(guest, allow_pending_file_rename=True)
+                    require_identity(config, prefix, name, description)
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('No time remains for first-boot driver servicing')
+                    result['first_boot_reboot'] = {'reason': 'PendingFileRenameOperations', 'before': guest}
+                    private_json(output, result)
+                    upid = request(config, 'POST', prefix + '/status/reboot', {'timeout': 180})
+                    wait_task(config, node, upid, timeout=min(300, max(0, deadline - time.monotonic())))
+                    continue
                 validate_guest(guest)
                 result['passed'] = True
                 return result

@@ -110,6 +110,10 @@ A generated password is stored only in the run's private `credentials.json`.
 Temporary installer autologon is removed. Sysprep must finish and Windows must
 shut down before Packer converts the VM into a template. A disposable linked clone
 then verifies that unattended first boot completes with the expected settings.
+If first boot queues driver-file replacements, verification records the exact
+rename queue and permits one ordinary clone reboot after all other checks pass.
+It must observe a new boot and then pass the complete audit with no pending
+reboot. The sealed master stays unchanged.
 The temporary build HTTPS listener, firewall rule, and certificate/private key
 are removed during sealing; clone verification uses the QEMU guest agent.
 

@@ -40,6 +40,7 @@ def good_guest():
         'timezone': 'Pacific Standard Time', 'system_locale': 'en-US',
         'keyboard': '00000409', 'keyboard_layouts': ['00000409'], 'autologon': '0',
         'pending_reboot': [], 'secret_files_present': [], 'administrator_enabled': True,
+        'boot_time': '2026-12-03T21:00:00.0000000Z', 'pending_file_renames': [],
         'temporary_oobe_account_present': False,
         'build_management': {'certificate_thumbprint': 'A' * 40, 'certificate_present': False,
                              'https_listener_present': False, 'firewall_rule_present': False,
@@ -87,6 +88,8 @@ class FakeAPI:
         if path.endswith('/status/stop'):
             self.running = False
             return 'UPID:pve:stop'
+        if path.endswith('/status/reboot'):
+            return 'UPID:pve:reboot'
         if path.endswith('/agent/ping'):
             return {'result': {}}
         if path.endswith('/agent/exec'):
@@ -186,6 +189,89 @@ class CloneVerificationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertTrue(self.run_verify(remote, Path(tmp) / 'audit.json')['passed'])
         self.assertEqual(remote.executions, 3)
+
+    def test_first_boot_rename_queue_reboots_once_and_preserves_both_snapshots(self):
+        before = good_guest()
+        before.update(pending_reboot=['PendingFileRenameOperations'], pending_file_renames=['spool-driver-new', 'spool-driver'])
+        after = good_guest()
+        after['boot_time'] = '2026-12-03T21:02:00.0000000Z'
+        remote = FakeAPI([before, before, after])
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.run_verify(remote, Path(tmp) / 'audit.json')
+        self.assertTrue(result['passed'])
+        self.assertTrue(result['clone_removed'])
+        self.assertEqual(result['first_boot_reboot']['before'], before)
+        self.assertEqual(result['first_boot_reboot']['after'], after)
+        self.assertEqual(remote.executions, 3)
+        self.assertEqual(len([p for _, p, _ in remote.calls if p.endswith('/status/reboot')]), 1)
+        with self.assertRaises(RuntimeError):
+            clone.validate_guest(before)
+
+    def test_first_boot_reboot_never_hides_other_audit_failures(self):
+        for field, value in [('edition', 'ServerDatacenterEval'), ('build', '26100.1'),
+                             ('secret_files_present', ['secret']), ('timezone', 'UTC')]:
+            before = good_guest()
+            before.update(pending_reboot=['PendingFileRenameOperations'], pending_file_renames=['source', 'target'])
+            before[field] = value
+            remote = FakeAPI([before])
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as tmp, self.assertRaises(RuntimeError):
+                self.run_verify(remote, Path(tmp) / 'audit.json')
+            self.assertFalse(any(p.endswith('/status/reboot') for _, p, _ in remote.calls))
+
+    def test_first_boot_reboot_requires_concrete_paired_queue_and_boot_evidence(self):
+        cases = [dict(pending_file_renames=[]), dict(pending_file_renames=['source']),
+                 dict(pending_file_renames=['', 'target']), dict(pending_file_renames=['source', None]),
+                 dict(boot_time=None), dict(boot_time='unknown'),
+                 dict(pending_reboot=['WindowsUpdate.RebootRequired']),
+                 dict(pending_reboot=['PendingFileRenameOperations', 'unknown'])]
+        for change in cases:
+            before = good_guest()
+            before.update(pending_reboot=['PendingFileRenameOperations'], pending_file_renames=['source', 'target'])
+            before.update(change)
+            remote = FakeAPI([before])
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp, self.assertRaises(RuntimeError):
+                self.run_verify(remote, Path(tmp) / 'audit.json')
+            self.assertFalse(any(p.endswith('/status/reboot') for _, p, _ in remote.calls))
+
+    def test_first_boot_reboot_does_not_repeat_if_pending_or_other_failure_remains(self):
+        before = good_guest()
+        before.update(pending_reboot=['PendingFileRenameOperations'], pending_file_renames=['source', 'target'])
+        for change in [dict(pending_reboot=['PendingFileRenameOperations']), dict(build='26100.1'),
+                       dict(boot_time='invalid'), dict(machine_sid='S-1-5-21-7-8-9',
+                           first_boot={'schema_version': 1, 'passed': True, 'machine_sid': 'S-1-5-21-7-8-9', 'image_state': 'IMAGE_STATE_COMPLETE'})]:
+            after = good_guest()
+            after['boot_time'] = '2026-12-03T21:02:00.0000000Z'
+            after.update(change)
+            remote = FakeAPI([before, after])
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp, self.assertRaises(RuntimeError):
+                self.run_verify(remote, Path(tmp) / 'audit.json')
+            self.assertEqual(len([p for _, p, _ in remote.calls if p.endswith('/status/reboot')]), 1)
+
+    def test_first_boot_reboot_rechecks_owned_identity_before_mutation(self):
+        before = good_guest()
+        before.update(pending_reboot=['PendingFileRenameOperations'], pending_file_renames=['source', 'target'])
+        def changed(identity, reads):
+            if reads >= 2:
+                identity['description'] = 'Another owner'
+        remote = FakeAPI([before], identity_change=changed)
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(RuntimeError, 'identity changed'):
+            self.run_verify(remote, Path(tmp) / 'audit.json')
+        self.assertFalse(any(p.endswith('/status/reboot') for _, p, _ in remote.calls))
+        self.assertFalse(any(method == 'DELETE' for method, _, _ in remote.calls))
+
+    def test_first_boot_reboot_cannot_extend_original_deadline(self):
+        before = good_guest()
+        before.update(pending_reboot=['PendingFileRenameOperations'], pending_file_renames=['source', 'target'])
+        remote = FakeAPI([before])
+        now = [0.0]
+        def sleep(duration): now[0] += duration
+        with tempfile.TemporaryDirectory() as tmp, patch.object(clone, 'request', side_effect=remote), \
+                patch.object(clone.time, 'monotonic', side_effect=lambda: now[0]), \
+                patch.object(clone.time, 'sleep', side_effect=sleep):
+            with self.assertRaises(TimeoutError):
+                clone.verify({'proxmox_node': 'pve', 'smoke_vmid': 100}, 9200, Path(tmp) / 'audit.json', timeout=12)
+        self.assertEqual(now[0], 12)
+        self.assertEqual(len([p for _, p, _ in remote.calls if p.endswith('/status/reboot')]), 1)
 
     def test_oobe_reboot_restarts_snapshot_and_preserves_cleanup(self):
         pending = good_guest()
