@@ -40,7 +40,7 @@ class Nt5RendererTests(unittest.TestCase):
                 content = certificates[Path(destination).stem].read_bytes()
             self.write(source, content)
             files.append(dict(self.pin(source), destination=destination))
-        for destination in ['patches/legacyupdate.exe','patches/KB942288-v4.exe','patches/KB3072630.exe','patches/KB4500331.exe']:
+        for destination in ['patches/legacyupdate.exe','patches/KB942288-v4.exe','patches/KB3072630.exe','patches/KB944036.exe','patches/KB4500331.exe']:
             source = self.base/'inputs'/Path(destination).name
             self.write(source,b'fixture package')
             files.append(dict(self.pin(source),destination=destination))
@@ -48,7 +48,7 @@ class Nt5RendererTests(unittest.TestCase):
         for disc, tree in [('cd1',self.cd1),('cd2',self.cd2)]:
             source = self.base/(disc+'.iso'); self.write(source,b'fixture ISO')
             media[disc] = dict(self.pin(source),tree_files=self.inventory(tree))
-        self.manifest = dict(driver_trust=[dict(name=name,**row) for name,row in render.CERTIFICATES.items()],schema_version=1,profile_id='server2003r2',architecture='amd64',edition='Enterprise',channel='retail',computer_name='MOXPACK-NT5',patch_ceiling='2015-07-15',media=media,files=files,pre_wu_packages=list(render.PRE_WU_PACKAGES),wu_pass_timeout_seconds=28800,public_update_exceptions=['KB4500331'],patches=[dict(id='LegacyUpdate-1.14.1',kind='legacy-update',path='patches/legacyupdate.exe',reboot_after=True),dict(id='KB942288-v4',kind='update-exe',path='patches/KB942288-v4.exe',reboot_after=True),dict(id='KB3072630',kind='update-exe',path='patches/KB3072630.exe',reboot_after=True),dict(id='KB4500331',kind='update-exe',path='patches/KB4500331.exe',reboot_after=True)])
+        self.manifest = dict(driver_trust=[dict(name=name,**row) for name,row in render.CERTIFICATES.items()],schema_version=1,profile_id='server2003r2',architecture='amd64',edition='Enterprise',channel='retail',computer_name='MOXPACK-NT5',patch_ceiling='2015-07-15',media=media,files=files,pre_wu_packages=list(render.PRE_WU_PACKAGES),wu_pass_timeout_seconds=28800,public_update_exceptions=['KB4500331'],patches=[dict(id='LegacyUpdate-1.14.1',kind='legacy-update',path='patches/legacyupdate.exe',reboot_after=True),dict(id='KB942288-v4',kind='update-exe',path='patches/KB942288-v4.exe',reboot_after=True),dict(id='KB3072630',kind='update-exe',path='patches/KB3072630.exe',reboot_after=True),dict(id='KB944036',kind='ie8',path='patches/KB944036.exe',reboot_after=True),dict(id='KB4500331',kind='update-exe',path='patches/KB4500331.exe',reboot_after=True)])
         self.key = 'AAAAA-BBBBB-CCCCC-DDDDD-EEEEE'
         self.password = 'FixturePassword123!'
 
@@ -255,7 +255,7 @@ class Nt5RendererTests(unittest.TestCase):
         config = configparser.ConfigParser(interpolation=None)
         config.read(self.base/'out/overlay/$OEM$/$1/Moxpack/bootstrap.ini')
         self.assertEqual(config['build']['pre_wu_packages'], ','.join(render.PRE_WU_PACKAGES))
-        self.assertEqual(config.getint('build', 'pre_wu_patch_count'), 3)
+        self.assertEqual(config.getint('build', 'pre_wu_patch_count'), 4)
         self.assertEqual(config.getint('build', 'wu_pass_timeout_seconds'), 28800)
 
     def test_cold_scan_limit_is_finite_and_strictly_typed(self):
@@ -266,6 +266,33 @@ class Nt5RendererTests(unittest.TestCase):
         for value in [60, 7200, 28800]:
             manifest = copy.deepcopy(self.manifest); manifest['wu_pass_timeout_seconds'] = value
             self.assertEqual(render.update_policy(manifest)[2], value)
+
+    def test_ie8_is_a_fixed_component_with_an_unskippable_pre_scan_reboot(self):
+        mutations = [lambda m: m['patches'][3].update(kind='update-exe'),
+                     lambda m: m['patches'][3].update(id='KB9999999'),
+                     lambda m: m['patches'][3].update(reboot_after=False),
+                     lambda m: m['patches'][3].update(arguments='/passive'),
+                     lambda m: m['patches'].__setitem__(slice(2,4), m['patches'][2:4][::-1]),
+                     lambda m: m['patches'][4].update(kind='ie8')]
+        for mutation in mutations:
+            manifest = copy.deepcopy(self.manifest); mutation(manifest)
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                self.prepare(manifest)
+        self.prepare()
+        ini = configparser.ConfigParser(interpolation=None)
+        ini.read(self.base/'out/overlay/$OEM$/$1/Moxpack/bootstrap.ini')
+        self.assertEqual(dict(ini['patch3']), {'id': 'KB944036', 'kind': 'ie8',
+                         'path': 'patches\\KB944036.exe', 'reboot_after': '1'})
+
+    def test_ie8_lock_pins_the_original_microsoft_server_x64_installer(self):
+        lock = json.loads((ROOT/'patches/nt5.json').read_text())
+        row = lock['patches'][3]
+        self.assertEqual(lock['pre_wu_packages'], list(render.PRE_WU_PACKAGES))
+        self.assertEqual(row, {
+            'id': 'KB944036', 'kind': 'ie8', 'filename': 'IE8-WindowsServer2003-x64-ENU.exe',
+            'url': 'https://download.microsoft.com/download/7/5/4/754D6601-662D-4E39-9788-6F90D8E5C097/IE8-WindowsServer2003-x64-ENU.exe',
+            'bytes': 33972080, 'sha256': 'bcff753e92ceabf31cfefaa6def146335c7cb27a50b95cd4f4658a0c3326f499'})
+        self.assertNotIn('KB944036', lock['public_update_exceptions'])
 
     def test_cutoff_cannot_silently_include_paid_updates(self):
         self.manifest['patch_ceiling']='2020-01-15'

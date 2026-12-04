@@ -702,6 +702,12 @@ Sub ResumeBoot()
         DeleteReg "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\AutoLogonCount"
         state("state.patch_index") = 0
     End If
+    If stage = "patch-reboot" And CLng(Value(state,"state.patch_index","0")) = 4 Then
+        If Value(config,"patch3.id","") <> "KB944036" Or Value(config,"patch3.kind","") <> "ie8" Then Fail "Unexpected IE8 completion boundary"
+        ' spupdsvc finishes the original install without an interactive logon.
+        ' Keep the operation lock and patch-reboot state until that work ends.
+        WaitInternetExplorerSetup DateAdd("s",600,Now)
+    End If
     SaveState "ready"
     Receipt "ready", ",""passed"":true,""machine_sid"":" & Json(MachineSid())
 End Sub
@@ -715,7 +721,7 @@ Sub PatchNext()
     prefix = "patch" & index & "."
     path = root & "\" & config(prefix & "path")
     kind = config(prefix & "kind")
-    If index >= CLng(config("build.pre_wu_patch_count")) And kind <> "legacy-update" And InstalledKb(config(prefix & "id")) Then
+    If index >= CLng(config("build.pre_wu_patch_count")) And kind <> "legacy-update" And kind <> "ie8" And InstalledKb(config(prefix & "id")) Then
         state("state.patch_index") = index+1
         state("state.wu_complete") = "0"
         state("state.wu_clean_scan_boot") = ""
@@ -729,6 +735,8 @@ Sub PatchNext()
         command = "msiexec.exe /i " & Quote(path) & " /qn /norestart /l*v " & Quote(root & "\patch-" & index & ".log")
     ElseIf kind = "legacy-update" Then
         command = Quote(path) & " /S /norestart"
+    ElseIf kind = "ie8" Then
+        command = Ie8InstallerCommand(path, config(prefix & "id"), config(prefix & "reboot_after"))
     Else
         Fail "Unsupported installer kind"
     End If
@@ -744,6 +752,12 @@ Sub PatchNext()
     If code = 3010 Or config(prefix & "reboot_after") = "1" Then NormalReboot "patch-reboot"
     SaveState "ready"
 End Sub
+
+Function Ie8InstallerCommand(path, kb, rebootAfter)
+    If kb <> "KB944036" Or rebootAfter <> "1" Then Err.Raise vbObjectError+216, , "IE8 requires its fixed component and separate reboot"
+    ' The original Microsoft iesetup.exe help documents these exact switches.
+    Ie8InstallerCommand = Quote(path) & " /quiet /norestart /update-no"
+End Function
 
 Sub EmitReceipt(rebootRequired)
     Dim path, embedded
@@ -813,6 +827,65 @@ Function WindowsInstallerJson()
         ",""wow64_version"":" & Json(fso.GetFileVersion("C:\WINDOWS\SysWOW64\msi.dll")) & "}"
 End Function
 
+Function InternetExplorerEvidence()
+    Dim result, view, marker
+    If LCase(shell.ExpandEnvironmentStrings("%PROCESSOR_ARCHITECTURE%")) <> "amd64" Then Fail "IE8 evidence requires native x64 WSH"
+    Set result = CreateObject("Scripting.Dictionary")
+    result("native_version") = fso.GetFileVersion(shell.ExpandEnvironmentStrings("%ProgramFiles%\Internet Explorer\iexplore.exe"))
+    result("wow64_version") = fso.GetFileVersion(shell.ExpandEnvironmentStrings("%ProgramFiles(x86)%\Internet Explorer\iexplore.exe"))
+    result("native_registry_version") = Reg("HKLM\SOFTWARE\Microsoft\Internet Explorer\Version",Null)
+    result("wow64_registry_version") = Reg("HKLM\SOFTWARE\Wow6432Node\Microsoft\Internet Explorer\Version",Null)
+    result("setup_pending") = False
+    For Each view In Array("HKLM\SOFTWARE\Microsoft\Internet Explorer\Setup\", "HKLM\SOFTWARE\Wow6432Node\Microsoft\Internet Explorer\Setup\")
+        For Each marker In Array("IEPendingReboot","InstallStarted")
+            ' The original INF writes empty strings, so presence is significant.
+            If Not IsEmpty(Reg(view & marker,Empty)) Then result("setup_pending") = True
+        Next
+    Next
+    Set InternetExplorerEvidence = result
+End Function
+
+Function InternetExplorerJson()
+    Dim evidence
+    Set evidence = InternetExplorerEvidence()
+    InternetExplorerJson = "{""native_version"":" & Json(evidence("native_version")) & _
+        ",""wow64_version"":" & Json(evidence("wow64_version")) & _
+        ",""native_registry_version"":" & Json(evidence("native_registry_version")) & _
+        ",""wow64_registry_version"":" & Json(evidence("wow64_registry_version")) & _
+        ",""setup_pending"":" & WuBool(evidence("setup_pending")) & "}"
+End Function
+
+Function InternetExplorerComplete(evidence, exactBaseline)
+    Dim name, actual
+    InternetExplorerComplete = False
+    If Not evidence.Exists("setup_pending") Then Exit Function
+    If VarType(evidence("setup_pending")) <> vbBoolean Then Exit Function
+    If evidence("setup_pending") Then Exit Function
+    For Each name In Array("native_version","wow64_version","native_registry_version","wow64_registry_version")
+        If Not evidence.Exists(name) Then Exit Function
+        actual = evidence(name)
+        If VarType(actual) <> vbString Then Exit Function
+        If Left(actual,2) <> "8." Then Exit Function
+        If Not VersionAtLeast(actual,"8.0.6001.18702") Then Exit Function
+        If exactBaseline And actual <> "8.0.6001.18702" Then Exit Function
+    Next
+    InternetExplorerComplete = True
+End Function
+
+Function InternetExplorerReady()
+    InternetExplorerReady = InternetExplorerComplete(InternetExplorerEvidence(),False)
+End Function
+
+Sub WaitInternetExplorerSetup(deadline)
+    Dim evidence
+    Do
+        If Now >= deadline Then Err.Raise vbObjectError+217, , "IE8 post-reboot setup exceeded its bounded deadline"
+        Set evidence = InternetExplorerEvidence()
+        If Now < deadline And InternetExplorerComplete(evidence,True) Then Exit Sub
+        WScript.Sleep 1000
+    Loop
+End Sub
+
 Sub Inventory()
     Dim os, row, fixes, separator, text, service, signedDrivers, activation, count, qga, info, kernel, regional, pending, wu, r2, driverSetup, driverVerification, r2Payload
     r2Payload = R2PayloadEvidenceJson()
@@ -846,7 +919,7 @@ Sub Inventory()
     kernel = "{""file_version"":" & Json(fso.GetFileVersion(kernel)) & ",""sha256"":" & Json(Hash(kernel)) & "}"
     wu = "{""pass"":" & CLng(Value(state,"state.wu_pass","0")) & ",""complete"":" & WuBool(Value(state,"state.wu_complete","0")="1") & ",""clean_scan_boot"":" & Json(Value(state,"state.wu_clean_scan_boot","")) & ",""receipt_sha256"":" & Json(Value(state,"state.wu_receipt_sha256","")) & "}"
     For Each os In wmi.ExecQuery("SELECT Caption,Version,ServicePackMajorVersion,ProductType,LastBootUpTime FROM Win32_OperatingSystem")
-        text = "{""schema_version"":1,""profile_id"":""server2003r2"",""acceptance"":false,""stage"":" & Json(Value(state,"state.stage","")) & ",""architecture"":" & Json(shell.ExpandEnvironmentStrings("%PROCESSOR_ARCHITECTURE%")) & ",""caption"":" & Json(os.Caption) & ",""version"":" & Json(os.Version) & ",""service_pack"":" & os.ServicePackMajorVersion & ",""product_type"":" & os.ProductType & ",""boot_time"":" & Json(os.LastBootUpTime) & ",""machine_sid"":" & Json(MachineSid()) & ",""manifest_sha256"":" & Json(Hash(root & "\bootstrap.ini")) & ",""patch_index"":" & CLng(Value(state,"state.patch_index","0")) & ",""patch_count"":" & CLng(config("build.patch_count")) & ",""hotfix_ids"":" & fixes & ",""windows_installer"":" & WindowsInstallerJson() & ",""r2"":" & r2 & ",""driver_setup"":" & driverSetup & ",""r2_payload"":" & r2Payload & ",""driver_verification"":" & driverVerification & ",""kernel"":" & kernel & ",""activation"":" & activation & ",""regional"":" & regional & ",""pending_reboot"":" & pending & ",""qga"":" & qga & ",""signed_vioserial"":" & signedDrivers & ",""windows_update"":" & wu & ",""cleanup"":" & CleanupJson() & "}"
+        text = "{""schema_version"":1,""profile_id"":""server2003r2"",""acceptance"":false,""stage"":" & Json(Value(state,"state.stage","")) & ",""architecture"":" & Json(shell.ExpandEnvironmentStrings("%PROCESSOR_ARCHITECTURE%")) & ",""caption"":" & Json(os.Caption) & ",""version"":" & Json(os.Version) & ",""service_pack"":" & os.ServicePackMajorVersion & ",""product_type"":" & os.ProductType & ",""boot_time"":" & Json(os.LastBootUpTime) & ",""machine_sid"":" & Json(MachineSid()) & ",""manifest_sha256"":" & Json(Hash(root & "\bootstrap.ini")) & ",""patch_index"":" & CLng(Value(state,"state.patch_index","0")) & ",""patch_count"":" & CLng(config("build.patch_count")) & ",""hotfix_ids"":" & fixes & ",""windows_installer"":" & WindowsInstallerJson() & ",""internet_explorer"":" & InternetExplorerJson() & ",""r2"":" & r2 & ",""driver_setup"":" & driverSetup & ",""r2_payload"":" & r2Payload & ",""driver_verification"":" & driverVerification & ",""kernel"":" & kernel & ",""activation"":" & activation & ",""regional"":" & regional & ",""pending_reboot"":" & pending & ",""qga"":" & qga & ",""signed_vioserial"":" & signedDrivers & ",""windows_update"":" & wu & ",""cleanup"":" & CleanupJson() & "}"
         WriteText root & "\inventory.json", text
         WScript.StdOut.WriteLine text
         Exit Sub

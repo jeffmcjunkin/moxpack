@@ -31,6 +31,10 @@ EXCLUSIONS = {'operating_system_upgrade_not_current_release_patch',
               'release_month_after_ordinary_public_support'}
 DEFAULT_SERVICING_SECONDS = 24 * 60 * 60
 MSI_VERSIONS = {'KB942288-v4': '4.5.6001.22159', 'KB3072630': '4.5.6002.23731'}
+IE8_ID = 'KB944036'
+IE8_VERSION = '8.0.6001.18702'
+IE8_VERSION_FIELDS = ('native_version', 'wow64_version',
+                      'native_registry_version', 'wow64_registry_version')
 
 
 def digest(content):
@@ -89,8 +93,11 @@ def load_plan(manifest_path, bootstrap_path):
         require(ini.get('build', key) == expected, 'Bootstrap manifest differs from the input plan: ' + key)
     for index, patch in enumerate(patches):
         require(set(patch) == {'id', 'kind', 'path', 'reboot_after'}, 'Patch metadata cannot supply arbitrary commands')
-        require(patch['kind'] in ('legacy-update', 'update-exe', 'msi') and type(patch['reboot_after']) is bool,
+        require(patch['kind'] in ('legacy-update', 'update-exe', 'msi', 'ie8') and type(patch['reboot_after']) is bool,
                 'Unsupported patch installer or reboot policy')
+        require((patch['kind'] == 'ie8') == (patch['id'] == IE8_ID) and
+                (patch['kind'] != 'ie8' or patch['reboot_after'] is True),
+                'Only the pinned IE8 component may use its dedicated installer and mandatory reboot')
         for key, expected in patch.items():
             expected = str(int(expected)) if type(expected) is bool else expected.replace('/', '\\') if key == 'path' else expected
             require(ini.get('patch' + str(index), key) == expected, 'Guest patch order differs from the host plan')
@@ -154,7 +161,9 @@ def load_plan(manifest_path, bootstrap_path):
             ini.get('build', 'r2_installer_sha256') == installer['sha256'],
             'R2 installer differs from the original CD2 inventory')
     for patch in patches:
-        require(patch['path'] in files, 'NT5 patch lacks an immutable payload hash')
+        sources = [row for row in manifest.get('files', []) if row.get('destination') == patch['path']]
+        require(len(sources) == 1 and files.get(patch['path']) == (sources[0]['sha256'], sources[0]['bytes']),
+                'NT5 patch lacks an immutable payload hash')
     max_passes = ini.getint('build', 'wu_max_passes')
     require(1 <= max_passes <= 20, 'Unbounded NT5 Windows Update policy')
     driver = next((row for row in manifest.get('files', []) if row.get('destination') == 'drivers/vioserial/vioser.inf'), None)
@@ -176,7 +185,10 @@ def load_plan(manifest_path, bootstrap_path):
             'input_manifest_sha256': digest(json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode()),
             'minimum_kernel_version': manifest['minimum_kernel_version'], 'edition': manifest['edition'],
             'channel': manifest['channel'], 'patches': patches, 'pre_wu_packages': pre_wu,
-            'required_kbs': sorted(set(required + ids[1:])),
+            # IE8 is a component installer; actual native/WOW64 files and registry
+            # versions prove installation without requiring a QFE entry.
+            'required_kbs': sorted(set(required + [patch['id'] for patch in patches[1:]
+                                      if not (patch['id'] == IE8_ID and patch['kind'] == 'ie8')])),
             'r2_build_number': 3959, 'r2_probe_sha256': probe['sha256'],
             'r2_archive': r2_archive,
             'r2_installer_sha256': installer['sha256'],
@@ -542,6 +554,20 @@ def validate_windows_installer(inventory):
     return value
 
 
+def validate_internet_explorer(inventory, *, exact_baseline=False):
+    value = inventory.get('internet_explorer')
+    require(isinstance(value, dict) and set(value) == (set(IE8_VERSION_FIELDS) | {'setup_pending'}),
+            'NT5 Internet Explorer native/WOW64 version evidence is incomplete')
+    require(value['setup_pending'] is False,
+            'NT5 Internet Explorer setup or reboot completion is still pending')
+    baseline = version(IE8_VERSION)
+    for field in IE8_VERSION_FIELDS:
+        actual = version(value[field])
+        require(actual == baseline if exact_baseline else actual[0] == 8 and actual >= baseline,
+                'NT5 Internet Explorer prerequisite version differs: ' + field)
+    return value
+
+
 def validate_runtime(inventory, plan):
     """Validate actual runtime facts shared by the source and a fresh clone."""
     require(inventory.get('version') == '5.2.3790' and inventory.get('service_pack') == 2 and
@@ -600,6 +626,7 @@ def validate_runtime(inventory, plan):
             'activation': activation, 'regional': regional, 'pending_reboot': pending,
             'qga': qga, 'signed_vioserial': drivers, 'installed_kbs': sorted(set(kbs)),
             'windows_installer': validate_windows_installer(inventory),
+            'internet_explorer': validate_internet_explorer(inventory),
             'required_kbs': plan['required_kbs'], 'public_update_exceptions': plan['public_update_exceptions']}
 
 
@@ -783,6 +810,11 @@ class Session:
             require(receipt.get('exit_code') in (0, 3010), 'NT5 explicit package did not succeed')
         require(type(receipt.get('reboot_required')) is bool and
                 receipt['reboot_required'] == summary['reboot_required'], 'NT5 patch reboot evidence differs')
+        if expected == IE8_ID:
+            require(self.plan['patches'][index]['kind'] == 'ie8' and
+                    type(receipt.get('exit_code')) is int and receipt['exit_code'] in (0, 3010) and
+                    receipt.get('skipped_installed') is not True and summary['reboot_required'] is True,
+                    'NT5 IE8 component requires its dedicated installer and normal reboot')
         if index < len(self.plan['pre_wu_packages']):
             require(receipt.get('skipped_installed') is not True and summary['reboot_required'] is True,
                     'NT5 pre-WUA prerequisites require installation and a normal reboot')
@@ -792,12 +824,17 @@ class Session:
             require(expected in after.get('hotfix_ids', []) and after.get('windows_installer') ==
                     {'native_version': MSI_VERSIONS[expected], 'wow64_version': MSI_VERSIONS[expected]},
                     'NT5 prerequisite reboot did not establish its actual Windows Installer binaries')
+        if expected == IE8_ID:
+            require(boot_time(after['boot_time']) > boot_time(before['boot_time']),
+                    'NT5 IE8 component requires a successful installer and observed normal reboot')
+            validate_internet_explorer(after, exact_baseline=True)
         return after
 
     def converge(self, before):
         require(before['patch_index'] >= len(self.plan['pre_wu_packages']),
                 'NT5 Windows Update cannot start before its pinned prerequisite prefix')
         validate_windows_installer(before)
+        validate_internet_explorer(before)
         repeated = {}
         while before.get('windows_update', {}).get('pass', 0) < self.plan['wu_max_passes']:
             previous_pass = before.get('windows_update', {}).get('pass', 0)

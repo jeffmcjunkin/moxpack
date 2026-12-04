@@ -138,20 +138,21 @@ Sub AssertEqual(actual,expected,label)
 End Sub
 
 Dim prerequisiteIds, prerequisiteIndex
-prerequisiteIds = Array("LegacyUpdate-1.14.1","KB942288-v4","KB3072630")
+prerequisiteIds = Array("LegacyUpdate-1.14.1","KB942288-v4","KB3072630","KB944036")
 config("build.pre_wu_packages") = Join(prerequisiteIds,",")
-config("build.pre_wu_patch_count") = "3"
-For prerequisiteIndex = 0 To 2
+config("build.pre_wu_patch_count") = "4"
+For prerequisiteIndex = 0 To 3
     config("patch" & prerequisiteIndex & ".id") = prerequisiteIds(prerequisiteIndex)
     config("patch" & prerequisiteIndex & ".reboot_after") = "1"
     config("patch" & prerequisiteIndex & ".kind") = "update-exe"
 Next
 config("patch0.kind") = "legacy-update"
-For prerequisiteIndex = 0 To 2
+config("patch3.kind") = "ie8"
+For prerequisiteIndex = 0 To 3
     state("state.patch_index") = prerequisiteIndex
     AssertEqual PreWuPackagesComplete(),False,"incomplete prerequisite prefix"
 Next
-state("state.patch_index") = 3
+state("state.patch_index") = 4
 AssertEqual PreWuPackagesComplete(),True,"completed prerequisite prefix"
 config("patch1.reboot_after") = "0"
 AssertEqual PreWuPackagesComplete(),False,"prerequisite reboot cannot be omitted"
@@ -161,12 +162,122 @@ AssertEqual PreWuPackagesComplete(),False,"prerequisite order cannot change"
 config("patch1.id") = "KB942288-v4"
 config("build.pre_wu_patch_count") = "1"
 AssertEqual PreWuPackagesComplete(),False,"prerequisite count cannot change"
-config("build.pre_wu_patch_count") = "3"
+config("build.pre_wu_patch_count") = "4"
 AssertEqual VersionAtLeast("3.1.4000.3959","4.5.6002.23731"),False,"original MSI is below public security baseline"
 AssertEqual VersionAtLeast("4.5.6001.22159","4.5.6002.23731"),False,"MSI 4.5 alone is incomplete"
 AssertEqual VersionAtLeast("4.5.6002.23731","4.5.6002.23731"),True,"final public MSI baseline"
 AssertEqual VersionAtLeast("4.5.6002.23732","4.5.6002.23731"),True,"later MSI revision"
 AssertEqual VersionAtLeast("","4.5.6002.23731"),False,"missing MSI version"
+
+Class FakeIeFiles
+    Public versions
+    Private Sub Class_Initialize
+        Set versions = CreateObject("Scripting.Dictionary")
+        versions("C:\Program Files\Internet Explorer\iexplore.exe") = "8.0.6001.18702"
+        versions("C:\Program Files (x86)\Internet Explorer\iexplore.exe") = "8.0.6001.18702"
+    End Sub
+    Public Function GetFileVersion(path)
+        If Not versions.Exists(path) Then Err.Raise 5, , "Unexpected IE binary path"
+        GetFileVersion = versions(path)
+    End Function
+End Class
+Class FakeIeShell
+    Public values, pendingReads, reads
+    Private Sub Class_Initialize
+        Set values = CreateObject("Scripting.Dictionary")
+        values("HKLM\SOFTWARE\Microsoft\Internet Explorer\Version") = "8.0.6001.18702"
+        values("HKLM\SOFTWARE\Wow6432Node\Microsoft\Internet Explorer\Version") = "8.0.6001.18702"
+        pendingReads = 0 : reads = 0
+    End Sub
+    Public Function ExpandEnvironmentStrings(path)
+        ExpandEnvironmentStrings = Replace(Replace(Replace(path,"%PROCESSOR_ARCHITECTURE%","AMD64"),"%ProgramFiles%","C:\Program Files"),"%ProgramFiles(x86)%","C:\Program Files (x86)")
+    End Function
+    Public Function RegRead(path)
+        reads = reads+1
+        If InStr(path,"\Setup\") > 0 And pendingReads > 0 Then
+            pendingReads = pendingReads-1 : RegRead = "" : Exit Function
+        End If
+        If Not values.Exists(path) Then Err.Raise -2147024894, , "Fixture value is absent"
+        RegRead = values(path)
+    End Function
+End Class
+Dim originalFso, originalShell, ieEvidence, ieName, ieValue, ieView, ieMarker, iePath, savedIeValue, ieReads
+AssertEqual Ie8InstallerCommand("C:\space path\IE8.exe","KB944036","1"), _
+    """C:\space path\IE8.exe"" /quiet /norestart /update-no","fixed IE8 unattended command"
+For Each ieValue In Array("KB9999999","")
+    On Error Resume Next
+    text = Ie8InstallerCommand("C:\IE8.exe",ieValue,"1")
+    number = Err.Number : Err.Clear
+    On Error GoTo 0
+    AssertEqual number,vbObjectError+216,"IE8 kind cannot execute another component"
+Next
+On Error Resume Next
+text = Ie8InstallerCommand("C:\IE8.exe","KB944036","0")
+number = Err.Number : Err.Clear
+On Error GoTo 0
+AssertEqual number,vbObjectError+216,"IE8 cannot omit its normal reboot"
+config("patch3.kind") = "update-exe"
+AssertEqual PreWuPackagesComplete(),False,"IE8 requires its dedicated installer"
+config("patch3.kind") = "ie8"
+
+Set originalFso = fso : Set originalShell = shell
+Set fso = New FakeIeFiles : Set shell = New FakeIeShell
+Set ieEvidence = InternetExplorerEvidence()
+AssertEqual InternetExplorerComplete(ieEvidence,True),True,"actual dual-view IE8 baseline"
+AssertEqual InternetExplorerReady(),True,"complete IE8 is ready for WUA"
+AssertEqual InStr(InternetExplorerJson(),"""setup_pending"":false") > 0,True,"IE setup completion is explicit Boolean evidence"
+For Each ieName In Array("native_version","wow64_version","native_registry_version","wow64_registry_version")
+    For Each ieValue In Array(Null,"","8.0.bad.18702","7.0.6001.99999","8.0.6001.18701","9.0.0.0",True)
+        ieEvidence(ieName) = ieValue
+        AssertEqual InternetExplorerComplete(ieEvidence,False),False,"missing, malformed or wrong IE component"
+    Next
+    ieEvidence(ieName) = "8.0.6001.20000"
+    AssertEqual InternetExplorerComplete(ieEvidence,False),True,"later IE8 security version allowed after WUA"
+    AssertEqual InternetExplorerComplete(ieEvidence,True),False,"initial IE8 install requires exact pinned baseline"
+    ieEvidence.Remove ieName
+    AssertEqual InternetExplorerComplete(ieEvidence,False),False,"absent IE component cannot pass"
+    ieEvidence(ieName) = "8.0.6001.18702"
+Next
+For Each ieValue In Array(True,0,"false",Null)
+    ieEvidence("setup_pending") = ieValue
+    AssertEqual InternetExplorerComplete(ieEvidence,False),False,"setup completion cannot be coerced"
+Next
+ieEvidence.Remove "setup_pending"
+AssertEqual InternetExplorerComplete(ieEvidence,False),False,"setup completion cannot be omitted"
+For Each ieView In Array("HKLM\SOFTWARE\Microsoft\Internet Explorer\Setup\", "HKLM\SOFTWARE\Wow6432Node\Microsoft\Internet Explorer\Setup\")
+    For Each ieMarker In Array("IEPendingReboot","InstallStarted")
+        iePath = ieView & ieMarker
+        For Each ieValue In Array("",0,False)
+            shell.values(iePath) = ieValue
+            Set ieEvidence = InternetExplorerEvidence()
+            AssertEqual ieEvidence("setup_pending"),True,"any present IE completion marker remains pending"
+            AssertEqual InternetExplorerReady(),False,"pending IE setup cannot start WUA"
+        Next
+        shell.values.Remove iePath
+    Next
+Next
+iePath = "HKLM\SOFTWARE\Wow6432Node\Microsoft\Internet Explorer\Version"
+shell.values.Remove iePath
+AssertEqual InternetExplorerReady(),False,"missing WOW64 registry evidence cannot pass"
+shell.values(iePath) = "8.0.6001.18702"
+' Simulate spupdsvc clearing its markers after the first polling observation.
+shell.pendingReads = 4
+WaitInternetExplorerSetup DateAdd("s",10,Now)
+AssertEqual shell.pendingReads,0,"resume waits for Microsoft setup completion"
+ieReads = shell.reads
+On Error Resume Next
+WaitInternetExplorerSetup DateAdd("s",-1,Now)
+number = Err.Number : Err.Clear
+On Error GoTo 0
+AssertEqual number,vbObjectError+217,"expired IE setup deadline remains fatal"
+AssertEqual shell.reads,ieReads,"deadline is checked before another IE observation"
+fso.versions("C:\Program Files (x86)\Internet Explorer\iexplore.exe") = "7.0.0.0"
+On Error Resume Next
+WaitInternetExplorerSetup DateAdd("s",1,Now)
+number = Err.Number : Err.Clear
+On Error GoTo 0
+AssertEqual number,vbObjectError+217,"unfinished IE setup cannot wait without a bound"
+Set fso = originalFso : Set shell = originalShell
 
 Class FakeIdentity
     Public UpdateID, RevisionNumber

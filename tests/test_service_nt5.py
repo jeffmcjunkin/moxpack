@@ -77,7 +77,9 @@ def fixture():
                 driver_trust_sha256=TRUST_HASH, driver_certificates=copy.deepcopy(CERTIFICATES), r2_build_number=3959, r2_probe_sha256='1'*64,
                 r2_installer_sha256='2'*64, wu_max_passes=20, wu_pass_timeout_seconds=28800,
                 pre_wu_packages=list(nt5.PRE_WU_PACKAGES),
-                patches=[dict(id=name) for name in (*nt5.PRE_WU_PACKAGES, 'KB4500331')],
+                patches=[dict(id=name, kind='ie8' if name == nt5.IE8_ID else
+                              'legacy-update' if name.startswith('LegacyUpdate') else 'update-exe')
+                         for name in (*nt5.PRE_WU_PACKAGES, 'KB4500331')],
                 required_kbs=['KB942288-v4', 'KB3072630', 'KB4500331'], public_update_exceptions=['KB4500331'])
     wu = dict(schema_version=1, profile_id='server2003r2', action='windows-update', stage='windows-update-pass-2',
               manifest_sha256=HASH, boot_time=BOOT, passed=True, search_result=2, **{'pass': 2},
@@ -86,7 +88,8 @@ def fixture():
               offers=[], selected=[], selected_count=0, download_results=[], install_results=[], history=[],
               complete=True, reboot_required=False, clean_scan_boot=BOOT)
     inventory = dict(schema_version=1, profile_id='server2003r2', acceptance=False, stage='ready',
-                     manifest_sha256=HASH, machine_sid=SID, boot_time=BOOT, patch_index=4, patch_count=4,
+                     manifest_sha256=HASH, machine_sid=SID, boot_time=BOOT,
+                     patch_index=len(plan['patches']), patch_count=len(plan['patches']),
                      version='5.2.3790', service_pack=2, product_type=3, architecture='AMD64',
                      r2=dict(installed_marker=0, installed_marker_type='REG_DWORD', build_number=3959,
                              build_number_type='REG_DWORD', sm_serverr2=3959, probe_sha256='1'*64,
@@ -114,6 +117,8 @@ def fixture():
                                             installed_sys=dict(path=r'C:\WINDOWS\System32\drivers\vioser.sys', sha256='5'*64, bytes=200))],
                      hotfix_ids=['KB942288-v4', 'KB3072630', 'KB4500331'],
                      windows_installer=dict(native_version='4.5.6002.23731', wow64_version='4.5.6002.23731'),
+                     internet_explorer=dict({field: nt5.IE8_VERSION for field in nt5.IE8_VERSION_FIELDS},
+                                            setup_pending=False),
                      cleanup=dict(answer_files=['C:\\Moxpack\\private\\Sysprep.inf'], default_password_present=False,
                                   auto_admin_logon='0', resume_task_present=True),
                      windows_update=dict(complete=True, clean_scan_boot=BOOT, receipt_sha256='d'*64, **{'pass': 2}))
@@ -200,6 +205,26 @@ class AuditTests(unittest.TestCase):
                       dict(native_version='4.5.6002.23731', wow64_version='4.5.6001.22159')]:
             self.inv['windows_installer'] = value
             with self.subTest(value=value), self.assertRaises(ValueError): self.audit()
+
+    def test_final_audit_requires_actual_ie8_files_and_both_registry_views(self):
+        expected = dict(self.inv['internet_explorer'], native_version='8.0.6001.23588',
+                        wow64_version='8.0.6001.23588')
+        self.inv['internet_explorer'] = expected
+        self.assertEqual(self.audit()['internet_explorer'], expected)
+        for field in nt5.IE8_VERSION_FIELDS:
+            for value in [None, True, 8, '8.0', '8.0.6001.18701', '7.0.6001.99999', '9.0.6001.18702']:
+                self.inv['internet_explorer'] = dict(expected, **{field: value})
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError): self.audit()
+            self.inv['internet_explorer'] = {k: v for k, v in expected.items() if k != field}
+            with self.subTest(missing=field), self.assertRaises(ValueError): self.audit()
+        for value in [None, {}, []]:
+            self.inv['internet_explorer'] = value
+            with self.subTest(section=value), self.assertRaises(ValueError): self.audit()
+        for value in [True, 0, 1, None, 'false']:
+            self.inv['internet_explorer'] = dict(expected, setup_pending=value)
+            with self.subTest(setup_pending=value), self.assertRaises(ValueError): self.audit()
+        self.inv['internet_explorer'] = {k: v for k, v in expected.items() if k != 'setup_pending'}
+        with self.assertRaises(ValueError): self.audit()
 
     def test_volume_sentinel_passes_full_source_audit_without_changing_raw_evidence(self):
         self.plan['channel'] = 'volume'
@@ -656,8 +681,10 @@ class SessionTests(unittest.TestCase):
                 ready.assert_not_called()
 
     def test_first_scan_is_blocked_until_entire_prerequisite_prefix_and_actual_binaries(self):
-        for before in [dict(self.inv, patch_index=i) for i in range(3)] + [
-                dict(self.inv, windows_installer=dict(native_version='3.1.4000.3959', wow64_version='3.1.4000.3959'))]:
+        for before in [dict(self.inv, patch_index=i) for i in range(len(nt5.PRE_WU_PACKAGES))] + [
+                dict(self.inv, windows_installer=dict(native_version='3.1.4000.3959', wow64_version='3.1.4000.3959')),
+                dict(self.inv, internet_explorer={field: '6.0.3790.3959' for field in nt5.IE8_VERSION_FIELDS}),
+                dict(self.inv, internet_explorer=None)]:
             with patch.object(self.session, 'mutate') as mutate, self.assertRaises(ValueError):
                 self.session.converge(before)
             mutate.assert_not_called()
@@ -676,7 +703,41 @@ class SessionTests(unittest.TestCase):
                 patch.object(self.session, 'converge', side_effect=scan), \
                 patch.object(self.session, 'audit', side_effect=RuntimeError('stop after ordering proof')):
             with self.assertRaisesRegex(RuntimeError, 'ordering proof'): self.session.run()
-        self.assertEqual(events, [('patch',0),('patch',1),('patch',2),('scan',3),('patch',3),('scan',4)])
+        self.assertEqual(events, [('patch',0),('patch',1),('patch',2),('patch',3),('scan',4),('patch',4),('scan',5)])
+
+    def test_ie8_prerequisite_requires_real_installer_then_new_boot_and_exact_baseline(self):
+        index = self.plan['pre_wu_packages'].index(nt5.IE8_ID)
+        before = dict(self.inv, patch_index=index)
+        after = dict(self.inv, patch_index=index+1, boot_time='20261203190000.000000-480')
+        summary = dict(patch_index=index+1, reboot_required=True)
+        receipt = dict(passed=True, kb=nt5.IE8_ID, exit_code=3010, patch_index_before=index,
+                       patch_index_after=index+1, reboot_required=True)
+        for exit_code in (0, 3010):
+            with patch.object(self.session, 'mutate', return_value=(summary, dict(receipt, exit_code=exit_code), b'')), \
+                    patch.object(self.session, 'ready', return_value=after) as ready:
+                self.assertEqual(self.session.patch(before), after)
+                ready.assert_called_once_with(BOOT)
+        for change in [dict(exit_code=1603), dict(exit_code=False), dict(exit_code='0'),
+                       dict(skipped_installed=True, evidence='Win32_QuickFixEngineering'),
+                       dict(reboot_required=False)]:
+            changed = dict(receipt, **change)
+            with patch.object(self.session, 'mutate', return_value=(dict(summary, reboot_required=changed['reboot_required']), changed, b'')), \
+                    patch.object(self.session, 'ready') as ready, self.assertRaises(ValueError):
+                self.session.patch(before)
+            ready.assert_not_called()
+        for field in nt5.IE8_VERSION_FIELDS:
+            for value in [None, '6.0.3790.3959', '8.0.6001.18701', '8.0.6001.23588']:
+                changed = dict(after, internet_explorer=dict(after['internet_explorer'], **{field: value}))
+                with patch.object(self.session, 'mutate', return_value=(summary, receipt, b'')), \
+                        patch.object(self.session, 'ready', return_value=changed), \
+                        self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    self.session.patch(before)
+        for changed in [dict(after, boot_time=BOOT), dict(after, patch_index=index)] + [
+                dict(after, internet_explorer=dict(after['internet_explorer'], setup_pending=value))
+                for value in (True, 0, None, 'false')]:
+            with patch.object(self.session, 'mutate', return_value=(summary, receipt, b'')), \
+                    patch.object(self.session, 'ready', return_value=changed), self.assertRaises(ValueError):
+                self.session.patch(before)
 
     def test_eight_hour_action_never_extends_original_whole_build_deadline(self):
         self.assertEqual(nt5.DEFAULT_SERVICING_SECONDS, 86400)
@@ -773,7 +834,7 @@ class PlanTests(unittest.TestCase):
                       sha256=nt5.digest(driver.read_bytes()), bytes=driver.stat().st_size)]
         files.append(dict(destination='drivers/vioserial/vioser.sys', source='/removed/original', sha256='5'*64, bytes=200))
         files += [dict(destination='patches/'+name+'.exe', source='/removed/original', sha256=HASH, bytes=10)
-                  for name in ('legacy', 'KB942288-v4', 'KB3072630', 'KB4500331')]
+                  for name in ('legacy', 'KB942288-v4', 'KB3072630', 'KB944036', 'KB4500331')]
         files.append(dict(destination='tools/7za.exe', source='/removed/original', sha256='e'*64, bytes=20))
         files.append(dict(destination='tools/r2probe.exe', source='/removed/original', sha256='1'*64, bytes=30))
         files.append(dict(destination='tools/driverinstall.exe', source='/removed/original', sha256='3'*64, bytes=50))
@@ -792,8 +853,9 @@ class PlanTests(unittest.TestCase):
                                  dict(id='LegacyUpdate-1.14.1', kind='legacy-update', path='patches/legacy.exe', reboot_after=True),
                                  dict(id='KB942288-v4', kind='update-exe', path='patches/KB942288-v4.exe', reboot_after=True),
                                  dict(id='KB3072630', kind='update-exe', path='patches/KB3072630.exe', reboot_after=True),
+                                 dict(id='KB944036', kind='ie8', path='patches/KB944036.exe', reboot_after=True),
                                  dict(id='KB4500331', kind='update-exe', path='patches/KB4500331.exe', reboot_after=True)])
-        ini = '[build]\nschema_version=1\nprofile_id=server2003r2\narchitecture=amd64\nedition=Enterprise\nchannel=retail\npatch_ceiling=2015-07-15\npatch_count=4\npre_wu_packages=LegacyUpdate-1.14.1,KB942288-v4,KB3072630\npre_wu_patch_count=3\npublic_update_exceptions=KB4500331\nwu_max_passes=20\nwu_pass_timeout_seconds=28800\nfile_count=14\n'
+        ini = '[build]\nschema_version=1\nprofile_id=server2003r2\narchitecture=amd64\nedition=Enterprise\nchannel=retail\npatch_ceiling=2015-07-15\npatch_count=5\npre_wu_packages=LegacyUpdate-1.14.1,KB942288-v4,KB3072630,KB944036\npre_wu_patch_count=4\npublic_update_exceptions=KB4500331\nwu_max_passes=20\nwu_pass_timeout_seconds=28800\nfile_count=15\n'
         ini += 'hash_tool_path=tools\\7za.exe\nhash_tool_sha256=' + 'e'*64 + '\nhash_tool_bytes=20\n'
         ini += 'r2_probe_path=tools\\r2probe.exe\nr2_probe_sha256=' + '1'*64 + '\nr2_probe_bytes=30\nr2_build_number=3959\nr2_installer_sha256=' + r2_row['sha256'] + '\n'
         ini += 'driver_helper_path=tools\\driverinstall.exe\ndriver_helper_sha256=' + '3'*64 + '\ndriver_helper_bytes=50\n'
@@ -820,9 +882,29 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(result['required_kbs'], ['KB3072630', 'KB4500331', 'KB942288-v4'])
         self.assertEqual(result['driver_files']['vioser.sys'], {'sha256': '5'*64, 'bytes': 200})
 
+    def test_only_dedicated_ie8_component_avoids_automatic_qfe_requirement(self):
+        result = self.load()
+        self.assertNotIn('KB944036', result['required_kbs'])
+        self.assertEqual(result['pre_wu_packages'], list(nt5.PRE_WU_PACKAGES))
+        self.manifest['required_kbs'] = ['KB944036']
+        self.assertIn('KB944036', self.load()['required_kbs'])
+        self.manifest.pop('required_kbs')
+        for index, change in [(3, dict(kind='update-exe')), (3, dict(reboot_after=False)),
+                              (4, dict(kind='ie8'))]:
+            original = copy.deepcopy(self.manifest)
+            self.manifest['patches'][index].update(change)
+            with self.subTest(index=index, change=change), self.assertRaises(ValueError): self.load()
+            self.manifest = original
+
+    def test_ie8_payload_requires_its_original_input_manifest_pin(self):
+        self.manifest['files'] = [row for row in self.manifest['files']
+                                  if row['destination'] != 'patches/KB944036.exe']
+        with self.assertRaisesRegex(ValueError, 'immutable payload'):
+            self.load()
+
     def test_bootstrap_prefix_and_timeout_must_match_immutable_plan(self):
         original = self.bootstrap.read_text()
-        for before, after in [('pre_wu_patch_count=3', 'pre_wu_patch_count=1'),
+        for before, after in [('pre_wu_patch_count=4', 'pre_wu_patch_count=1'),
                               ('pre_wu_packages=LegacyUpdate-1.14.1,KB942288-v4,KB3072630',
                                'pre_wu_packages=LegacyUpdate-1.14.1,KB3072630,KB942288-v4'),
                               ('wu_pass_timeout_seconds=28800', 'wu_pass_timeout_seconds=7200')]:

@@ -11,7 +11,10 @@
     "https://www.7-zip.org/download.html",
     "https://learn.microsoft.com/en-us/security-updates/securitybulletins/2015/ms15-074",
     "https://support.microsoft.com/en-us/kb/942288",
-    "https://support.microsoft.com/en-us/kb/3072630"
+    "https://support.microsoft.com/en-us/kb/3072630",
+    "https://download.microsoft.com/download/7/5/4/754D6601-662D-4E39-9788-6F90D8E5C097/IE8-WindowsServer2003-x64-ENU.exe",
+    "https://web.archive.org/web/20120623223646id_/http://technet.microsoft.com/en-us/library/cc985359.aspx",
+    "https://web.archive.org/web/20090720030807id_/http://technet.microsoft.com/en-us/library/dd433079.aspx"
   ],
   "media": {
     "retail": {
@@ -103,6 +106,14 @@
       "sha256": "e3541840e1ae46b0a14bbebf4e7e116ef324134bfe73127bb4b41448ce9f061b",
       "catalog_update_id": "366b1a97-adcd-4ddc-8a19-3886ec92888b",
       "catalog_sha1": "e4e5d7c372ddb9474fba3947d45a62cad7051a35"
+    },
+    {
+      "id": "KB944036",
+      "kind": "ie8",
+      "filename": "IE8-WindowsServer2003-x64-ENU.exe",
+      "url": "https://download.microsoft.com/download/7/5/4/754D6601-662D-4E39-9788-6F90D8E5C097/IE8-WindowsServer2003-x64-ENU.exe",
+      "bytes": 33972080,
+      "sha256": "bcff753e92ceabf31cfefaa6def146335c7cb27a50b95cd4f4658a0c3326f499"
     },
     {
       "id": "KB4012598",
@@ -235,7 +246,8 @@
   "pre_wu_packages": [
     "LegacyUpdate-1.14.1",
     "KB942288-v4",
-    "KB3072630"
+    "KB3072630",
+    "KB944036"
   ],
   "public_update_exceptions": [
     "KB4012598",

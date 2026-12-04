@@ -167,14 +167,32 @@ installer version and hash are pinned, and it runs with documented
 [`/S /norestart` flags](https://legacyupdate.net/help/flags). The guest records
 the manifest-bound prerequisite sequence before its first online scan:
 Legacy Update, then Windows Installer 4.5 **KB942288-v4**, then **KB3072630**,
+then Internet Explorer 8 **KB944036**,
 with a separately observed normal reboot after each installer. Microsoft
 [requires Installer 4.5 before manually installing KB3072630 on Server 2003](https://learn.microsoft.com/en-us/security-updates/securitybulletins/2015/ms15-074),
 and [requires a reboot to finish installing 4.5](https://support.microsoft.com/en-us/kb/942288).
-The packages are pinned to their original Microsoft Catalog bytes. Both native
+The two MSI packages are pinned to their original Microsoft Catalog bytes. Both native
 and WOW64 `msi.dll` must reach the expected version after each prerequisite;
 the final source and clone audits retain the measured versions and require
 at least `4.5.6002.23731` in both locations. These prerequisites do not replace
 the complete Windows Update scan and installation loop.
+
+IE8 uses the pinned original Microsoft
+[`IE8-WindowsServer2003-x64-ENU.exe`](https://download.microsoft.com/download/7/5/4/754D6601-662D-4E39-9788-6F90D8E5C097/IE8-WindowsServer2003-x64-ENU.exe)
+with `/quiet /norestart /update-no`, documented by that package's embedded
+`iesetup.exe` help. This avoids the observed WUA IE8 handler failure when
+`ForceQuiet` is required. Microsoft's original
+[IE8 deployment guide](https://web.archive.org/web/20120623223646id_/http://technet.microsoft.com/en-us/library/cc985359.aspx)
+identifies this Server 2003 x64 installer. After its separate normal reboot,
+the SYSTEM continuation waits at most ten minutes for Microsoft's setup work:
+both native and WOW64 `iexplore.exe` and IE registry versions must equal
+`8.0.6001.18702`, and neither registry view may retain `IEPendingReboot` or
+`InstallStarted`. No interactive sign-in or manual marker removal is used.
+Final source and clone audits require IE8 versions at least that baseline,
+completed setup and unchanged source/clone component evidence. The original
+installer uses `ie8` as its hotfix registry name, so only this declared
+component is excluded from automatic QFE requirements; all other required KBs
+and the complete Windows Update convergence audit remain mandatory.
 
 Every update pass sets and reads back Microsoft's
 [`IUpdateInstaller2.ForceQuiet`](https://learn.microsoft.com/en-us/windows/win32/api/wuapi/nf-wuapi-iupdateinstaller2-put_forcequiet)

@@ -136,6 +136,23 @@ class ValidationTests(unittest.TestCase):
             self.guest['windows_installer'] = dict(native_version=version, wow64_version=version)
             with self.subTest(version=version), self.assertRaises(ValueError): self.validate()
 
+    def test_clone_rechecks_ie8_and_preserves_all_source_file_and_registry_versions(self):
+        expected = copy.deepcopy(self.source['audit']['internet_explorer'])
+        self.assertEqual(self.validate()['internet_explorer'], expected)
+        for field in nt5.IE8_VERSION_FIELDS:
+            for version in [None, '6.0.3790.3959', '8.0.6001.18701', '8.0.6001.23588', '9.0.6001.18702']:
+                self.guest['internet_explorer'] = dict(expected, **{field: version})
+                with self.subTest(field=field, version=version), self.assertRaises(ValueError): self.validate()
+            self.guest['internet_explorer'] = {k: v for k, v in expected.items() if k != field}
+            with self.subTest(missing=field), self.assertRaises(ValueError): self.validate()
+        for value in [True, 0, 1, None, 'false']:
+            self.guest['internet_explorer'] = dict(expected, setup_pending=value)
+            with self.subTest(setup_pending=value), self.assertRaises(ValueError): self.validate()
+        self.guest['internet_explorer'] = {k: v for k, v in expected.items() if k != 'setup_pending'}
+        with self.assertRaises(ValueError): self.validate()
+        self.guest['internet_explorer'] = expected
+        self.assertEqual(self.validate()['internet_explorer'], expected)
+
     def test_same_sid_or_boot_is_fatal(self):
         for key,value in [('machine_sid',SID),('boot_time',BOOT),('stage','ready'),('patch_index',1)]:
             old=self.guest[key];self.guest[key]=value

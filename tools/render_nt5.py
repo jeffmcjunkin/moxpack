@@ -16,8 +16,8 @@ R2_ARCHIVE = 'packages/r2-cd2.zip'
 R2_MAX_FILES = 4096
 R2_MAX_MEMBER = 512 * 1024 * 1024
 R2_MAX_TOTAL = 1024 * 1024 * 1024
-KINDS = {'update-exe': (0, 3010), 'msi': (0, 3010), 'legacy-update': (0, 3010)}
-PRE_WU_PACKAGES = ('LegacyUpdate-1.14.1', 'KB942288-v4', 'KB3072630')
+KINDS = {'update-exe': (0, 3010), 'msi': (0, 3010), 'legacy-update': (0, 3010), 'ie8': (0, 3010)}
+PRE_WU_PACKAGES = ('LegacyUpdate-1.14.1', 'KB942288-v4', 'KB3072630', 'KB944036')
 MAX_WU_PASS_SECONDS = 8 * 60 * 60
 REQUIRED = {
     'drivers/vioserial/vioser.inf', 'drivers/vioserial/vioser.cat',
@@ -42,9 +42,9 @@ def update_policy(manifest):
     prefix = manifest.get('pre_wu_packages')
     ids = [row.get('id') for row in patches]
     if prefix != list(PRE_WU_PACKAGES) or ids[:len(PRE_WU_PACKAGES)] != prefix:
-        raise ValueError('NT5 pre-WUA packages must preserve the documented MSI prerequisite order')
+        raise ValueError('NT5 pre-WUA packages must preserve the MSI and IE8 prerequisite order')
     for index, row in enumerate(patches[:len(prefix)]):
-        kind = 'legacy-update' if index == 0 else 'update-exe'
+        kind = 'legacy-update' if index == 0 else 'ie8' if index == 3 else 'update-exe'
         if row.get('kind') != kind or row.get('reboot_after') is not True:
             raise ValueError('Every NT5 pre-WUA package requires its fixed installer and a normal reboot')
     exceptions = manifest.get('public_update_exceptions')
@@ -288,6 +288,8 @@ def prepare(manifest, cd1_tree, cd2_tree, key, password, output):
         ids.add(patch['id'])
         if patch['kind'] not in KINDS or type(patch['reboot_after']) is not bool:
             raise ValueError('Unsupported package kind or reboot policy')
+        if (patch['kind'] == 'ie8') != (patch['id'] == 'KB944036'):
+            raise ValueError('The IE8 installer is reserved for the fixed KB944036 component')
         path = relative(patch['path'])
         extension = '.msi' if patch['kind'] == 'msi' else '.exe'
         if path not in files or not path.startswith('patches/') or not path.lower().endswith(extension):

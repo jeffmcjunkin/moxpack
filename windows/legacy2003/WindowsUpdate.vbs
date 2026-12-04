@@ -151,6 +151,7 @@ Sub WindowsUpdate()
        Not VersionAtLeast(fso.GetFileVersion("C:\WINDOWS\SysWOW64\msi.dll"),"4.5.6002.23731") Then
         Fail "Windows Installer prerequisite binaries have not reached the required version"
     End If
+    If Not InternetExplorerReady() Then Fail "IE8 prerequisite binaries and registry versions are incomplete"
     VerifyPayload
     On Error Resume Next
     RunWindowsUpdatePass
@@ -166,12 +167,13 @@ End Sub
 Function PreWuPackagesComplete()
     Dim ids, i, kind
     PreWuPackagesComplete = False
-    If Value(config,"build.pre_wu_packages","") <> "LegacyUpdate-1.14.1,KB942288-v4,KB3072630" Then Exit Function
+    If Value(config,"build.pre_wu_packages","") <> "LegacyUpdate-1.14.1,KB942288-v4,KB3072630,KB944036" Then Exit Function
     ids = Split(config("build.pre_wu_packages"),",")
     If Value(config,"build.pre_wu_patch_count","") <> CStr(UBound(ids)+1) Then Exit Function
     For i = 0 To UBound(ids)
         kind = "update-exe"
         If i = 0 Then kind = "legacy-update"
+        If i = 3 Then kind = "ie8"
         If Value(config,"patch" & i & ".id","") <> ids(i) Or _
            Value(config,"patch" & i & ".kind","") <> kind Or _
            Value(config,"patch" & i & ".reboot_after","") <> "1" Then Exit Function
