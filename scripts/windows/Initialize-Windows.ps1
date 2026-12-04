@@ -28,8 +28,9 @@ try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     & tzutil.exe /s $TimeZone
     if ($LASTEXITCODE -ne 0) { throw 'Failed to configure Windows timezone' }
+    $legacyRegional = $null
     if ($ProfileId -eq 'server2008r2') {
-        Set-MoxpackServer2008R2Locale -ProfileId $ProfileId -Keyboard $Keyboard
+        $legacyRegional = Set-MoxpackServer2008R2Locale -ProfileId $ProfileId -Keyboard $Keyboard -TimeZone $TimeZone
     } else {
         Set-Culture -CultureInfo 'en-US'
         Set-WinSystemLocale -SystemLocale 'en-US'
@@ -58,10 +59,12 @@ try {
     if ($found.Count -eq 0) { $manager.AddService2($serviceId, 7, '') | Out-Null }
     & powercfg.exe /hibernate off
     & powercfg.exe /change standby-timeout-ac 0
-    Write-MoxpackJson @{
+    $configuration = @{
         profile_id=$ProfileId; time_zone=$TimeZone; keyboard=$Keyboard;
         initialized_at=[DateTime]::UtcNow.ToString('o'); initial_build=(Get-MoxpackBuild)
-    } (Join-Path $MoxpackRoot 'configuration.json')
+    }
+    if ($ProfileId -eq 'server2008r2') { $configuration.legacy_regional=$legacyRegional }
+    Write-MoxpackJson $configuration (Join-Path $MoxpackRoot 'configuration.json')
 } finally {
     Stop-Transcript | Out-Null
 }

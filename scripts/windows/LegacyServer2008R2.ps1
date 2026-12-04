@@ -46,7 +46,58 @@ function Get-MoxpackRegionalSettings([string]$ProfileId) {
     return @{timezone=$timezone; system_locale=$systemLocale; keyboard=$tips; keyboard_layouts=$layouts; culture=(Get-Culture).Name}
 }
 
-function Set-MoxpackServer2008R2Locale([string]$ProfileId, [string]$Keyboard) {
+function Get-MoxpackServer2008R2RegionalEvidence([string]$ProfileId) {
+    Assert-MoxpackServer2008R2 $ProfileId
+    $regional = Get-MoxpackRegionalSettings $ProfileId
+    $cultures = @{}
+    foreach ($entry in @(
+        @{name='current_user_culture'; path='HKCU:\Control Panel\International'},
+        @{name='logon_culture'; path='Registry::HKEY_USERS\.DEFAULT\Control Panel\International'}
+    )) {
+        $locale = [string](Get-Item -LiteralPath $entry.path).GetValue('Locale')
+        if ($locale -notmatch '^[0-9a-fA-F]{4,8}$') { throw 'Invalid legacy user locale identifier' }
+        $cultures[$entry.name] = [Globalization.CultureInfo]::GetCultureInfo([int]::Parse($locale, [Globalization.NumberStyles]::HexNumber)).Name
+    }
+    $preload = Get-Item -LiteralPath 'Registry::HKEY_USERS\.DEFAULT\Keyboard Layout\Preload'
+    $defaults = @($preload.GetValueNames() | Sort-Object | ForEach-Object { [string]$preload.GetValue($_) })
+    return @{
+        system_locale=$regional.system_locale; culture=$regional.culture; ui_culture=(Get-UICulture).Name;
+        current_user_culture=$cultures.current_user_culture; logon_culture=$cultures.logon_culture;
+        keyboard_layouts=@($regional.keyboard_layouts); logon_keyboard_layouts=$defaults; timezone=$regional.timezone
+    }
+}
+
+function Test-MoxpackServer2008R2RegionalEvidence($Evidence, [string]$TimeZone = 'Pacific Standard Time') {
+    if ($Evidence -isnot [Collections.IDictionary]) { return $false }
+    foreach ($name in @('system_locale','culture','ui_culture','current_user_culture','logon_culture')) {
+        if ($Evidence[$name] -ne 'en-US') { return $false }
+    }
+    foreach ($name in @('keyboard_layouts','logon_keyboard_layouts')) {
+        if (@($Evidence[$name]).Count -ne 1 -or @($Evidence[$name])[0] -ne '00000409') { return $false }
+    }
+    return $Evidence['timezone'] -eq $TimeZone
+}
+
+function Test-MoxpackServer2008R2RegionalInitialization($Initialization, [string]$TimeZone = 'Pacific Standard Time') {
+    try {
+        if ($Initialization.passed -isnot [bool] -or -not $Initialization.passed -or $Initialization.launcher_exit_code -notin @(0,1)) { return $false }
+        $regional = @{}
+        if ($Initialization.regional -is [Collections.IDictionary]) { $regional = $Initialization.regional }
+        else { foreach ($property in $Initialization.regional.PSObject.Properties) { $regional[$property.Name] = $property.Value } }
+        if (-not (Test-MoxpackServer2008R2RegionalEvidence $regional $TimeZone)) { return $false }
+        if ([long]$Initialization.event_record_before -lt 0) { return $false }
+        foreach ($id in @(13009,13010)) {
+            $copies = @($Initialization.copy_events | Where-Object {
+                $_.id -eq $id -and [long]$_.record_id -gt [long]$Initialization.event_record_before -and
+                $_.provider -eq 'Microsoft-Windows-International' -and $_.level -eq 4 -and -not [string]::IsNullOrWhiteSpace($_.message)
+            })
+            if ($copies.Count -eq 0) { return $false }
+        }
+        return $true
+    } catch { return $false }
+}
+
+function Set-MoxpackServer2008R2Locale([string]$ProfileId, [string]$Keyboard, [string]$TimeZone = 'Pacific Standard Time') {
     Assert-MoxpackServer2008R2 $ProfileId
     if ($Keyboard -ne '0409:00000409') { throw 'Server 2008 R2 requires the US keyboard profile' }
     $path = Join-Path $MoxpackRoot 'legacy-regional.xml'
@@ -59,13 +110,32 @@ function Set-MoxpackServer2008R2Locale([string]$ProfileId, [string]$Keyboard) {
   <gs:InputPreferences><gs:InputLanguageID Action="add" ID="0409:00000409" Default="true" /></gs:InputPreferences>
 </gs:GlobalizationServices>
 '@ | Set-Content -LiteralPath $path -Encoding UTF8
-    $process = Start-Process -FilePath "$env:SystemRoot\System32\control.exe" -ArgumentList ('intl.cpl,,/f:"' + $path + '"') -PassThru -Wait
-    if ($process.ExitCode -ne 0) { throw ('Legacy regional settings failed: ' + $process.ExitCode) }
+    $log = 'Microsoft-Windows-International/Operational'
+    $previous = @(Get-WinEvent -LogName $log -MaxEvents 1 -ErrorAction SilentlyContinue)
+    $recordBefore = if ($previous.Count) { [long]$previous[0].RecordId } else { [long]0 }
+    # Copy only the required keyboard to the default user and system accounts.
     foreach ($preload in @('HKCU:\Keyboard Layout\Preload', 'Registry::HKEY_USERS\.DEFAULT\Keyboard Layout\Preload')) {
         New-Item -Path $preload -Force | Out-Null
         foreach ($name in (Get-Item $preload).GetValueNames()) { Remove-ItemProperty -Path $preload -Name $name }
         New-ItemProperty -Path $preload -Name '1' -Value '00000409' -PropertyType String -Force | Out-Null
     }
+    $process = Start-Process -FilePath "$env:SystemRoot\System32\control.exe" -ArgumentList ('intl.cpl,,/f:"' + $path + '"') -PassThru -Wait
+    # The original 2008 R2 CPL launcher returns 1 while rundll32 successfully
+    # applies the XML. Neither candidate launcher result proves completion:
+    # require actual settings and fresh default-user/system copy events.
+    if ($process.ExitCode -notin @(0,1)) { throw ('Legacy regional settings launcher failed: ' + $process.ExitCode) }
+    for ($attempt=0; $attempt -lt 15; $attempt++) {
+        $evidence = Get-MoxpackServer2008R2RegionalEvidence $ProfileId
+        $copies = @(Get-WinEvent -FilterHashtable @{LogName=$log; Id=@(13009,13010)} -MaxEvents 32 -ErrorAction SilentlyContinue |
+            Where-Object { $_.ProviderName -eq 'Microsoft-Windows-International' -and $_.Level -eq 4 -and $_.RecordId -gt $recordBefore } |
+            ForEach-Object { @{id=[int]$_.Id; record_id=[long]$_.RecordId; provider=$_.ProviderName; level=[int]$_.Level; message=$_.Message; time_created=$_.TimeCreated.ToUniversalTime().ToString('o')} })
+        $ids = @($copies | ForEach-Object { $_.id })
+        if ((Test-MoxpackServer2008R2RegionalEvidence $evidence $TimeZone) -and 13009 -in $ids -and 13010 -in $ids) {
+            return @{passed=$true; launcher_exit_code=$process.ExitCode; observed_at=[DateTime]::UtcNow.ToString('o'); regional=$evidence; copy_events=$copies; event_record_before=$recordBefore}
+        }
+        if ($attempt -lt 14) { Start-Sleep -Seconds 2 }
+    }
+    throw ('Legacy regional settings or default-user/system copies were not verified after CPL launch (exit ' + $process.ExitCode + ')')
 }
 
 function ConvertFrom-MoxpackDismPackages([string[]]$Lines) {

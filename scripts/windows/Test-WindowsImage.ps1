@@ -19,10 +19,18 @@ $osInfo = Get-CimInstance Win32_OperatingSystem
 $edition = Get-MoxpackWindowsEdition -ProfileId $ProfileId
 $actualBuild = Get-MoxpackBuild
 $legacyRuntime = $null
+$legacyRegional = $null
+$legacyRegionalInitialization = $null
 if ($ProfileId -eq 'server2008r2') {
     $legacyRuntime = Get-MoxpackServer2008R2Runtime
     if ([version]$legacyRuntime.powershell_version -lt [version]'5.1') { $failures.Add('Windows PowerShell 5.1 is required') }
     if ($legacyRuntime.dotnet_release -lt 528040) { $failures.Add('.NET Framework 4.8 is required') }
+    try {
+        $legacyRegional = Get-MoxpackServer2008R2RegionalEvidence $ProfileId
+        $legacyRegionalInitialization = $configuration.legacy_regional
+        if (-not (Test-MoxpackServer2008R2RegionalEvidence $legacyRegional $TimeZone)) { throw 'Measured locale, culture, keyboard or timezone is incorrect' }
+        if (-not (Test-MoxpackServer2008R2RegionalInitialization $legacyRegionalInitialization $TimeZone)) { throw 'Initialization lacks successful default-user/system copy evidence' }
+    } catch { $failures.Add('Legacy regional verification failed: ' + $_.Exception.Message) }
 }
 $timezoneValue = (& tzutil.exe /g | Out-String).Trim()
 $regional = if ($ProfileId -eq 'server2008r2') {
@@ -135,7 +143,10 @@ $audit = @{
     package_manifest_sha256=(Get-FileHash $ManifestPath -Algorithm SHA256).Hash.ToLowerInvariant();
     guest_agent=@{status=[string]$agent.Status; start_type=[string]$agent.StartType}
 }
-if ($ProfileId -eq 'server2008r2') { $audit.legacy_runtime = $legacyRuntime; $audit.legacy_components = $legacyComponents }
+if ($ProfileId -eq 'server2008r2') {
+    $audit.legacy_runtime = $legacyRuntime; $audit.legacy_components = $legacyComponents
+    $audit.legacy_regional = $legacyRegional; $audit.legacy_regional_initialization = $legacyRegionalInitialization
+}
 Write-MoxpackJson $audit (Join-Path $MoxpackRoot 'audit.json')
 if ($failures.Count -ne 0) { throw ('Image verification failed: ' + ($failures -join '; ')) }
 Write-Output ('Verified {0}: {1}, {2}, {3}' -f $ProfileId,$edition,$actualBuild,$timezoneValue)
