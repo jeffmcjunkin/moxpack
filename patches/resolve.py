@@ -34,7 +34,10 @@ def request(url, data=None):
     error = None
     for attempt in range(4):
         try:
-            req = urllib.request.Request(url, data=data, headers={"User-Agent": "Moxpack/1.0 (Windows image provisioning)"})
+            req = urllib.request.Request(url, data=data, headers={
+                "User-Agent": "Moxpack/1.0 (Windows image provisioning)",
+                "Accept-Language": "en-US,en;q=0.9",
+            })
             return urllib.request.urlopen(req, timeout=90)
         except OSError as exc:
             error = exc

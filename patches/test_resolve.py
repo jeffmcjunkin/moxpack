@@ -21,6 +21,14 @@ class CatalogTests(unittest.TestCase):
         '4.18.26100.4': ('384c1ff3-d753-4745-9bae-0a94011ce5a5', 'updateplatform.amd64fre_52a51a30b2dacabcc93c72774d83fefe22b35a87.exe'),
     }
 
+    def test_requests_use_english_catalog_titles_consistently(self):
+        for body in (None, b'updateIDs=fixture'):
+            with self.subTest(post=body is not None), patch.object(resolver.urllib.request, 'urlopen') as opened:
+                resolver.request(resolver.CATALOG + 'Search.aspx?q=KB1', body)
+            request = opened.call_args.args[0]
+            self.assertEqual(request.get_header('Accept-language'), 'en-US,en;q=0.9')
+            self.assertEqual(request.data, body)
+
     def catalog_fixture(self, url, data=None):
         if url == resolver.RELEASES:
             return """<strong>Windows Server 2016 (OS build 14393)</strong>
