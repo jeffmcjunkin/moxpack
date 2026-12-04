@@ -175,7 +175,30 @@ Class FakeCategory
     Public Name, CategoryID
 End Class
 Class FakeUpdate
-    Public Categories, KBArticleIDs, Title, LastDeploymentChangeTime, Identity, IsHidden, EulaAccepted
+    Public Categories, KBArticleIDs, Title, LastDeploymentChangeTime, Identity, IsHidden, EulaAccepted, InstallationBehavior
+End Class
+Class FakeInstallationBehavior
+    Public CanRequestUserInput, Impact
+End Class
+Class FakeInstaller
+    Public ignoreQuiet, ignoreSourcePrompts
+    Private quiet, prompts
+    Private Sub Class_Initialize
+        ignoreQuiet = False : ignoreSourcePrompts = False
+        quiet = False : prompts = True
+    End Sub
+    Public Property Let ForceQuiet(value)
+        If Not ignoreQuiet Then quiet = value
+    End Property
+    Public Property Get ForceQuiet
+        ForceQuiet = quiet
+    End Property
+    Public Property Let AllowSourcePrompts(value)
+        If Not ignoreSourcePrompts Then prompts = value
+    End Property
+    Public Property Get AllowSourcePrompts
+        AllowSourcePrompts = prompts
+    End Property
 End Class
 Class FakeResult
     Public ResultCode, HResult, Item
@@ -235,16 +258,20 @@ For Each invalid In Array("{}","{""schema_version"":1,""sm_serverr2"":true}","{"
     AssertEqual number,vbObjectError+224,"malformed native R2 output"
 Next
 
-Dim update, identity, category, result, perUpdate, collection, number, decision
+Dim update, identity, category, result, perUpdate, collection, number, decision, behavior, installer, policy, mode
 Set update = New FakeUpdate
 Set identity = New FakeIdentity
 identity.UpdateID = "00000000-0000-0000-0000-000000000001" : identity.RevisionNumber = 3
 Set update.Identity = identity
 update.Categories = Array() : update.KBArticleIDs = Array("1234567")
 update.IsHidden = False : update.EulaAccepted = False
+Set behavior = New FakeInstallationBehavior
+behavior.CanRequestUserInput = True : behavior.Impact = 0
+Set update.InstallationBehavior = behavior
 update.Title = "2015-07 Security Update (KB1234567)"
 update.LastDeploymentChangeTime = DateSerial(2026,1,1)
 AssertEqual WuDisposition(update),"include:ordinary_public_release_month","republished ordinary update"
+AssertEqual InStr(WuUpdateJson(update,WuDisposition(update)),"""can_request_user_input"":true") > 0,True,"offer preserves possible user-input flag"
 update.Title = "2017-01 Security Update (KB1234567)"
 AssertEqual WuDisposition(update),"exclude:release_month_after_ordinary_public_support","later ordinary update"
 update.Title = "Security Update (KB1234567)"
@@ -268,6 +295,31 @@ AssertEqual Json("a" & vbLf & ChrW(&H2028) & Chr(34) & "\"),Chr(34) & "a\u000A\u
 AssertEqual Json(Null),"null","null JSON"
 AssertEqual WuIso(DateSerial(2015,7,14)),"2015-07-14T00:00:00","ISO date"
 AssertEqual Reg("HKLM\SOFTWARE\MoxpackTestMissingValue\Absent","fallback"),"fallback","missing registry value"
+Set installer = New FakeInstaller
+policy = WuConfigureInstaller(installer)
+AssertEqual policy,"{""force_quiet"":true,""allow_source_prompts"":false}","verified quiet installer settings"
+AssertEqual WuInstallerPolicyJson(installer),policy,"installer policy retained before installation"
+For Each mode In Array("quiet","source")
+    Set installer = New FakeInstaller
+    If mode = "quiet" Then installer.ignoreQuiet = True Else installer.ignoreSourcePrompts = True
+    On Error Resume Next
+    text = WuConfigureInstaller(installer)
+    number = Err.Number : Err.Clear
+    On Error GoTo 0
+    AssertEqual number,vbObjectError+215,"ignored quiet-policy setting is fatal"
+Next
+Set installer = New FakeInstaller
+installer.ForceQuiet = "true" : installer.AllowSourcePrompts = False
+On Error Resume Next
+text = WuInstallerPolicyJson(installer)
+number = Err.Number : Err.Clear
+On Error GoTo 0
+AssertEqual number,vbObjectError+214,"string readback is not Boolean policy evidence"
+On Error Resume Next
+text = WuConfigureInstaller(update)
+number = Err.Number : Err.Clear
+On Error GoTo 0
+AssertEqual number,438,"missing installer API is fatal"
 Set result = New FakeResult : Set perUpdate = New FakeResult : Set collection = New FakeUpdates
 result.ResultCode = 2 : result.HResult = 0 : perUpdate.ResultCode = 2 : perUpdate.HResult = 0
 Set result.Item = perUpdate : collection.Count = 1
@@ -304,6 +356,9 @@ AssertEqual Hash(root & "\hash-fixture.txt"),"ba7816bf8f01cfea414140de5dae2223b0
 ' Native asynchronous callback wiring with a read-only offline cache search.
 Dim session, searcher, callback, job, started
 Set session = CreateObject("Microsoft.Update.Session")
+Set installer = session.CreateUpdateInstaller
+AssertEqual WuConfigureInstaller(installer),policy,"native installer supports quiet policy without installing"
+Set installer = Nothing
 Set searcher = session.CreateUpdateSearcher
 searcher.Online = False
 Set callback = New MoxpackWuCallback

@@ -176,6 +176,15 @@ the final source and clone audits retain the measured versions and require
 at least `4.5.6002.23731` in both locations. These prerequisites do not replace
 the complete Windows Update scan and installation loop.
 
+Every update pass sets and reads back Microsoft's
+[`IUpdateInstaller2.ForceQuiet`](https://learn.microsoft.com/en-us/windows/win32/api/wuapi/nf-wuapi-iupdateinstaller2-put_forcequiet)
+and disables source prompts before scanning. Receipts retain both settings and
+each offer's `CanRequestUserInput` flag. That flag means an update can request
+input; supported quiet mode can still install it unattended. If an update cannot
+honor quiet mode, its failure remains fatal. The build requires successful
+aggregate and individual installation results and never retries interactively.
+Public eligibility and hidden-update checks remain separate requirements.
+
 Each Windows Update pass has an eight-hour limit, and the host servicing
 session has a 24-hour default limit. These are maximum bounds, not expected
 durations or a guarantee of convergence. Actions never extend the original

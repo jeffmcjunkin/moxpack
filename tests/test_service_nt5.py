@@ -81,6 +81,7 @@ def fixture():
                 required_kbs=['KB942288-v4', 'KB3072630', 'KB4500331'], public_update_exceptions=['KB4500331'])
     wu = dict(schema_version=1, profile_id='server2003r2', action='windows-update', stage='windows-update-pass-2',
               manifest_sha256=HASH, boot_time=BOOT, passed=True, search_result=2, **{'pass': 2},
+              installer_policy=dict(force_quiet=True, allow_source_prompts=False),
               source=dict(online=True, server_selection=0, service_id='', wu_server='http://legacyupdate.net/v6'),
               offers=[], selected=[], selected_count=0, download_results=[], install_results=[], history=[],
               complete=True, reboot_required=False, clean_scan_boot=BOOT)
@@ -356,20 +357,40 @@ class AuditTests(unittest.TestCase):
     def test_unknown_review_hidden_and_failed_updates_block(self):
         offer = dict(update_id='id', revision=1, title='2015-06 Security Update', kbs=['KB1234567'],
                      last_deployment_change_time='2015-06-09T00:00:00Z', decision='include',
-                     reason='ordinary_public_release_month', is_hidden=False)
+                     reason='ordinary_public_release_month', is_hidden=False, can_request_user_input=True)
         self.wu.update(offers=[offer], selected=['id'], selected_count=1, complete=False,
                        download_results=[dict(update_id='id', result_code=2, hresult=0)], download_result=2,
                        download_hresult=0, install_results=[dict(update_id='id', result_code=2, hresult=0)],
                        install_result=2, install_hresult=0)
         nt5.validate_wu(self.wu, self.inv, self.plan, 'd'*64)
         for key, value in [('decision', 'review'), ('is_hidden', True), ('reason', 'unknown'),
-                           ('title', '2016-06 Security Update')]:
+                           ('title', '2016-06 Security Update'), ('can_request_user_input', None),
+                           ('can_request_user_input', 1), ('can_request_user_input', 'true')]:
             old = offer[key]; offer[key] = value
             with self.subTest(key=key), self.assertRaises(ValueError):
                 nt5.validate_wu(self.wu, self.inv, self.plan, 'd'*64)
             offer[key] = old
         self.wu['install_results'][0]['result_code'] = 3
         with self.assertRaises(ValueError): nt5.validate_wu(self.wu, self.inv, self.plan, 'd'*64)
+        self.wu['install_results'][0]['result_code'] = 2
+        self.wu['install_results'][0]['hresult'] = -2145116156  # WU_E_UH_DOESNOTSUPPORTACTION
+        with self.assertRaises(ValueError): nt5.validate_wu(self.wu, self.inv, self.plan, 'd'*64)
+
+    def test_unattended_installer_policy_requires_exact_boolean_readbacks(self):
+        original = self.wu['installer_policy']
+        for policy in [None, {}, dict(force_quiet=False, allow_source_prompts=False),
+                       dict(force_quiet=True, allow_source_prompts=True),
+                       dict(force_quiet=1, allow_source_prompts=False),
+                       dict(force_quiet=True, allow_source_prompts=0),
+                       dict(force_quiet='true', allow_source_prompts='false')]:
+            self.wu['installer_policy'] = policy
+            with self.subTest(policy=policy), self.assertRaisesRegex(ValueError, 'unattended installer'):
+                self.audit()
+        del self.wu['installer_policy']
+        with self.assertRaisesRegex(ValueError, 'unattended installer'):
+            self.audit()
+        self.wu['installer_policy'] = original
+        self.assertTrue(self.audit()['passed'])
 
     def test_untrusted_update_provider_is_rejected(self):
         for server in ['http://example.com', 'http://legacyupdate.net.example.com', 'http://user@legacyupdate.net']:
@@ -379,6 +400,7 @@ class AuditTests(unittest.TestCase):
     def test_exclusive_selection_requires_explicit_matching_evidence(self):
         offers = [dict(update_id=value, revision=1, title='2015-06 Security Update', kbs=[],
                        decision='include', reason='ordinary_public_release_month', is_hidden=False,
+                       can_request_user_input=False,
                        installation_impact=impact) for value, impact in [('ordinary', 0), ('exclusive', 2)]]
         self.wu.update(offers=offers, selected=['exclusive'], selected_count=1,
                        exclusive_update_id='exclusive', complete=False, reboot_required=True,

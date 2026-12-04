@@ -65,7 +65,25 @@ Function WuUpdateJson(update, decision)
     For Each kb In update.KBArticleIDs
         kbs = kbs & separator & Json("KB" & Replace(UCase(CStr(kb)),"KB","")) : separator = ","
     Next
-    WuUpdateJson = "{""update_id"":" & Json(update.Identity.UpdateID) & ",""revision"":" & update.Identity.RevisionNumber & ",""title"":" & Json(update.Title) & ",""kbs"":" & kbs & "],""last_deployment_change_time"":" & Json(WuIso(update.LastDeploymentChangeTime) & "Z") & ",""decision"":" & Json(Split(decision,":")(0)) & ",""reason"":" & Json(Split(decision,":")(1)) & ",""is_hidden"":" & WuBool(update.IsHidden) & ",""eula_accepted"":" & WuBool(update.EulaAccepted) & ",""installation_impact"":" & update.InstallationBehavior.Impact & "}"
+    WuUpdateJson = "{""update_id"":" & Json(update.Identity.UpdateID) & ",""revision"":" & update.Identity.RevisionNumber & ",""title"":" & Json(update.Title) & ",""kbs"":" & kbs & "],""last_deployment_change_time"":" & Json(WuIso(update.LastDeploymentChangeTime) & "Z") & ",""decision"":" & Json(Split(decision,":")(0)) & ",""reason"":" & Json(Split(decision,":")(1)) & ",""is_hidden"":" & WuBool(update.IsHidden) & ",""eula_accepted"":" & WuBool(update.EulaAccepted) & ",""can_request_user_input"":" & WuBool(update.InstallationBehavior.CanRequestUserInput) & ",""installation_impact"":" & update.InstallationBehavior.Impact & "}"
+End Function
+
+Function WuInstallerPolicyJson(installer)
+    If VarType(installer.ForceQuiet) <> vbBoolean Or VarType(installer.AllowSourcePrompts) <> vbBoolean Then
+        Err.Raise vbObjectError+214, , "Windows Update installer lacks Boolean unattended-policy evidence"
+    End If
+    If Not installer.ForceQuiet Or installer.AllowSourcePrompts Then
+        Err.Raise vbObjectError+215, , "Windows Update installer did not retain its unattended policy"
+    End If
+    WuInstallerPolicyJson = "{""force_quiet"":true,""allow_source_prompts"":false}"
+End Function
+
+Function WuConfigureInstaller(installer)
+    ' IUpdateInstaller2 supports Server 2003. An update that cannot run quietly
+    ' fails with WU_E_UH_DOESNOTSUPPORTACTION; it must not open interactive UI.
+    installer.ForceQuiet = True
+    installer.AllowSourcePrompts = False
+    WuConfigureInstaller = WuInstallerPolicyJson(installer)
 End Function
 
 Sub WuAwait(job, started, phase)
@@ -175,7 +193,7 @@ End Function
 
 Sub RunWindowsUpdatePass()
     Dim pass, started, session, searcher, callback, progress, job, result, updates, update, decision
-    Dim offers, separator, review, fields, downloads, installer, before, installed, reboot, info, selected, exclusive
+    Dim offers, separator, review, fields, downloads, installer, installerPolicy, before, installed, reboot, info, selected, exclusive
     pass = CLng(Value(state,"state.wu_pass","0"))+1
     If pass > CLng(config("build.wu_max_passes")) Then Err.Raise vbObjectError+201, , "Windows Update pass limit exceeded"
     started = Now
@@ -186,6 +204,8 @@ Sub RunWindowsUpdatePass()
     SaveState "windows-update-running"
     Set session = CreateObject("Microsoft.Update.Session")
     session.ClientApplicationID = "Moxpack NT5 public update audit"
+    Set installer = session.CreateUpdateInstaller
+    installerPolicy = WuConfigureInstaller(installer)
     Set searcher = session.CreateUpdateSearcher
     searcher.Online = True
     Set callback = New MoxpackWuCallback
@@ -193,7 +213,7 @@ Sub RunWindowsUpdatePass()
     Set job = searcher.BeginSearch("IsInstalled=0 and Type='Software'",callback,Empty)
     WuAwait job,started,"search"
     Set result = searcher.EndSearch(job)
-    fields = ",""pass"":" & pass & ",""source"":{""online"":true,""server_selection"":" & searcher.ServerSelection & ",""service_id"":" & Json(searcher.ServiceID) & ",""wu_server"":" & Json(Reg("HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\WUServer","")) & "},""search_result"":" & result.ResultCode
+    fields = ",""pass"":" & pass & ",""source"":{""online"":true,""server_selection"":" & searcher.ServerSelection & ",""service_id"":" & Json(searcher.ServiceID) & ",""wu_server"":" & Json(Reg("HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\WUServer","")) & "},""search_result"":" & result.ResultCode & ",""installer_policy"":" & installerPolicy
     Receipt "windows-update-pass-" & pass, fields & ",""phase"":""search"",""passed"":false,""complete"":false"
     If result.ResultCode <> 2 Then Err.Raise vbObjectError+202, , "Windows Update search did not completely succeed"
     If result.Updates.Count > 1000 Then Err.Raise vbObjectError+203, , "Windows Update offer count exceeded its evidence bound"
@@ -205,7 +225,6 @@ Sub RunWindowsUpdatePass()
         If Left(decision,7) = "review:" Then review = True
         If Left(decision,8) = "include:" Then
             If update.IsHidden Then review = True
-            If update.InstallationBehavior.CanRequestUserInput Then review = True
             If updates.Count > 0 Then selected = selected & ","
             selected = selected & Json(update.Identity.UpdateID)
             updates.Add update
@@ -232,7 +251,7 @@ Sub RunWindowsUpdatePass()
         fields = fields & ",""exclusive_update_id"":" & Json(exclusive.Identity.UpdateID)
     End If
     Receipt "windows-update-pass-" & pass, fields & ",""phase"":""classified"",""passed"":false,""complete"":false,""requires_review"":" & WuBool(review)
-    If review Then Err.Raise vbObjectError+204, , "An offered update requires explicit public applicability or unattended-install review"
+    If review Then Err.Raise vbObjectError+204, , "An offered update requires public applicability or hidden-update review"
     Set info = CreateObject("Microsoft.Update.SystemInfo")
     If updates.Count = 0 Then
         If info.RebootRequired Or PendingFileRename() Or CLng(Reg("HKLM\SOFTWARE\Microsoft\Updates\UpdateExeVolatile",0)) <> 0 Then
@@ -264,7 +283,6 @@ Sub RunWindowsUpdatePass()
     For Each update In updates
         If Not update.IsDownloaded Then Err.Raise vbObjectError+205, , "An update payload was not downloaded"
     Next
-    Set installer = session.CreateUpdateInstaller
     If installer.IsBusy Then Err.Raise vbObjectError+206, , "Another update installation is busy"
     If installer.RebootRequiredBeforeInstallation Then
         Receipt "windows-update-pass-" & pass, fields & ",""passed"":true,""complete"":false,""reboot_required"":true,""install_results"":[],""history"":[]"
@@ -273,7 +291,7 @@ Sub RunWindowsUpdatePass()
     before = searcher.GetTotalHistoryCount
     state("state.wu_phase") = "install" : SaveState "windows-update-running"
     installer.Updates = updates
-    installer.AllowSourcePrompts = False
+    If WuInstallerPolicyJson(installer) <> installerPolicy Then Err.Raise vbObjectError+216, , "Windows Update unattended policy changed before installation"
     Set job = installer.BeginInstall(progress,callback,Empty)
     WuAwait job,started,"install"
     Set installed = installer.EndInstall(job)

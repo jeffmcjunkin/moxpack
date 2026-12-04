@@ -277,6 +277,10 @@ def validate_wu(receipt, inventory, plan, content_hash, *, require_clean=False):
     require(receipt.get('passed') is True and receipt.get('search_result') == 2 and
             type(receipt.get('pass')) is int and 1 <= receipt['pass'] <= plan['wu_max_passes'],
             'NT5 Windows Update did not completely succeed')
+    policy = receipt.get('installer_policy')
+    require(isinstance(policy, dict) and policy.get('force_quiet') is True and
+            policy.get('allow_source_prompts') is False,
+            'NT5 Windows Update lacks verified unattended installer settings')
     source = receipt.get('source', {})
     require(source.get('online') is True and source.get('server_selection') in (0, 1, 2, 3),
             'NT5 Windows Update lacks an online provider scan')
@@ -296,7 +300,8 @@ def validate_wu(receipt, inventory, plan, content_hash, *, require_clean=False):
     offer_ids = set()
     for offer in offers:
         require(isinstance(offer, dict) and isinstance(offer.get('update_id'), str) and
-                type(offer.get('revision')) is int and isinstance(offer.get('kbs'), list),
+                type(offer.get('revision')) is int and isinstance(offer.get('kbs'), list) and
+                type(offer.get('can_request_user_input')) is bool,
                 'Malformed NT5 update offer')
         require(offer['update_id'] not in offer_ids, 'Duplicate NT5 update offers')
         offer_ids.add(offer['update_id'])
