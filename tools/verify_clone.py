@@ -216,7 +216,7 @@ def transient_guest_agent_error(error):
         'qemu guest agent is not running' in message or
         re.search(r'agent error: pid \S+ does not exist', message) or
         re.search(r'vm \d+ is not running', message) or
-        re.search(r"qmp command ['\"]guest-(?:exec(?:-status)?|ping)['\"] failed.*(?:timeout|timed out)", message)
+        re.search(r"(?:qmp|qga) command ['\"]guest-(?:exec(?:-status)?|ping)['\"] failed.*(?:timeout|timed out)", message)
     )
 
 

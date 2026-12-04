@@ -417,12 +417,99 @@ class AuditTests(unittest.TestCase):
 
 class TransportTests(unittest.TestCase):
     def test_mutation_is_never_replayed_after_lost_response(self):
-        for responses in [[RuntimeError('QEMU guest agent is not running')],
-                          [{'pid': 7}, RuntimeError('QEMU guest agent is not running')]]:
-            with patch.object(nt5, 'request', side_effect=responses) as api:
-                with self.assertRaises(RuntimeError):
+        for error in [RuntimeError('QEMU guest agent is not running'), TimeoutError('request timed out')]:
+            with self.subTest(error=error), patch.object(nt5, 'request', side_effect=error) as api:
+                with self.assertRaises(type(error)):
                     nt5.guest_action({}, '/owned', 'patch', time.monotonic()+30)
-                self.assertEqual(sum(call.args[1] == 'POST' for call in api.call_args_list), 1)
+                self.assertEqual([call.args[1] for call in api.call_args_list], ['POST'])
+
+    def test_status_transport_failure_retries_only_the_original_pid(self):
+        failures = [
+            RuntimeError("Proxmox GET /owned/agent/exec-status?pid=1652 failed (500): "
+                         "VM 9253 qga command 'guest-exec-status' failed - got timeout"),
+            RuntimeError("QMP command 'guest-exec-status' failed: timed out"),
+            RuntimeError('QEMU guest agent is not running'),
+            ConnectionResetError('Connection reset by peer'),
+            TimeoutError('request timed out'),
+        ]
+        for action, read_only in [('windows-update', False), ('inventory', True)]:
+            for error in failures:
+                replies = [{'pid': 1652}, error, {'exited': False},
+                           dict(exited=True, exitcode=0, **{'out-data': '{"ok":true}'})]
+                with self.subTest(action=action, error=error), \
+                        patch.object(nt5, 'request', side_effect=replies) as api, patch.object(nt5, 'pause'):
+                    self.assertEqual(nt5.guest_action({}, '/owned', action, time.monotonic()+30,
+                                                     read_only=read_only), {'ok': True})
+                self.assertEqual([(c.args[1], c.args[2]) for c in api.call_args_list],
+                                 [('POST', '/owned/agent/exec')] +
+                                 [('GET', '/owned/agent/exec-status?pid=1652')] * 3)
+
+    def test_missing_result_is_fatal_without_replaying_any_action(self):
+        for message in ['Agent error: PID 1652 does not exist', 'Unknown PID 1652', 'PID 1652 not found']:
+            for prior_timeout in [False, True]:
+                for action, read_only in [('windows-update', False), ('inventory', True)]:
+                    replies = [{'pid': 1652}]
+                    if prior_timeout:
+                        replies.append(TimeoutError('lost status response'))
+                    replies.append(RuntimeError(message))
+                    with self.subTest(message=message, prior_timeout=prior_timeout, action=action), \
+                            patch.object(nt5, 'request', side_effect=replies) as api, patch.object(nt5, 'pause'):
+                        with self.assertRaisesRegex(nt5.GuestAuditError, 'result is unavailable') as caught:
+                            nt5.guest_action({}, '/owned', action, time.monotonic()+30, read_only=read_only)
+                    self.assertIn('1652', str(caught.exception))
+                    self.assertEqual(str(caught.exception.__cause__), message)
+                    self.assertFalse(nt5.transient_guest_agent_error(caught.exception))
+                    self.assertEqual(sum(c.args[1] == 'POST' for c in api.call_args_list), 1)
+                    self.assertEqual(api.call_count, len(replies))
+
+    def test_status_authorization_and_unrecognized_failures_are_not_retried(self):
+        for error in [RuntimeError("Proxmox GET /owned failed (403): qga command 'guest-exec-status' failed - got timeout"),
+                      RuntimeError('Proxmox GET /owned failed (500): unexpected server failure')]:
+            with self.subTest(error=error), patch.object(nt5, 'request', side_effect=[{'pid': 7}, error]) as api, \
+                    patch.object(nt5, 'pause') as pause:
+                with self.assertRaises(RuntimeError):
+                    nt5.guest_action({}, '/owned', 'windows-update', time.monotonic()+30)
+            self.assertEqual([c.args[1] for c in api.call_args_list], ['POST', 'GET'])
+            pause.assert_not_called()
+
+    def test_status_retries_preserve_the_original_deadline(self):
+        now = [0.0]
+        def request(config, method, path, body=None):
+            if method == 'POST':
+                return {'pid': 7}
+            raise TimeoutError('status transport timeout')
+        def sleep(seconds):
+            now[0] += seconds
+        with patch.object(nt5, 'request', side_effect=request) as api, \
+                patch.object(nt5.time, 'monotonic', side_effect=lambda: now[0]), \
+                patch.object(nt5.time, 'sleep', side_effect=sleep):
+            with self.assertRaisesRegex(TimeoutError, 'timed out; a mutation will not be replayed'):
+                nt5.guest_action({}, '/owned', 'windows-update', 12)
+        self.assertEqual(now[0], 12)
+        self.assertEqual([c.args[1] for c in api.call_args_list], ['POST', 'GET', 'GET', 'GET'])
+
+    def test_response_arriving_after_deadline_cannot_pass(self):
+        for delayed_method in ['POST', 'GET']:
+            now = [0.0]
+            def request(config, method, path, body=None):
+                if method == delayed_method:
+                    now[0] = 13
+                return {'pid': 7} if method == 'POST' else dict(exited=True, exitcode=0, **{'out-data': '{"ok":true}'})
+            with self.subTest(delayed_method=delayed_method), patch.object(nt5, 'request', side_effect=request) as api, \
+                    patch.object(nt5.time, 'monotonic', side_effect=lambda: now[0]):
+                expected_error = TimeoutError if delayed_method == 'POST' else nt5.GuestAuditError
+                with self.assertRaises(expected_error) as caught:
+                    nt5.guest_action({}, '/owned', 'windows-update', 12)
+                if delayed_method == 'GET':
+                    self.assertIn('after its deadline', str(caught.exception))
+                    self.assertFalse(nt5.transient_guest_agent_error(caught.exception))
+                    execution = caught.exception.execution
+                    self.assertTrue(execution['exited'])
+                    self.assertEqual(execution['exitcode'], 0)
+                    self.assertEqual(execution['out-data'], '{"ok":true}')
+                    self.assertEqual(execution['out-data-sha256'], nt5.digest(b'{"ok":true}'))
+            self.assertEqual([c.args[1] for c in api.call_args_list],
+                             ['POST'] if delayed_method == 'POST' else ['POST', 'GET'])
 
     def test_mutation_requires_real_pid_and_complete_result(self):
         for pid in [None, False, 0, -1, '7']:
@@ -433,9 +520,13 @@ class TransportTests(unittest.TestCase):
         for report in [dict(exited=True, exitcode=1), dict(exited=True, exitcode=0, signal=9),
                        dict(exited=True, exitcode=0, **{'out-truncated': True}),
                        dict(exited=True, exitcode=0, **{'out-data': 'not json'})]:
-            with patch.object(nt5, 'request', side_effect=[{'pid': 7}, report]):
-                with self.assertRaises(nt5.GuestAuditError):
-                    nt5.guest_action({}, '/owned', 'patch', time.monotonic()+30)
+            for prior_timeout in [False, True]:
+                replies = [{'pid': 7}] + ([TimeoutError('lost status response')] if prior_timeout else []) + [report]
+                with self.subTest(report=report, prior_timeout=prior_timeout), \
+                        patch.object(nt5, 'request', side_effect=replies) as api, patch.object(nt5, 'pause'):
+                    with self.assertRaises(nt5.GuestAuditError):
+                        nt5.guest_action({}, '/owned', 'patch', time.monotonic()+30)
+                self.assertEqual(sum(c.args[1] == 'POST' for c in api.call_args_list), 1)
 
     def test_fixed_actions_and_private_file_allowlist(self):
         with patch.object(nt5, 'request') as api:

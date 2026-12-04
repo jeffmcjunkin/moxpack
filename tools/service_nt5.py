@@ -218,19 +218,39 @@ def guest_action(config, prefix, action, deadline, *, read_only=False):
     require(action in ACTIONS and read_only == (action in ('inventory', 'status')), 'Unsupported NT5 guest action')
     pid = None
     while time.monotonic() < deadline:
-        try:
-            if pid is None:
+        if pid is None:
+            try:
                 value = request(config, 'POST', prefix + '/agent/exec',
                                 {'command': [r'C:\WINDOWS\System32\cscript.exe', '//B', '//NoLogo', ROOT + r'\Bootstrap.vbs', action]})
-                pid = value.get('pid') if isinstance(value, dict) else None
-                require(type(pid) is int and pid > 0, 'QGA execution outcome is ambiguous; do not replay it')
+            except (RuntimeError, OSError) as error:
+                if not read_only or not transient_guest_agent_error(error):
+                    raise
+                pause(deadline)
+                continue
+            pid = value.get('pid') if isinstance(value, dict) else None
+            require(type(pid) is int and pid > 0, 'QGA execution outcome is ambiguous; do not replay it')
+        if time.monotonic() >= deadline:
+            break
+        try:
             report = request(config, 'GET', prefix + '/agent/exec-status?pid=' + str(pid))
         except (RuntimeError, OSError) as error:
-            if not read_only or not transient_guest_agent_error(error):
+            # A completed guest-exec-status read consumes its result. A lost
+            # response followed by a missing PID cannot prove success, even
+            # for a read-only action. Never restart a submitted mutation.
+            missing_pid = re.search(r'\bpid\b.*(?:does not exist|not found)|\b(?:unknown|invalid)\s+pid\b',
+                                    str(error), re.I)
+            if missing_pid:
+                raise GuestAuditError('NT5 guest execution result is unavailable for QGA process ' + str(pid) +
+                                      '; the action will not be replayed', {}) from error
+            if not transient_guest_agent_error(error):
                 raise
-            pid = None
             pause(deadline)
             continue
+        if time.monotonic() >= deadline:
+            # The GET may already have reaped a completed process. Keep the
+            # returned evidence, but never accept it outside the original bound.
+            raise GuestAuditError('NT5 guest execution result arrived after its deadline; the action will not be replayed',
+                                  report if isinstance(report, dict) else {})
         if report.get('exited'):
             if report.get('exitcode') != 0 or report.get('signal') or report.get('out-truncated') or report.get('err-truncated'):
                 raise GuestAuditError('NT5 guest action failed or returned incomplete evidence', report)

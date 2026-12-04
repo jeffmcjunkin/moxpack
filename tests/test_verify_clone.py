@@ -732,6 +732,7 @@ class CloneVerificationTests(unittest.TestCase):
             RuntimeError('Proxmox GET /agent/exec-status failed (500): QEMU guest agent is not running'),
             RuntimeError('Proxmox GET /agent/exec-status failed (500): Agent error: PID lld does not exist'),
             RuntimeError('Proxmox GET /agent/exec-status failed (500): Agent error: PID 123 does not exist'),
+            RuntimeError("Proxmox GET /agent/exec-status failed (500): VM 9253 qga command 'guest-exec-status' failed - got timeout"),
             ConnectionResetError('Connection reset by peer'),
             urllib.error.URLError(ConnectionResetError('Connection reset by peer')),
         ]
@@ -760,6 +761,7 @@ class CloneVerificationTests(unittest.TestCase):
 
     def test_auth_other_api_errors_and_missing_token_are_not_retried(self):
         failures = [RuntimeError('Proxmox GET /agent/exec-status failed (403): permission denied'),
+                    RuntimeError("Proxmox GET /agent/exec-status failed (403): qga command 'guest-exec-status' failed - got timeout"),
                     RuntimeError('Proxmox GET /agent/exec-status failed (500): unexpected server failure'),
                     FileNotFoundError('Missing API token file')]
         forbidden = RuntimeError('QEMU guest agent is not running')
