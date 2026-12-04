@@ -252,16 +252,28 @@ remain mandatory, since a provider failure can occur despite exit code zero.
 
 ## Existing ISO override
 
-The main builder can use an existing local or Proxmox ISO instead of downloading
-UUPs. To record a local ISO checksum separately:
+An existing ISO must be staged as a Proxmox ISO volume before the main builder
+can use it. To record a local ISO checksum separately:
 
 ```sh
 python3 tools/uup_media.py existing --iso /path/to/windows11.iso --output .state/uup/existing.manifest.json
 ```
 
-This command makes no claim about the supplied ISO's edition, origin, or build;
-those must still pass installation-time checks. It does not label an arbitrary
-ISO as the latest UUP release.
+This command writes only a checksum artifact. It does not stage the ISO, update
+the build configuration, create a post-install bundle, or establish its edition,
+origin, or build. Stage the local ISO with the [media helper](media-staging.md):
+
+```sh
+python3 tools/stage_iso.py --profile windows11-insider \
+  --source /path/to/windows11.iso --ssh-target root@pve.example.com
+```
+
+The Insider profile still requires a matching `post_install_bundle` and the
+inbox-app bundle described above. For media that already contains those apps,
+set `media.windows11-insider.inbox_apps_embedded=true` explicitly. Without
+`inbox-apps.json`, this opt-in omits the app-specific version audit. Retain that
+manifest when app verification is required. The checksum-only `existing` command supplies
+neither bundle and does not identify an arbitrary ISO as the latest UUP release.
 
 macOS conversion is also supported by the upstream converter when its documented
 Homebrew dependencies are installed. Linux is the simplest reproducible runner;

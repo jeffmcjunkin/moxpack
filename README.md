@@ -45,26 +45,47 @@ upload, in addition to the media/cache. Budget this separately for concurrent
 builds; the default `build all` runs profiles sequentially. UUP conversion has
 its own [working-space requirements](docs/uup-media.md).
 
-For a new cluster, the optional [Proxmox setup helper](docs/proxmox-setup.md)
-creates the scoped build account, token, pool and private configuration over SSH.
-
 ```sh
 git clone https://github.com/jeffmcjunkin/moxpack.git
 cd moxpack
-./moxpack.sh configure
-# Edit .state/config.json for your Proxmox node, storage, network, and ISO media.
-export PROXMOX_API_TOKEN='your-token-secret'
-./moxpack.sh init
-./moxpack.sh build all
 ```
+
+Choose one access setup route. The [Proxmox setup helper](docs/proxmox-setup.md)
+creates a scoped build account, token, pool and private configuration over SSH.
+After using that helper, use its configuration and saved token directly.
+
+If you already have a suitable build account and token, create the configuration
+with this alternative route:
+
+```sh
+./moxpack.sh configure
+# Edit .state/config.json for your Proxmox node, storage, and network.
+export PROXMOX_API_TOKEN='your-token-secret'
+```
+
+After either route, [stage the media](docs/media-staging.md) and configure the
+required media bundles for the profiles you intend to build. Then run:
+
+```sh
+./moxpack.sh init
+./moxpack.sh build server2012r2 server2016 server2019 \
+  server2022 server2025 windows11-insider
+```
+
+This example selects the six validated profiles. `build all` selects every
+profile, including Server 2008 R2 and Server 2003 R2, and requires their
+[legacy media and key configuration](docs/legacy-windows.md) as well. Those two
+profiles are still undergoing VM validation.
 
 Build one profile with `./moxpack.sh build server2025`, list profiles with
 `./moxpack.sh profiles`, and inspect deployed templates with `./moxpack.sh status`.
-The build runner must be able to reach guest TCP 5986. Guests need DHCP, DNS, and
-outbound access to Microsoft Update during provisioning.
+The WinRM profiles require access from the build runner to guest TCP 5986;
+Server 2003 R2 uses the Proxmox guest agent. Guests need DHCP, DNS, and outbound
+access to their configured update service during provisioning.
 
-The `media` entries in `.state/config.json` identify existing Proxmox ISO volume
-IDs and SHA-256 hashes. Supply the exact WIM image name with `image_name` when
+For Server 2008 R2 and later and Windows 11, the `media` entries in
+`.state/config.json` identify existing Proxmox ISO volume IDs and SHA-256 hashes.
+Supply the exact WIM image name with `image_name` when
 using media whose edition names differ from the defaults. Media, licenses,
 credentials, generated seed ISOs, and logs are never committed to this repository.
 The [media staging helper](docs/media-staging.md) uploads licensed ISOs, downloads

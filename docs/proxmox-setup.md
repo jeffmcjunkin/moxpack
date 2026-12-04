@@ -57,6 +57,22 @@ Run these administrative commands on a Proxmox node only for the dedicated build
 
 The generated configuration retains the media entries from `config.example.json`. Fill in the actual ISO volume IDs and SHA-256 hashes before building. No installation media or Windows licensing entitlement is supplied by this helper.
 
+This helper has already created the configuration and saved the token; continue
+with media staging and building. `./moxpack.sh configure` is the alternative for
+an existing account/token and will refuse to overwrite this generated config.
+The saved token file supplies authentication without a token environment export.
+
+When using a custom setup directory, pass its configuration to each subsequent
+helper. For example, after `--state-dir /private/moxpack`:
+
+```sh
+python3 tools/stage_iso.py --config /private/moxpack/config.json \
+  --profile server2025 --source /path/to/licensed-server2025.iso \
+  --ssh-target root@pve.example.com
+./moxpack.sh --config /private/moxpack/config.json init
+./moxpack.sh --config /private/moxpack/config.json build server2025
+```
+
 Existing users, pools, configuration files and token files cause setup to stop before mutations. It never silently adopts an account or replaces a token. Choose distinct `--user`, `--pool`, `--token-id` and `--state-dir` values for another independent installation.
 
 If a command fails after setup has begun, inspect the private receipt and the new dedicated account/pool. Already-created resources are deliberately left intact, and any saved token remains in its private file. Revoke the newly created token and remove only the newly created account/pool if you choose to restart setup. Do not remove a pool that has since acquired VMs.
