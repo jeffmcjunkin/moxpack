@@ -2,6 +2,7 @@
 import base64
 import contextlib
 import copy
+import hashlib
 import importlib.util
 import io
 import json
@@ -621,6 +622,55 @@ class CloneVerificationTests(unittest.TestCase):
             with self.subTest(report=report), patch.object(clone, 'request', side_effect=[{'pid': 1}, report]):
                 with self.assertRaises(RuntimeError):
                     clone.guest_snapshot({}, '/nodes/pve/qemu/100', clone.time.monotonic() + 10)
+
+    def test_failed_guest_execution_is_fatal_and_retains_private_diagnostics(self):
+        report = {'exited': 1, 'exitcode': 1, 'signal': 0, 'out-data': 'partial audit',
+                  'err-data': 'Private diagnostic: WinRM provider is unavailable',
+                  'out-truncated': False, 'err-truncated': True}
+        class FailedGuestAPI(FakeAPI):
+            def __call__(self, config, method, path, body=None):
+                if '/agent/exec-status?' in path:
+                    self.calls.append((method, path, copy.deepcopy(body)))
+                    return dict(report)
+                return super().__call__(config, method, path, body)
+        remote = FailedGuestAPI()
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'audit.json'
+            with self.assertRaisesRegex(clone.GuestAuditError, 'exit code 1') as raised:
+                self.run_verify(remote, output)
+            receipt = json.loads(output.read_text())
+            self.assertFalse(receipt['passed'])
+            self.assertTrue(receipt['clone_removed'])
+            self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+            evidence = receipt['guest_execution_error']
+            for key, value in report.items():
+                self.assertEqual(evidence[key], value)
+            self.assertFalse(evidence['err-data-capture-truncated'])
+            self.assertNotIn('Private diagnostic', str(raised.exception))
+        self.assertEqual(remote.executions, 1)
+
+    def test_failed_guest_diagnostics_bound_bytes_and_preserve_full_hash(self):
+        raw = ('\u20ac' * clone.GUEST_DIAGNOSTIC_BYTES).encode('utf-8')
+        report = {'exited': 1, 'exitcode': 1, 'err-data': raw.decode('utf-8')}
+        with patch.object(clone, 'request', side_effect=[{'pid': 1}, report]) as request:
+            with self.assertRaises(clone.GuestAuditError) as raised:
+                clone.guest_snapshot({}, '/nodes/pve/qemu/100', clone.time.monotonic() + 10)
+        evidence = raised.exception.execution
+        self.assertLessEqual(len(evidence['err-data'].encode('utf-8')), clone.GUEST_DIAGNOSTIC_BYTES)
+        self.assertEqual(evidence['err-data-bytes'], len(raw))
+        self.assertEqual(evidence['err-data-sha256'], hashlib.sha256(raw).hexdigest())
+        self.assertTrue(evidence['err-data-capture-truncated'])
+        self.assertNotIn('out-data', evidence)
+        self.assertEqual(request.call_count, 2)
+
+    def test_guest_signal_is_fatal_even_with_zero_exit_code(self):
+        report = {'exited': 1, 'exitcode': 0, 'signal': 9, 'out-data': '{}'}
+        with patch.object(clone, 'request', side_effect=[{'pid': 1}, report]) as request:
+            with self.assertRaisesRegex(clone.GuestAuditError, 'terminated with signal 9') as raised:
+                clone.guest_snapshot({}, '/nodes/pve/qemu/100', clone.time.monotonic() + 10)
+        self.assertEqual(raised.exception.execution['signal'], 9)
+        self.assertEqual(raised.exception.execution['exitcode'], 0)
+        self.assertEqual(request.call_count, 2)
 
     def test_relative_token_path_uses_config_directory(self):
         with tempfile.TemporaryDirectory() as tmp:

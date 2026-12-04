@@ -3,6 +3,7 @@
 import argparse
 import base64
 import errno
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -15,6 +16,25 @@ from build import api_request as request, private_json, reserved_vmids, STATE
 
 SUPPORTED_PROFILES = {'server2012r2', 'server2016', 'server2019', 'server2022',
                       'server2025', 'windows11-insider'}
+GUEST_DIAGNOSTIC_BYTES = 65536
+
+
+class GuestAuditError(RuntimeError):
+    """Keep failed QGA evidence private without putting guest output in logs."""
+
+    def __init__(self, message, report):
+        super().__init__(message)
+        self.execution = {key: report[key] for key in
+                          ('exited', 'exitcode', 'signal', 'out-truncated', 'err-truncated')
+                          if key in report and isinstance(report[key], (int, bool))}
+        for key in ('out-data', 'err-data'):
+            value = report.get(key)
+            if isinstance(value, str):
+                raw = value.encode('utf-8', errors='replace')
+                self.execution[key] = raw[:GUEST_DIAGNOSTIC_BYTES].decode('utf-8', errors='ignore')
+                self.execution[key + '-bytes'] = len(raw)
+                self.execution[key + '-sha256'] = hashlib.sha256(raw).hexdigest()
+                self.execution[key + '-capture-truncated'] = len(raw) > GUEST_DIAGNOSTIC_BYTES
 
 
 # QGA runs this as SYSTEM, so inspect the logon desktop's keyboard rather than
@@ -72,16 +92,24 @@ if ($imageState -eq 'IMAGE_STATE_COMPLETE' -and -not $setup.SystemSetupInProgres
     $result.build_management = $null
     $thumbprint = [string]$seal.build_management.certificate_thumbprint
     if ($thumbprint -match '^[A-Fa-f0-9]{40}$') {
-        $bindings = @(Get-ChildItem 'WSMan:\Localhost\Listener' | Where-Object {
-            $_.Keys -contains 'Transport=HTTPS' -and
-            [string](Get-Item -Path ($_.PSPath + '\CertificateThumbprint')).Value -eq $thumbprint
+        # A generalized Windows client can leave WinRM stopped. The WSMan
+        # drive then loses its Listener/Auth paths; query local configuration
+        # resources directly without starting the service or changing policy.
+        $listeners = @(Get-WSManInstance -ResourceURI winrm/config/Listener -Enumerate -ErrorAction Stop)
+        $bindings = @($listeners | Where-Object {
+            [string]$_.Transport -eq 'HTTPS' -and
+            [string]$_.CertificateThumbprint -eq $thumbprint
         })
+        $authentication = @(Get-WSManInstance -ResourceURI winrm/config/service/auth -ErrorAction Stop)
+        if ($authentication.Count -ne 1) { throw 'Expected exactly one local WinRM authentication configuration' }
+        $basicAuthentication = [bool]::Parse([string]$authentication[0].Basic)
         $result.build_management = @{
             certificate_thumbprint = $thumbprint
             certificate_present = (Test-Path -LiteralPath ('Cert:\LocalMachine\My\' + $thumbprint))
             https_listener_present = ($bindings.Count -ne 0)
+            listener_count = $listeners.Count
             firewall_rule_present = (@(Get-NetFirewallRule -Name 'Moxpack-WinRM-HTTPS' -ErrorAction SilentlyContinue).Count -ne 0)
-            basic_authentication = [bool]::Parse([string](Get-Item 'WSMan:\Localhost\Service\Auth\Basic').Value)
+            basic_authentication = $basicAuthentication
         }
     }
     $result.secret_files_present = @(@(
@@ -177,16 +205,18 @@ def guest_snapshot(config, prefix, deadline):
             time.sleep(min(5, max(0, deadline - time.monotonic())))
             continue
         if report.get('exited'):
+            if report.get('signal'):
+                raise GuestAuditError('Clone audit command terminated with signal ' + str(report['signal']), report)
             if report.get('exitcode') != 0:
-                raise RuntimeError('Clone audit command failed with exit code ' + str(report.get('exitcode')))
+                raise GuestAuditError('Clone audit command failed with exit code ' + str(report.get('exitcode')), report)
             if report.get('out-truncated') or report.get('err-truncated'):
-                raise RuntimeError('Guest agent truncated the clone audit output')
+                raise GuestAuditError('Guest agent truncated the clone audit output', report)
             try:
                 guest = json.loads(report.get('out-data', '').lstrip('\ufeff'))
             except (AttributeError, TypeError, ValueError):
-                raise RuntimeError('Guest agent returned an invalid clone audit') from None
+                raise GuestAuditError('Guest agent returned an invalid clone audit', report) from None
             if not isinstance(guest, dict):
-                raise RuntimeError('Guest agent returned an invalid clone audit')
+                raise GuestAuditError('Guest agent returned an invalid clone audit', report)
             return guest
         time.sleep(min(2, max(0, deadline - time.monotonic())))
     raise TimeoutError('Clone audit command did not finish before the verification deadline') from last_transient
@@ -411,6 +441,8 @@ def verify(config, template, output, timeout=2700):
         raise TimeoutError('Cloned Windows did not finish specialize/OOBE and first-boot cleanup')
     except Exception as exc:
         result['error'] = str(exc)
+        if isinstance(exc, GuestAuditError):
+            result['guest_execution_error'] = exc.execution
         raise
     finally:
         cleanup_error = None
