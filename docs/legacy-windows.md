@@ -1,7 +1,8 @@
 # Legacy Windows builds
 
-Server 2008 R2 integration is undergoing VM validation. Server 2003 R2's NT5
-installer path is under development. Neither path needs a kernel debugger.
+The Server 2008 R2 SP1 Standard profile has passed unattended installation,
+public updating, sealing, and fresh-clone verification. Server 2003 R2's NT5
+installer path is still undergoing VM validation. Neither path needs a kernel debugger.
 
 ## Original media and public updates
 
