@@ -95,7 +95,8 @@ def answers(manifest, key, password, final=False):
         'AutoLogon': 'No' if final else 'Yes'}
     if not final:
         sections['GuiUnattended']['AutoLogonCount'] = 1
-    sections['UserData'] = {'ProductKey': quote(key), 'FullName': quote('Administrator'),
+    # Setup rejects the built-in Administrator and Guest names for registration.
+    sections['UserData'] = {'ProductKey': quote(key), 'FullName': quote('Moxpack'),
         'OrgName': quote('Moxpack'), 'ComputerName': '*' if final else manifest['computer_name']}
     sections['RegionalSettings'] = {'LanguageGroup': 1, 'SystemLocale': '00000409',
         'UserLocale': '00000409', 'InputLocale': '0409:00000409'}

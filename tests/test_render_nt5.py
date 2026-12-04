@@ -1,4 +1,5 @@
 """Validate the private NT5 overlay from complete pinned media inventories."""
+import configparser
 import copy
 import hashlib
 import importlib.util
@@ -80,6 +81,19 @@ class Nt5RendererTests(unittest.TestCase):
         self.assertNotIn(self.key,(out/'provenance.json').read_text())
         self.assertNotIn(self.password,(payload/'bootstrap.ini').read_text())
         self.assertEqual((payload/'R2/CMPNENTS/R2/SETUP2.EXE').read_bytes(),b'fixture R2')
+
+    def test_setup_and_minisetup_use_a_nonreserved_registration_name(self):
+        self.prepare()
+        for relative in ('overlay/AMD64/WINNT.SIF',
+                         'overlay/$OEM$/$1/Moxpack/private/Sysprep.inf'):
+            with self.subTest(answer_file=relative):
+                answer = configparser.ConfigParser(interpolation=None)
+                answer.read(self.base/'out'/relative)
+                name = answer['UserData']['FullName'].strip('"')
+                self.assertTrue(name)
+                self.assertNotIn(name.casefold(), {'administrator', 'guest'})
+                self.assertEqual(name, 'Moxpack')
+                self.assertEqual(answer['Unattended']['UnattendMode'], 'FullUnattended')
 
     def test_same_inputs_produce_identical_bytes(self):
         self.prepare(name='a'); self.prepare(name='b')
