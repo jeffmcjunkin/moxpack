@@ -35,7 +35,8 @@ def evidence():
                      receipt_text=seal_bytes.decode(),receipt_sha256=nt5.digest(seal_bytes)))])
     source=dict(audit=audit,audit_bytes=audit_bytes,audit_sha256=nt5.digest(audit_bytes),
                 inventory=original,inventory_bytes=original_bytes,wu=wu,wu_bytes=wu_bytes,
-                seal=seal,seal_bytes=seal_bytes,journal=journal)
+                seal=seal,seal_bytes=seal_bytes,journal=journal,
+                journal_sha256=nt5.digest(json.dumps(journal).encode()))
     guest=copy.deepcopy(original)
     guest.update(stage='first-boot-complete',machine_sid=NEW_SID,boot_time=NEW_BOOT)
     guest['cleanup'].update(answer_files=[],resume_task_present=False)
@@ -47,6 +48,19 @@ def evidence():
                 stage='first-boot-complete',boot_time=NEW_BOOT,system_setup=0,mini_setup=0,
                 first_boot_receipt_present=True,operation_lock_present=False)
     return plan,source,guest,first,status
+
+
+def write_source(root, source):
+    root.mkdir(parents=True, exist_ok=True)
+    for name, key in [('audit.json', 'audit_bytes'), ('audit-inventory.json', 'inventory_bytes'),
+                      ('audit-windows-update.json', 'wu_bytes')]:
+        (root / name).write_bytes(source[key])
+    # Keep formatting in the journal digest: it binds the original file bytes.
+    (root / 'service-nt5.json').write_text(json.dumps(source['journal'], indent=2) + '\n')
+    before = copy.deepcopy(source['audit'])
+    before['os']['boot_time'] = '20261202180000.000000-480'
+    (root / 'audit-before-final-reboot.json').write_text(json.dumps(before))
+    return {path.name: path.read_bytes() for path in root.iterdir()}
 
 
 class ValidationTests(unittest.TestCase):
@@ -111,6 +125,7 @@ class ValidationTests(unittest.TestCase):
             (root/'audit-before-final-reboot.json').write_text(json.dumps(before))
             checked=clone.source_evidence(root,self.plan,9213,'test-node')
             self.assertEqual(checked['audit_sha256'],s['audit_sha256'])
+            self.assertEqual(checked['journal_sha256'],nt5.digest((root/'service-nt5.json').read_bytes()))
             before['os']['boot_time']=BOOT
             (root/'audit-before-final-reboot.json').write_text(json.dumps(before))
             with self.assertRaisesRegex(ValueError,'normal reboot'):clone.source_evidence(root,self.plan,9213,'test-node')
@@ -122,6 +137,7 @@ class WorkflowTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
         self.output=Path(self.temp.name)/'clone-audit.json'
+        self.template=9213;self.node='test-node'
         self.plan,self.source,self.guest,self.first,self.status=evidence()
         self.exists=False;self.running=False;self.name=None;self.description=None;self.calls=[]
         self.mutate_identity=False;self.fail_delete=False;self.source_changed=False
@@ -134,10 +150,11 @@ class WorkflowTests(unittest.TestCase):
     def api(self,config,method,path,data=None):
         self.calls.append((method,path,data))
         if method=='GET' and path=='/cluster/resources?type=vm':return [{'vmid':9215}] if self.exists else []
-        if method=='GET' and path.endswith('/9213/config'):
+        self.assertTrue(path.startswith('/nodes/'+self.node+'/qemu/'), path)
+        if method=='GET' and path.endswith('/'+str(self.template)+'/config'):
             return dict(self.master,description='changed') if self.source_changed and self.exists else self.master
-        if method=='GET' and path.endswith('/9213/status/current'):return {'status':'stopped'}
-        if method=='POST' and path.endswith('/9213/clone'):
+        if method=='GET' and path.endswith('/'+str(self.template)+'/status/current'):return {'status':'stopped'}
+        if method=='POST' and path.endswith('/'+str(self.template)+'/clone'):
             self.exists=True;self.name=data['name'];self.description=data['description'];return 'clone-task'
         if method=='GET' and path.endswith('/9215/config'):
             result=dict(self.hardware,name=self.name,description=self.description,ide0='local:vm-9215-disk-0')
@@ -161,13 +178,16 @@ class WorkflowTests(unittest.TestCase):
         if action=='inventory':return self.guest
         raise AssertionError('Unexpected mutation '+action)
 
-    def run_verify(self,action=None):
-        with patch.object(clone,'load_plan',return_value=self.plan),patch.object(clone,'source_evidence',return_value=self.source),\
+    def run_verify(self,action=None,actual_source=False,**kwargs):
+        source_options = {'wraps': clone.source_evidence} if actual_source else {'return_value': self.source}
+        with patch.object(clone,'load_plan',return_value=self.plan) as plan_loader,\
+             patch.object(clone,'source_evidence',**source_options) as source_reader,\
              patch.object(clone,'reserved_vmids',return_value=({},9215)),patch.object(clone,'request',side_effect=self.api),\
              patch.object(clone,'require_identity',side_effect=self.owned),patch.object(clone,'wait_task'),\
              patch.object(clone,'guest_action',side_effect=action or self.action),\
              patch.object(clone,'read_guest_file',side_effect=lambda c,p,n:self.files[n]):
-            return clone.verify({'proxmox_node':'test-node'},9213,self.output)
+            self.plan_loader,self.source_reader=plan_loader,source_reader
+            return clone.verify({'proxmox_node':self.node},self.template,self.output,**kwargs)
 
     def test_success_removes_owned_clone_and_never_mutates_master(self):
         result=self.run_verify()
@@ -176,6 +196,97 @@ class WorkflowTests(unittest.TestCase):
         master_mutations=[(method,path) for method,path,_ in self.calls if method!='GET' and '/9213/' in path]
         self.assertEqual(master_mutations,[('POST','/nodes/test-node/qemu/9213/clone')])
         self.assertEqual([x[2] for x in self.calls if x[0]=='DELETE'],[None])
+        self.assertEqual(result['origin'], {'node':'test-node','vmid':9213,
+                         'source_run':str(self.output.parent.resolve()),'journal_sha256':self.source['journal_sha256']})
+        self.assertEqual(result['destination'], {'node':'test-node','vmid':9213,'identity':self.master})
+
+    def restored_fixture(self):
+        source_run=Path(self.temp.name)/'retained-original-run'
+        original=write_source(source_run,self.source)
+        self.output=Path(self.temp.name)/'target-results'/'restored-clone.json'
+        self.template=9313;self.node='target-node'
+        self.master.update(name='moxpack-server2003r2-5.2.3790.5583-target-node',
+                           ide0='target-storage:base-9313-disk-0')
+        return source_run,original
+
+    def test_restored_template_uses_unchanged_origin_and_separate_output(self):
+        source_run,original=self.restored_fixture()
+        result=self.run_verify(actual_source=True,source_run=source_run,origin_node='test-node',origin_vmid=9213)
+        self.assertTrue(result['passed']);self.assertTrue(result['clone_removed'])
+        self.source_reader.assert_called_once_with(source_run.resolve(),self.plan,9213,'test-node')
+        self.plan_loader.assert_called_once_with(source_run.resolve()/'nt5/manifest.json',
+            source_run.resolve()/'nt5/rendered/overlay/$OEM$/$1/Moxpack/bootstrap.ini')
+        self.assertEqual(result['origin'],{'node':'test-node','vmid':9213,'source_run':str(source_run.resolve()),
+                         'journal_sha256':nt5.digest(original['service-nt5.json'])})
+        self.assertEqual(result['destination'],{'node':'target-node','vmid':9313,'identity':self.master})
+        self.assertEqual(result['template_vmid'],9313);self.assertEqual(result['node'],'target-node')
+        self.assertEqual({p.name:p.read_bytes() for p in source_run.iterdir()},original)
+        self.assertEqual(Path(result['evidence_directory']).parent,self.output.parent)
+        self.assertEqual(self.output.stat().st_mode & 0o077,0)
+        self.assertEqual(Path(result['evidence_directory']).stat().st_mode & 0o077,0)
+        self.assertEqual([(method,path) for method,path,_ in self.calls if method!='GET' and '/9313/' in path],
+                         [('POST','/nodes/target-node/qemu/9313/clone')])
+
+    def test_restored_template_without_origin_mapping_fails_before_api(self):
+        source_run,original=self.restored_fixture()
+        with self.assertRaisesRegex(ValueError,'source servicing provenance'):
+            self.run_verify(actual_source=True,source_run=source_run)
+        self.assertEqual(self.calls,[]);self.assertFalse(self.output.parent.exists())
+        self.assertEqual({p.name:p.read_bytes() for p in source_run.iterdir()},original)
+
+    def test_separate_source_directory_keeps_default_origin_for_original_template(self):
+        source_run=Path(self.temp.name)/'retained-original-run'
+        original=write_source(source_run,self.source)
+        self.output=Path(self.temp.name)/'checks'/'original-template.json'
+        result=self.run_verify(actual_source=True,source_run=source_run)
+        self.assertTrue(result['passed']);self.assertTrue(result['clone_removed'])
+        self.assertEqual(result['origin']['node'],self.node)
+        self.assertEqual(result['origin']['vmid'],self.template)
+        self.assertEqual({p.name:p.read_bytes() for p in source_run.iterdir()},original)
+
+    def test_wrong_explicit_origin_cannot_relabel_the_original_journal(self):
+        source_run,original=self.restored_fixture()
+        for node,vmid in [('other-node',9213),('test-node',9214),('target-node',9313)]:
+            with self.subTest(node=node,vmid=vmid),self.assertRaisesRegex(ValueError,'source servicing provenance'):
+                self.run_verify(actual_source=True,source_run=source_run,origin_node=node,origin_vmid=vmid)
+        self.assertEqual(self.calls,[]);self.assertFalse(self.output.parent.exists())
+        self.assertEqual({p.name:p.read_bytes() for p in source_run.iterdir()},original)
+
+    def test_origin_parameters_must_be_paired_and_valid_before_source_reads(self):
+        cases=[{'origin_node':'test-node'},{'origin_vmid':9213},
+               {'origin_node':'../node','origin_vmid':9213}, {'origin_node':'','origin_vmid':9213},
+               {'origin_node':'test-node','origin_vmid':True}, {'origin_node':'test-node','origin_vmid':99},
+               {'origin_node':'test-node','origin_vmid':1000000000}]
+        for values in cases:
+            with self.subTest(values=values),self.assertRaises(ValueError):self.run_verify(**values)
+            self.plan_loader.assert_not_called();self.source_reader.assert_not_called()
+        self.assertEqual(self.calls,[])
+
+    def test_restored_clone_must_still_match_original_guest_evidence(self):
+        source_run,original=self.restored_fixture()
+        self.files['windows-update.json']=b'changed receipt'
+        with self.assertRaisesRegex(ValueError,'source evidence changed'):
+            self.run_verify(actual_source=True,source_run=source_run,origin_node='test-node',origin_vmid=9213)
+        result=json.loads(self.output.read_text())
+        self.assertFalse(result['passed']);self.assertTrue(result['clone_removed'])
+        self.assertEqual({p.name:p.read_bytes() for p in source_run.iterdir()},original)
+
+    def test_restored_destination_identity_must_remain_unchanged(self):
+        source_run,_=self.restored_fixture();self.source_changed=True
+        with self.assertRaisesRegex(ValueError,'source template changed'):
+            self.run_verify(actual_source=True,source_run=source_run,origin_node='test-node',origin_vmid=9213)
+        result=json.loads(self.output.read_text())
+        self.assertFalse(result['passed']);self.assertTrue(result['clone_removed'])
+        self.assertNotIn('description',result['destination']['identity'])
+
+    def test_cli_passes_source_run_and_origin_separately_from_destination(self):
+        config={'proxmox_node':'target-node'}
+        with patch.object(clone,'load_config',return_value=config),patch.object(clone,'verify',
+             return_value={'passed':True,'template_vmid':9313,'clone_removed':True}) as verify,patch('builtins.print'):
+            clone.main(['--config','private.json','--template','9313','--output','checks/target.json',
+                        '--source-run','original-run','--origin-node','test-node','--origin-vmid','9213'])
+        verify.assert_called_once_with(config,9313,Path('checks/target.json'),
+             source_run=Path('original-run'),origin_node='test-node',origin_vmid=9213)
 
     def test_occupied_id_never_reused(self):
         self.exists=True

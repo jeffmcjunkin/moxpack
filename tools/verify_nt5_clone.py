@@ -20,7 +20,8 @@ def source_evidence(run_dir, plan, template, node):
     inventory_bytes = (run_dir / 'audit-inventory.json').read_bytes()
     wu_bytes = (run_dir / 'audit-windows-update.json').read_bytes()
     inventory, wu = json.loads(inventory_bytes), json.loads(wu_bytes)
-    journal = json.loads((run_dir / 'service-nt5.json').read_bytes())
+    journal_bytes = (run_dir / 'service-nt5.json').read_bytes()
+    journal = json.loads(journal_bytes)
     require(journal.get('schema_version') == 1 and journal.get('profile_id') == PROFILE and
             journal.get('passed') is True and journal.get('requires_fresh_clone_proof') is True and
             journal.get('vmid') == template and journal.get('node') == node and journal.get('plan') == plan,
@@ -59,7 +60,7 @@ def source_evidence(run_dir, plan, template, node):
     return {'audit': audit, 'audit_bytes': audit_bytes, 'audit_sha256': audit_hash,
             'inventory': inventory, 'inventory_bytes': inventory_bytes,
             'wu': wu, 'wu_bytes': wu_bytes, 'seal': seal, 'seal_bytes': seal_bytes,
-            'journal': journal}
+            'journal': journal, 'journal_sha256': digest(journal_bytes)}
 
 
 def require_hardware(vm):
@@ -135,15 +136,24 @@ def validate_clone(inventory, first_boot, plan, source):
     return runtime
 
 
-def verify(config, template, output, timeout=2700):
+def verify(config, template, output, timeout=2700, *, source_run=None, origin_node=None, origin_vmid=None):
     output = Path(output)
     require(not output.exists() and not output.is_symlink(), 'Preserve earlier clone receipts; choose a new output file')
     require(type(template) is int and 100 <= template <= 999999999 and type(timeout) is int and 60 <= timeout <= 7200,
             'Invalid NT5 clone verification bounds')
     node = config['proxmox_node']
     require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', node) is not None, 'Invalid Proxmox node')
-    plan = load_plan(output.parent / 'nt5/manifest.json', output.parent / 'nt5/rendered/overlay/$OEM$/$1/Moxpack/bootstrap.ini')
-    source = source_evidence(output.parent, plan, template, node)
+    require((origin_node is None) == (origin_vmid is None),
+            'Specify --origin-node and --origin-vmid together')
+    if origin_node is None:
+        origin_node, origin_vmid = node, template
+    require(isinstance(origin_node, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', origin_node) is not None and
+            type(origin_vmid) is int and 100 <= origin_vmid <= 999999999, 'Invalid NT5 origin identity')
+    source_run = (Path(source_run).expanduser() if source_run is not None else output.parent).resolve()
+    plan = load_plan(source_run / 'nt5/manifest.json', source_run / 'nt5/rendered/overlay/$OEM$/$1/Moxpack/bootstrap.ini')
+    # A restore changes the Proxmox location, never the original build journal.
+    # The clone must still contain the exact original audit/update/seal bytes.
+    source = source_evidence(source_run, plan, origin_vmid, origin_node)
     _, vmid = reserved_vmids(config)
     require(vmid != template, 'Clone VMID must differ from the source template')
     base = '/nodes/' + node + '/qemu/'
@@ -158,10 +168,14 @@ def verify(config, template, output, timeout=2700):
     description = 'Moxpack disposable NT5 clone proof; source=' + str(template) + '; nonce=' + nonce
     prefix = base + str(vmid)
     evidence_dir = output.parent / ('clone-evidence-nt5-' + nonce)
+    output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     evidence_dir.mkdir(mode=0o700)
     result = {'schema_version': 1, 'profile_id': PROFILE, 'passed': False, 'template_vmid': template,
               'clone_vmid': vmid, 'node': node, 'clone_name': name, 'clone_description': description,
               'source_audit_sha256': source['audit_sha256'], 'manifest_sha256': plan['manifest_sha256'],
+              'origin': {'node': origin_node, 'vmid': origin_vmid, 'source_run': str(source_run),
+                         'journal_sha256': source['journal_sha256']},
+              'destination': {'node': node, 'vmid': template, 'identity': master},
               'evidence_directory': str(evidence_dir), 'sysprep_completion_verified': False}
     attempted, captured = False, None
 
@@ -256,8 +270,13 @@ def main(argv=None):
     parser.add_argument('--config', type=Path, default=STATE / 'config.json')
     parser.add_argument('--template', type=int, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--source-run', type=Path,
+                        help='Original private build artifacts (defaults to the output directory)')
+    parser.add_argument('--origin-node', help='Original build node recorded in the unchanged servicing journal')
+    parser.add_argument('--origin-vmid', type=int, help='Original build VMID; requires --origin-node')
     args = parser.parse_args(argv)
-    result = verify(load_config(args.config.expanduser().resolve()), args.template, args.output)
+    result = verify(load_config(args.config.expanduser().resolve()), args.template, args.output,
+                    source_run=args.source_run, origin_node=args.origin_node, origin_vmid=args.origin_vmid)
     print(json.dumps({key: result[key] for key in ('passed', 'template_vmid', 'clone_removed')}))
 
 
