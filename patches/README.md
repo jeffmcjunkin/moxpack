@@ -46,12 +46,22 @@ is a documented prerequisite for the [current CU](https://support.microsoft.com/
 Allow servicing to finish all reboots before conversion: the large update from
 the original media can reboot again after management services first return.
 This baseline does not lower the final required build or replace Windows Update.
-Server 2016 Catalog installation runs through Packer's documented
-[SYSTEM service-account elevation](https://developer.hashicorp.com/packer/docs/provisioners/powershell).
-An Administrator task on the original media returned WUSA success/reboot-required
-but then rolled the CU back when the per-user registry installer could not open
-that account's hive. Edition conversion and user-locale configuration still run
-as Administrator. No user hive, licensing files, or servicing permissions are
+Server 2016 Catalog installation uses the
+[QEMU guest agent's local process API](https://www.qemu.org/docs/master/interop/qemu-ga-ref.html#command-guest-exec)
+as SYSTEM. The equivalent Packer/WinRM procedure rolled the CU back when the
+per-user registry installer could not open Administrator's hive, including a
+controlled retry with already-installed servicing stacks. QGA-only diagnostic
+servicing succeeded; this identifies a control-path difference, without proving
+the precise Windows profile-lifecycle cause. The helper captures WinRM's service
+configuration and state, disables and stops it during servicing, then restores
+the captured settings after an ordinary reboot and strict persisted-update
+verification. It also attempts bounded restoration after failure and records any
+restoration error. It never replays an ambiguously executed installation.
+After reconnecting Administrator, the preconversion path records that session's
+readiness state and performs one normal reboot to finish inbox printer setup,
+then strictly verifies the persisted baseline again before edition conversion.
+Edition conversion and user-locale configuration still run as Administrator.
+No user hive, profile policy, licensing files, or servicing permissions are
 manually changed.
 
 Packages without `stage` belong only to `final`. Invoking the installer with

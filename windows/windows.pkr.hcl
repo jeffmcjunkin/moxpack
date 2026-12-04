@@ -13,6 +13,7 @@ packer {
 }
 
 locals {
+  catalog_service_command = "python3 '${replace("${path.root}/../tools/service_catalog.py", "'", "'\\''")}' --api-url '${replace(var.proxmox_api_url, "'", "'\\''")}' --token-id '${replace(var.proxmox_api_token_id, "'", "'\\''")}' --node '${replace(var.proxmox_node, "'", "'\\''")}' --vm-id ${var.vm_id} --vm-name '${replace(var.vm_name, "'", "'\\''")}' ${var.proxmox_skip_tls_verify ? "--insecure" : ""}"
   # Feature upgrades are a different Windows generation, not missing patches.
   update_filters = [
     "include:(& { param($u) . 'C:/ProgramData/Moxpack/scripts/UpdatePolicy.ps1'; Test-MoxpackUpdateIncluded -Update $u -ProfileId '${var.profile_id}' -ManifestPath 'C:/ProgramData/Moxpack/patches/bundle.json' } $_)"
@@ -116,23 +117,31 @@ build {
   }
   # Original 2016 evaluation media needs its servicing prerequisites before
   # supported edition conversion can export the target edition's license.
+  # The QGA helper quiesces WinRM through servicing boots, verifies the persisted
+  # packages, and restores the original service configuration before returning.
+  provisioner "shell-local" {
+    except           = var.profile_id == "server2016" ? [] : ["proxmox-iso.windows"]
+    environment_vars = ["PROXMOX_API_TOKEN=${var.proxmox_api_token_secret}"]
+    inline = [
+      "${local.catalog_service_command} --stage preconversion --output '${replace("${var.artifact_dir}/qga-catalog-preconversion.json", "'", "'\\''")}'"
+    ]
+  }
+  # Reconnecting Administrator can finish one-time inbox printer setup. Capture
+  # that session's state before one normal reboot, then recheck the baseline.
   provisioner "powershell" {
     except            = var.profile_id == "server2016" ? [] : ["proxmox-iso.windows"]
-    elevated_user     = var.profile_id == "server2016" ? "SYSTEM" : "Administrator"
-    elevated_password = var.profile_id == "server2016" ? "" : var.vm_password
-    valid_exit_codes  = [0, 3010]
+    elevated_user     = "Administrator"
+    elevated_password = var.vm_password
     inline = [
-      "& 'C:\\ProgramData\\Moxpack\\scripts\\Install-CatalogUpdates.ps1' -ManifestPath 'C:\\ProgramData\\Moxpack\\patches\\bundle.json' -Stage preconversion"
+      ". 'C:\\ProgramData\\Moxpack\\scripts\\Common.ps1'; $rename = Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager' -Name PendingFileRenameOperations -ErrorAction SilentlyContinue; Write-MoxpackJson @{ build=(Get-MoxpackBuild); pending_reboot=@(Get-MoxpackPendingReboot); pending_file_renames=@($rename.PendingFileRenameOperations); observed_at=[DateTime]::UtcNow.ToString('o') } 'C:\\ProgramData\\Moxpack\\catalog-preconversion-reconnect.json'"
     ]
   }
   provisioner "windows-restart" {
     except          = var.profile_id == "server2016" ? [] : ["proxmox-iso.windows"]
-    restart_timeout = "45m"
-    # CBS can return WinRM briefly before initiating a second servicing reboot.
-    check_registry = true
+    restart_command = "shutdown.exe /r /t 0"
+    restart_timeout = "30m"
+    check_registry  = true
   }
-  # A successful installer exit can still be followed by a rollback at boot.
-  # Verify the serviced baseline before diagnosing or attempting conversion.
   provisioner "powershell" {
     except            = var.profile_id == "server2016" ? [] : ["proxmox-iso.windows"]
     elevated_user     = "Administrator"
@@ -153,17 +162,24 @@ build {
   }
   # These profiles carry their complete prerequisite chain. Apply the final
   # baseline first so Windows Update need not replay superseded OS updates.
+  provisioner "shell-local" {
+    except           = var.profile_id == "server2016" ? [] : ["proxmox-iso.windows"]
+    environment_vars = ["PROXMOX_API_TOKEN=${var.proxmox_api_token_secret}"]
+    inline = [
+      "${local.catalog_service_command} --stage final --output '${replace("${var.artifact_dir}/qga-catalog-final-before-wu.json", "'", "'\\''")}'"
+    ]
+  }
   provisioner "powershell" {
-    except            = contains(["server2012r2", "server2016"], var.profile_id) ? [] : ["proxmox-iso.windows"]
-    elevated_user     = var.profile_id == "server2016" ? "SYSTEM" : "Administrator"
-    elevated_password = var.profile_id == "server2016" ? "" : var.vm_password
+    except            = var.profile_id == "server2012r2" ? [] : ["proxmox-iso.windows"]
+    elevated_user     = "Administrator"
+    elevated_password = var.vm_password
     valid_exit_codes  = [0, 3010]
     inline = [
       "& 'C:\\ProgramData\\Moxpack\\scripts\\Install-CatalogUpdates.ps1' -ManifestPath 'C:\\ProgramData\\Moxpack\\patches\\bundle.json'"
     ]
   }
   provisioner "windows-restart" {
-    except          = contains(["server2012r2", "server2016"], var.profile_id) ? [] : ["proxmox-iso.windows"]
+    except          = var.profile_id == "server2012r2" ? [] : ["proxmox-iso.windows"]
     restart_timeout = "45m"
     check_registry  = true
   }
@@ -173,14 +189,23 @@ build {
     update_limit    = 30
   }
   provisioner "powershell" {
-    elevated_user     = var.profile_id == "server2016" ? "SYSTEM" : "Administrator"
-    elevated_password = var.profile_id == "server2016" ? "" : var.vm_password
+    except            = var.profile_id == "server2016" ? ["proxmox-iso.windows"] : []
+    elevated_user     = "Administrator"
+    elevated_password = var.vm_password
     valid_exit_codes  = [0, 3010]
     inline = [
       "& 'C:\\ProgramData\\Moxpack\\scripts\\Install-CatalogUpdates.ps1' -ManifestPath 'C:\\ProgramData\\Moxpack\\patches\\bundle.json'"
     ]
   }
+  provisioner "shell-local" {
+    except           = var.profile_id == "server2016" ? [] : ["proxmox-iso.windows"]
+    environment_vars = ["PROXMOX_API_TOKEN=${var.proxmox_api_token_secret}"]
+    inline = [
+      "${local.catalog_service_command} --stage final --output '${replace("${var.artifact_dir}/qga-catalog-final-after-wu.json", "'", "'\\''")}'"
+    ]
+  }
   provisioner "windows-restart" {
+    except          = var.profile_id == "server2016" ? ["proxmox-iso.windows"] : []
     restart_timeout = "45m"
   }
   provisioner "windows-update" {

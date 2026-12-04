@@ -22,6 +22,7 @@ jobs:
           pwsh -NoLogo -NoProfile -File tests/test_build_management.ps1
           pwsh -NoLogo -NoProfile -File tests/test_seed_paths.ps1
           pwsh -NoLogo -NoProfile -File tests/test_catalog_stages.ps1
+          pwsh -NoLogo -NoProfile -File tests/test_catalog_offline.ps1
           pwsh -NoLogo -NoProfile -File tests/test_inbox_versions.ps1
           pwsh -NoLogo -NoProfile -File tests/test_inbox_provisioning.ps1
           pwsh -NoLogo -NoProfile -File tests/test_os_encryption.ps1
