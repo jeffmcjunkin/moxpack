@@ -602,7 +602,9 @@ class Session:
                         '\r\nboot_time=' + current['boot_time'] + '\r\n').encode('ascii')
             self.write_approval_file('private\\seal-approval.ini', approval)
             # Do not rewrite the inventory between its bound approval and Seal.
-            summary, receipt, _ = self.mutate('seal', current, timeout=120)
+            # Sealing rechecks the entire pinned payload. Allow slower NT5
+            # script hosts while retaining the session's overall deadline.
+            summary, receipt, _ = self.mutate('seal', current, timeout=600)
             require(summary['reboot_required'] is False and receipt.get('stage') == 'seal-request' and
                     receipt.get('host_audit_passed') is True and receipt.get('source_sid') == self.source_sid and
                     receipt.get('source_audit_sha256') == digest(audit_bytes) and
