@@ -132,6 +132,11 @@ def load_config(path):
     config = json.loads(path.read_text())
     if config.get('token_file') and not Path(config['token_file']).expanduser().is_absolute():
         config['token_file'] = str((path.parent / config['token_file']).resolve())
+    for key in ('cd1_path', 'cd2_path', 'product_key_file'):
+        media = config.get('media', {}).get('server2003r2', {})
+        if media.get(key):
+            value = Path(media[key]).expanduser()
+            media[key] = str(value if value.is_absolute() else (path.parent / value).resolve())
     return config
 
 
@@ -371,6 +376,8 @@ def prepare_legacy_bootstrap(seed_dir, bundle, transport):
 
 
 def prepare(profile_id, config, run_dir, password=None):
+    if profiles()[profile_id].get('backend') == 'nt5':
+        return prepare_nt5(config, run_dir, password)
     profile = profiles()[profile_id]
     masters, _ = reserved_vmids(config)
     media = config.get('media', {}).get(profile_id)
@@ -458,6 +465,32 @@ def prepare(profile_id, config, run_dir, password=None):
     return values, password
 
 
+def template_directory(profile_id):
+    return ROOT / ('windows-nt5' if profiles()[profile_id].get('backend') == 'nt5' else 'windows')
+
+
+def prepare_nt5(config, run_dir, password=None):
+    masters, _ = reserved_vmids(config)
+    password = password or secrets.token_urlsafe(30) + 'aA1!'
+    helper = load_module('moxpack_prepare_nt5', ROOT / 'tools/prepare_nt5.py')
+    keys = ['proxmox_api_url', 'proxmox_api_token_id', 'proxmox_node',
+            'proxmox_storage_pool', 'proxmox_iso_storage_pool', 'network_bridge']
+    values = {key: config[key] for key in keys}
+    values.update(proxmox_skip_tls_verify=config.get('proxmox_skip_tls_verify', False),
+                  proxmox_storage_format=config.get('proxmox_storage_format', 'raw'),
+                  proxmox_pool=config.get('proxmox_pool', ''), vlan_tag=config.get('vlan_tag', ''),
+                  vm_cpu_cores=config.get('nt5_cpu_cores', 2), vm_memory=config.get('nt5_memory', 4096),
+                  vm_disk_size=config.get('nt5_disk_size', '40G'), vm_id=masters['server2003r2'],
+                  vm_name='moxpack-server2003r2', artifact_dir=str(run_dir))
+    values.update(helper.prepare(config, run_dir, values['vm_id'], password))
+    private_json(run_dir / 'credentials.json', {'username': 'Administrator', 'password': password})
+    private_json(run_dir / 'build.pkrvars.json', values)
+    private_json(run_dir / 'input-manifest.json', {
+        'profile': profiles()['server2003r2'], 'edition': 'Enterprise', 'channel': 'retail',
+        'private_installation_key': True, 'media_receipt': 'nt5/media-receipt.json'})
+    return values, password
+
+
 def redact(text, secrets_to_hide):
     for secret in sorted({str(s) for s in secrets_to_hide if s}, key=len, reverse=True):
         text = text.replace(secret, '[REDACTED]')
@@ -532,6 +565,65 @@ def cleanup_seed_secrets(run_dir):
             path.unlink()
 
 
+def nt5_iso_volume(config, values):
+    path = Path(values['iso_url'])
+    if not re.fullmatch(r'moxpack-nt5-' + re.escape(str(values['vm_id'])) + r'-[a-f0-9]{6}\.iso', path.name):
+        raise ValueError('Private NT5 ISO lacks its unique run filename')
+    return config['proxmox_iso_storage_pool'] + ':iso/' + path.name
+
+
+def prepare_nt5_upload(config, run_dir, values):
+    if Path(values['iso_url']).absolute().parent != Path(run_dir).absolute():
+        raise ValueError('Private NT5 ISO must belong to its build run directory')
+    volume = nt5_iso_volume(config, values)
+    prefix = '/nodes/' + config['proxmox_node'] + '/storage/' + config['proxmox_iso_storage_pool']
+    if any(row.get('volid') == volume for row in api_get(config, prefix + '/content')):
+        raise ValueError('Private NT5 ISO volume already exists; refusing to overwrite it')
+    private_json(run_dir / 'nt5/upload-ownership.json', {'volume': volume, 'absent_before_build': True,
+                  'iso_checksum': values['iso_checksum'], 'vm_id': values['vm_id']})
+
+
+def cleanup_nt5_secrets(config, run_dir, values):
+    if Path(values['iso_url']).absolute().parent != Path(run_dir).absolute():
+        raise ValueError('Private NT5 ISO must belong to its build run directory')
+    volume = nt5_iso_volume(config, values)
+    ownership = json.loads((run_dir / 'nt5/upload-ownership.json').read_text())
+    if ownership != {'volume': volume, 'absent_before_build': True,
+                     'iso_checksum': values['iso_checksum'], 'vm_id': values['vm_id']}:
+        raise ValueError('Private NT5 ISO cleanup lacks matching upload ownership')
+    log = (run_dir / 'build.log').read_text()
+    if 'Uploaded ISO to ' + volume not in log:
+        raise ValueError('Packer did not confirm the owned private ISO upload')
+    node = config['proxmox_node']
+    prefix = '/nodes/' + node + '/storage/' + config['proxmox_iso_storage_pool']
+    vm = api_get(config, '/nodes/' + node + '/qemu/' + str(values['vm_id']) + '/config')
+    if not vm.get('template') or any(volume in str(item) for item in vm.values()):
+        raise ValueError('Private ISO is still attached or the VM is not a template')
+    rows = [row for row in api_get(config, prefix + '/content') if row.get('volid') == volume]
+    if rows:
+        receipt = json.loads((run_dir / 'nt5/media-receipt.json').read_text())
+        if len(rows) != 1 or rows[0].get('size') != receipt['bytes']:
+            raise ValueError('Uploaded private ISO no longer matches its recorded size')
+        result = api_request(config, 'DELETE', prefix + '/content/' + urllib.parse.quote(volume, safe=''))
+        if result:
+            wait_task(config, node, result)
+    if any(row.get('volid') == volume for row in api_get(config, prefix + '/content')):
+        raise RuntimeError('Private NT5 ISO remains on Proxmox storage')
+    for relative in ('nt5/rendered/overlay/AMD64/WINNT.SIF',
+                     'nt5/rendered/overlay/$OEM$/$1/Moxpack/private/Sysprep.inf'):
+        (run_dir / relative).unlink(missing_ok=True)
+    Path(values['iso_url']).unlink()
+    for relative in ('packer-cache', 'tmp'):
+        directory = run_dir / relative
+        if directory.is_symlink():
+            raise ValueError('Private NT5 cleanup directory became a symbolic link')
+        if directory.exists():
+            shutil.rmtree(directory)
+    private_json(run_dir / 'nt5/private-media-cleanup.json', {'passed': True, 'volume_removed': volume,
+                  'private_answers_removed': True, 'private_iso_removed': True,
+                  'private_packer_cache_removed': True})
+
+
 def main():
     # Accept --config before or after the subcommand for shell-wrapper convenience.
     early = argparse.ArgumentParser(add_help=False)
@@ -586,11 +678,13 @@ def main():
             return 0
         if args.command == 'validate' and args.syntax_only:
             config = load_config(config_path) if config_path.is_file() else {}
-            run_command([packer_binary(config), 'validate', '-syntax-only', str(ROOT / 'windows')])
+            for directory in sorted({template_directory(profile) for profile in selected(args.profiles)}):
+                run_command([packer_binary(config), 'validate', '-syntax-only', str(directory)])
             return 0
         if args.command == 'init':
             config = load_config(config_path) if config_path.is_file() else {}
-            run_command([packer_binary(config), 'init', str(ROOT / 'windows')])
+            for directory in sorted({template_directory(profile) for profile in profiles()}):
+                run_command([packer_binary(config), 'init', str(directory)])
             return 0
         if not config_path.is_file():
             raise ValueError('Configuration missing: ' + str(config_path) + '; run ./moxpack.sh configure')
@@ -608,13 +702,16 @@ def main():
         targets = selected(args.profiles)
         if args.command == 'build':
             preflight_build(config, targets)
-            run_command([packer_binary(config), 'init', str(ROOT / 'windows')])
+            for directory in sorted({template_directory(profile) for profile in targets}):
+                run_command([packer_binary(config), 'init', str(directory)])
         for index, profile_id in enumerate(targets):
             if args.command == 'build' and index:
                 # Builds and their smoke clones run serially. Recheck the next
                 # pair after each completed profile, before another large seed.
                 preflight_build(config, [profile_id])
-            resolve_patch_bundle(profile_id, locked=args.locked)
+            is_nt5 = profiles()[profile_id].get('backend') == 'nt5'
+            if not is_nt5:
+                resolve_patch_bundle(profile_id, locked=args.locked)
             run_dir = new_run(profile_id)
             values, password = prepare(profile_id, config, run_dir, os.environ.get('MOXPACK_VM_PASSWORD'))
             print(json.dumps({'profile':profile_id,'run_dir':str(run_dir),'vm_id':values['vm_id'],'state':'prepared'}), flush=True)
@@ -628,15 +725,23 @@ def main():
             temporary_dir = run_dir / 'tmp'
             temporary_dir.mkdir(mode=0o700)
             env['TMPDIR'] = str(temporary_dir)
+            if is_nt5:
+                # This ISO contains installation secrets. Its download cache
+                # belongs to this run and is removed after clone verification.
+                private_cache = run_dir / 'packer-cache'
+                private_cache.mkdir(mode=0o700)
+                env['PACKER_CACHE_DIR'] = str(private_cache)
             # Packer debug logs can contain request bodies; use the redacted log.
             env.pop('PACKER_LOG_PATH', None)
             env.pop('PACKER_LOG', None)
             hidden = [env['PROXMOX_API_TOKEN'], password]
             action = 'validate' if args.command == 'validate' else 'build'
+            if action == 'build' and is_nt5:
+                prepare_nt5_upload(config, run_dir, values)
             command = [packer_binary(config), action]
             if action == 'build':
                 command += ['-on-error=abort']
-            command += ['-var-file=' + str(run_dir / 'build.pkrvars.json'), str(ROOT / 'windows')]
+            command += ['-var-file=' + str(run_dir / 'build.pkrvars.json'), str(template_directory(profile_id))]
             private_json(run_dir / 'state.json', {'profile_id':profile_id,'vm_id':values['vm_id'],'status':'running_' + action})
             try:
                 run_command(command, env=env, log=run_dir / (action + '.log'), secrets_to_hide=hidden)
@@ -644,11 +749,14 @@ def main():
                     audit = json.loads((run_dir / 'audit.json').read_text(encoding='utf-8-sig'))
                     if not audit.get('passed') or audit.get('profile_id') != profile_id:
                         raise RuntimeError('Packer completed without a matching successful Windows audit')
-                    run_command([sys.executable, str(ROOT / 'tools/verify_clone.py'), '--config', str(config_path), '--template', str(values['vm_id']), '--output', str(run_dir / 'clone-audit.json')], env=env, log=run_dir / 'clone-verify.log', secrets_to_hide=hidden)
+                    verifier = 'verify_nt5_clone.py' if is_nt5 else 'verify_clone.py'
+                    run_command([sys.executable, str(ROOT / 'tools' / verifier), '--config', str(config_path), '--template', str(values['vm_id']), '--output', str(run_dir / 'clone-audit.json')], env=env, log=run_dir / 'clone-verify.log', secrets_to_hide=hidden)
                     clone_audit = json.loads((run_dir / 'clone-audit.json').read_text(encoding='utf-8-sig'))
                     if not clone_audit.get('passed') or clone_audit.get('template_vmid') != values['vm_id'] or not clone_audit.get('clone_removed'):
                         raise RuntimeError('Clone verification did not produce a matching successful audit and cleanup receipt')
                     cleanup_seed_secrets(run_dir)
+                    if is_nt5:
+                        cleanup_nt5_secrets(config, run_dir, values)
                 private_json(run_dir / 'state.json', {'profile_id':profile_id,'vm_id':values['vm_id'],'status':action + '_passed','completed_at':dt.datetime.now(dt.timezone.utc).isoformat()})
             except Exception as exc:
                 private_json(run_dir / 'state.json', {'profile_id':profile_id,'vm_id':values['vm_id'],'status':action + '_failed','error':redact(str(exc), hidden)})

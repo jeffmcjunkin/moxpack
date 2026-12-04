@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Prepare a private NT5 x64 CD overlay; never remaster or launch a VM."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+KINDS = {'update-exe': (0, 3010), 'msi': (0, 3010), 'legacy-update': (0, 3010)}
+REQUIRED = {
+    'drivers/vioserial/vioser.inf', 'drivers/vioserial/vioser.cat',
+    'drivers/vioserial/vioser.sys', 'drivers/vioserial/WdfCoInstaller01009.dll',
+    'packages/qga.msi', 'sysprep/sysprep.exe', 'sysprep/setupcl.exe',
+}
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with Path(path).open('rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def relative(value):
+    if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_. /~\-]+', value):
+        raise ValueError('Payload paths must contain only ASCII filename characters')
+    path = PurePosixPath(value)
+    if path.is_absolute() or any(p in ('', '.', '..') for p in value.split('/')):
+        raise ValueError('Payload path must be relative and cannot traverse directories')
+    if any(p.rstrip(' .') != p for p in path.parts):
+        raise ValueError('Ambiguous Windows filename')
+    if any(re.fullmatch(r'(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?', p, re.I)
+           for p in path.parts):
+        raise ValueError('Reserved Windows filename')
+    return str(path)
+
+
+def checked_file(row, base=None):
+    if not isinstance(row, dict) or not re.fullmatch(r'[a-f0-9]{64}', row.get('sha256', '')):
+        raise ValueError('Every input must have an explicit SHA-256')
+    path = Path(row['source']) if base is None else Path(base) / relative(row['path'])
+    if path.is_symlink() or not path.is_file():
+        raise ValueError('Input must be a regular file, not a symlink: ' + str(path))
+    if base is not None:
+        try:
+            path.resolve().relative_to(Path(base).resolve())
+        except ValueError:
+            raise ValueError('Input escapes its media tree') from None
+    if (type(row.get('bytes')) is not int or row['bytes'] < (0 if base is not None else 1)
+            or path.stat().st_size != row['bytes']):
+        raise ValueError('Input size differs from the pinned manifest: ' + path.name)
+    if digest(path) != row['sha256']:
+        raise ValueError('Input SHA-256 differs from the pinned manifest: ' + path.name)
+    return path
+
+
+def read_private(path, label):
+    path = Path(path)
+    if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077:
+        raise ValueError(label + ' must be a private regular file (0600 or narrower)')
+    if path.stat().st_uid != os.geteuid():
+        raise ValueError(label + ' must belong to the current user')
+    value = path.read_text(encoding='ascii').rstrip('\r\n')
+    if not value or any(ord(c) < 32 or ord(c) > 126 or c == '"' for c in value):
+        raise ValueError(label + ' must contain printable ASCII without quotes or line breaks')
+    return value
+
+
+def ini(sections):
+    return '\r\n'.join('[' + name + ']\r\n' + '\r\n'.join(
+        key + '=' + str(value) for key, value in fields.items()) + '\r\n'
+        for name, fields in sections.items())
+
+
+def answers(manifest, key, password, final=False):
+    quote = lambda s: '"' + s + '"'
+    sections = {}
+    if not final:
+        sections['Data'] = {'AutoPartition': 1, 'MsDosInitiated': 0, 'UnattendedInstall': 'Yes'}
+    sections['Unattended'] = {'UnattendMode': 'FullUnattended', 'OemSkipEula': 'Yes',
+        'OemPreinstall': 'Yes', 'TargetPath': r'\WINDOWS',
+        'OemPnPDriversPath': quote(r'Moxpack\drivers\vioserial')}
+    if not final:
+        sections['Unattended'].update({'Repartition': 'Yes', 'FileSystem': 'ConvertNTFS',
+                                      'UnattendSwitch': 'Yes', 'WaitForReboot': 'No'})
+    # Deliberately leave driver-signing policy at the OS default.
+    sections['GuiUnattended'] = {'AdminPassword': quote(password), 'EncryptedAdminPassword': 'No',
+        'OEMSkipRegional': 1, 'TimeZone': 4, 'OemSkipWelcome': 1,
+        'AutoLogon': 'No' if final else 'Yes'}
+    if not final:
+        sections['GuiUnattended']['AutoLogonCount'] = 1
+    sections['UserData'] = {'ProductKey': quote(key), 'FullName': quote('Administrator'),
+        'OrgName': quote('Moxpack'), 'ComputerName': '*' if final else manifest['computer_name']}
+    sections['RegionalSettings'] = {'LanguageGroup': 1, 'SystemLocale': '00000409',
+        'UserLocale': '00000409', 'InputLocale': '0409:00000409'}
+    sections['Identification'] = {'JoinWorkgroup': 'WORKGROUP'}
+    sections['Networking'] = {'InstallDefaultComponents': 'Yes'}
+    sections['LicenseFilePrintData'] = {'AutoMode': 'PerSeat'}
+    if not final:
+        sections['GuiRunOnce'] = {'Command0': quote(r'cscript.exe //B //Nologo C:\Moxpack\Bootstrap.vbs bootstrap')}
+    return ini(sections)
+
+
+def prepare(manifest, cd1_tree, cd2_tree, key, password, output):
+    if manifest.get('schema_version') != 1 or manifest.get('profile_id') != 'server2003r2':
+        raise ValueError('Expected the version 1 Server 2003 R2 manifest')
+    if manifest.get('architecture') != 'amd64' or manifest.get('edition') not in ('Standard', 'Enterprise', 'Datacenter'):
+        raise ValueError('An explicit supported x64 edition is required')
+    if manifest.get('channel') not in ('volume', 'retail', 'oem'):
+        raise ValueError('An explicit licensed media channel is required')
+    if not re.fullmatch(r'[A-Za-z0-9]{5}(?:-[A-Za-z0-9]{5}){4}', key):
+        raise ValueError('A matching private installation key is required')
+    if not 14 <= len(password) <= 127 or any(ord(c) < 32 or ord(c) > 126 or c == '"' for c in password):
+        raise ValueError('Password must have 14-127 printable ASCII characters without quotes')
+    if not re.fullmatch(r'[A-Za-z][A-Za-z0-9-]{0,14}', manifest.get('computer_name', '')):
+        raise ValueError('An explicit valid build computer name is required')
+    if manifest.get('patch_ceiling') != '2015-07-15':
+        raise ValueError('Server 2003 ordinary public updates must use the 2015-07-15 ceiling')
+    checked = []
+    for disc, tree in [('cd1', cd1_tree), ('cd2', cd2_tree)]:
+        media = manifest['media'][disc]
+        checked_file(media)
+        rows = media.get('tree_files', [])
+        if any(p.is_symlink() for p in Path(tree).rglob('*')):
+            raise ValueError('Media trees cannot contain symlinks')
+        actual = sorted(str(p.relative_to(tree)).replace(os.sep, '/') for p in Path(tree).rglob('*') if p.is_file())
+        if len({p.casefold() for p in actual}) != len(actual):
+            raise ValueError('Case-colliding media paths are not valid on Windows')
+        if sorted(row['path'] for row in rows) != actual:
+            raise ValueError('Media tree must exactly match its complete file manifest: ' + disc)
+        for row in rows:
+            checked_file(row, tree)
+        checked.append({'kind': disc, 'sha256': media['sha256'], 'bytes': media['bytes']})
+    def media_path(tree, expected):
+        return next((p for p in Path(tree).rglob('*') if p.is_file()
+                     and p.relative_to(tree).as_posix().casefold() == expected.casefold()), None)
+    if media_path(cd1_tree, 'AMD64/TXTSETUP.SIF') is None:
+        raise ValueError('CD1 must be an extracted original x64 installation CD with AMD64/TXTSETUP.SIF')
+    r2 = media_path(cd2_tree, 'CMPNENTS/R2/SETUP2.EXE')
+    if r2 is None:
+        raise ValueError('Matching R2 CD2 component installer is required')
+    files = {}
+    for row in manifest['files']:
+        destination = relative(row['destination'])
+        if destination.lower() in {p.lower() for p in files}:
+            raise ValueError('Duplicate or case-colliding payload path')
+        if not destination.startswith(('drivers/', 'packages/', 'patches/', 'sysprep/')):
+            raise ValueError('Payload destination is outside the allowed directories')
+        files[destination] = (checked_file(row), row)
+    if not REQUIRED.issubset(files):
+        raise ValueError('Signed NT5 vioserial, QGA MSI and matched Sysprep tools are required')
+    inf = files['drivers/vioserial/vioser.inf'][0].read_bytes().decode('utf-8-sig', errors='replace')
+    if 'NTamd64.5.2' not in inf or not re.search(r'CatalogFile\s*=\s*vioser\.cat', inf, re.I):
+        raise ValueError('vioserial INF must target NTamd64.5.2 and reference its signed catalog')
+    patches = manifest.get('patches')
+    if not isinstance(patches, list) or not patches:
+        raise ValueError('An explicit ordered public-update manifest is required')
+    ids = set()
+    for patch in patches:
+        if set(patch) != {'id', 'kind', 'path', 'reboot_after'}:
+            raise ValueError('Patch metadata cannot provide command strings, arguments or exit-code overrides')
+        valid_id = (patch['id'] == 'LegacyUpdate-1.14.1' if patch['kind'] == 'legacy-update'
+                    else re.fullmatch(r'KB\d{6,8}', patch['id']))
+        if not valid_id or patch['id'] in ids:
+            raise ValueError('Invalid or duplicate patch identifier')
+        ids.add(patch['id'])
+        if patch['kind'] not in KINDS or type(patch['reboot_after']) is not bool:
+            raise ValueError('Unsupported package kind or reboot policy')
+        path = relative(patch['path'])
+        extension = '.msi' if patch['kind'] == 'msi' else '.exe'
+        if path not in files or not path.startswith('patches/') or not path.lower().endswith(extension):
+            raise ValueError('Patch must refer to a pinned payload of its declared kind')
+    if sum(p['kind'] == 'legacy-update' for p in patches) != 1:
+        raise ValueError('Exactly one pinned LegacyUpdate bootstrap is required')
+    if patches[0]['kind'] != 'legacy-update':
+        raise ValueError('LegacyUpdate must be the first bootstrap package')
+    exceptions = manifest.get('public_update_exceptions', [])
+    if (not isinstance(exceptions, list) or any(not isinstance(kb, str) or not re.fullmatch(r'KB\d{6,8}', kb)
+            or kb not in ids for kb in exceptions) or len(set(exceptions)) != len(exceptions)):
+        raise ValueError('Public-update exceptions must be unique KBs already pinned in patches')
+    output = Path(output)
+    if output.exists() or output.is_symlink():
+        raise ValueError('Output must be a new private directory')
+    output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = Path(tempfile.mkdtemp(prefix='.nt5-', dir=output.parent))
+    try:
+        overlay = temporary / 'overlay'
+        payload = overlay / '$OEM$/$1/Moxpack'
+        (overlay / 'AMD64').mkdir(parents=True, mode=0o700)
+        (payload / 'private').mkdir(parents=True, mode=0o700)
+        (overlay / 'AMD64/WINNT.SIF').write_bytes(answers(manifest, key, password).encode('ascii'))
+        (payload / 'private/Sysprep.inf').write_bytes(answers(manifest, key, password, final=True).encode('ascii'))
+        for name in ('Bootstrap.vbs', 'HashFile.js', 'WindowsUpdate.vbs'):
+            shutil.copyfile(ROOT / 'windows/legacy2003' / name, payload / name)
+        shutil.copytree(cd2_tree, payload / 'R2')
+        for name, (source, row) in files.items():
+            path = payload / name; path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            shutil.copyfile(source, path)
+            checked.append({'kind': 'payload', 'path': name, 'sha256': row['sha256'], 'bytes': row['bytes']})
+        sections = {'build': {'schema_version': 1, 'profile_id': 'server2003r2', 'architecture': 'amd64',
+                    'edition': manifest['edition'], 'channel': manifest['channel'],
+                    'patch_ceiling': manifest['patch_ceiling'], 'patch_count': len(patches),
+                    'public_update_exceptions': ','.join(exceptions),
+                    'wu_max_passes': 20, 'wu_pass_timeout_seconds': 7200}}
+        inventory = []
+        for path in sorted(payload.rglob('*')):
+            if path.is_file() and 'private' not in path.relative_to(payload).parts:
+                inventory.append({'path': str(path.relative_to(payload)).replace(os.sep, '/'),
+                                  'sha256': digest(path), 'bytes': path.stat().st_size})
+        sections['build']['file_count'] = len(inventory)
+        for i, row in enumerate(inventory):
+            sections['file' + str(i)] = {'path': row['path'].replace('/', '\\'), 'sha256': row['sha256'], 'bytes': row['bytes']}
+        for i, patch in enumerate(patches):
+            sections['patch' + str(i)] = {k: (v.replace('/', '\\') if k == 'path' else int(v) if isinstance(v, bool) else v) for k, v in patch.items()}
+        (payload / 'bootstrap.ini').write_bytes(ini(sections).encode('ascii'))
+        provenance = {'schema_version': 1, 'profile_id': 'server2003r2', 'edition': manifest['edition'],
+                      'channel': manifest['channel'], 'input_manifest_sha256': hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode()).hexdigest(),
+                      'bootstrap_manifest_sha256': digest(payload / 'bootstrap.ini'), 'inputs': checked,
+                      'payload': inventory, 'private_answers': ['overlay/AMD64/WINNT.SIF', 'overlay/$OEM$/$1/Moxpack/private/Sysprep.inf'],
+                      'runtime_verified': False, 'requires_host_remaster': True}
+        (temporary / 'provenance.json').write_text(json.dumps(provenance, indent=2) + '\n', encoding='utf-8')
+        for path in temporary.rglob('*'):
+            path.chmod(0o700 if path.is_dir() else 0o600)
+        temporary.rename(output)
+    except BaseException:
+        shutil.rmtree(temporary)
+        raise
+    return {'profile_id': 'server2003r2', 'output': str(output), 'runtime_verified': False,
+            'bootstrap_manifest_sha256': provenance['bootstrap_manifest_sha256']}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('command', choices=['prepare'])
+    for name in ('cd1-tree', 'cd2-tree', 'manifest', 'product-key-file', 'password-file', 'output'):
+        parser.add_argument('--' + name, required=True, type=Path)
+    args = parser.parse_args()
+    try:
+        result = prepare(json.loads(args.manifest.read_text()), args.cd1_tree, args.cd2_tree,
+                         read_private(args.product_key_file, 'Product key'), read_private(args.password_file, 'Password'), args.output)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        parser.exit(1, 'NT5 preparation failed: ' + str(error) + '\n')
+    print(json.dumps(result))
+
+
+if __name__ == '__main__':
+    main()

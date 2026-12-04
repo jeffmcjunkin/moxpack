@@ -1,0 +1,152 @@
+{
+  "schema_version": 1,
+  "profile_id": "server2003r2",
+  "patch_ceiling": "2015-07-15",
+  "minimum_kernel_version": "5.2.3790.5583",
+  "sources": [
+    "https://support.microsoft.com/help/4025687",
+    "https://support.microsoft.com/help/4500331",
+    "https://legacyupdate.net/help/compatibility",
+    "https://legacyupdate.net/help/flags"
+  ],
+  "media": {
+    "cd1": {
+      "bytes": 654188544,
+      "sha256": "dd2efe904f86ace6a648446842439aa508211839c0f8afafa61055f65765ffc2",
+      "filename": "en_win_srv_2003_r2_enterprise_x64_with_sp2_cd1_x13-06188.iso",
+      "edition": "Enterprise",
+      "channel": "retail"
+    },
+    "cd2": {
+      "bytes": 175149056,
+      "sha256": "2302019e76b2b72afd45462f81383b620468b85be2cf1b4bce7aabb78b97b323",
+      "filename": "en_win_srv_2003_r2_enterprise_x64_with_sp2_cd2_x13-68588.iso",
+      "edition": "Enterprise",
+      "channel": "retail"
+    }
+  },
+  "assets": {
+    "virtio_nt5": {
+      "filename": "virtio-win-0.1.126.iso",
+      "url": "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.126-2/virtio-win-0.1.126.iso",
+      "bytes": 155856896,
+      "sha256": "39890b158664fbfe080ed880a61a81d20c80e0b8762febb8f8e09a82be65dd38"
+    },
+    "qga_iso": {
+      "url": "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.160-1/virtio-win-0.1.160.iso",
+      "bytes": 322842624,
+      "sha256": "45eef8379e82bb1ac33a1254608e4c7953d627880942249aa0f58c25648cafa8",
+      "filename": "virtio-win-0.1.160.iso"
+    }
+  },
+  "patches": [
+    {
+      "id": "LegacyUpdate-1.14.1",
+      "kind": "legacy-update",
+      "filename": "LegacyUpdate-1.14.1.exe",
+      "url": "https://github.com/LegacyUpdate/LegacyUpdate/releases/download/v1.14.1.0/LegacyUpdate-1.14.1.exe",
+      "bytes": 599176,
+      "sha256": "b88576cdb8bbfa379893d1d442f96e225be7069ecce2b78df18771c90e8800b0"
+    },
+    {
+      "id": "KB4012598",
+      "kind": "update-exe",
+      "filename": "windowsserver2003-kb4012598-x64-custom-enu_f24d8723f246145524b9030e4752c96430981211.exe",
+      "bytes": 974072,
+      "sha256": "fa2f1ac56bb81d236e797afea75ce4f4ecf374ed1182e7e2337350f387fd5eac",
+      "catalog_update_id": "6e52528b-7754-49ba-b39e-2a2a2b7c8c3a",
+      "catalog_sha1": "f24d8723f246145524b9030e4752c96430981211",
+      "url": "https://catalog.s.download.windowsupdate.com/d/csa/csa/secu/2017/02/windowsserver2003-kb4012598-x64-custom-enu_f24d8723f246145524b9030e4752c96430981211.exe"
+    },
+    {
+      "id": "KB4012583",
+      "kind": "update-exe",
+      "filename": "windowsserver2003-kb4012583-x64-custom-enu_adaf88e4e4d77aeef8e07aede850a1dad6faf393.exe",
+      "bytes": 2995960,
+      "sha256": "8c3bfe0abb388693155e6e7f7e8f5182417d2d5793e7ce0ed980eb44b6ebf560",
+      "catalog_update_id": "fc2b107b-b264-49df-9bf0-c091f28f89a5",
+      "catalog_sha1": "adaf88e4e4d77aeef8e07aede850a1dad6faf393",
+      "url": "https://catalog.s.download.windowsupdate.com/c/csa/csa/secu/2017/02/windowsserver2003-kb4012583-x64-custom-enu_adaf88e4e4d77aeef8e07aede850a1dad6faf393.exe"
+    },
+    {
+      "id": "KB4022747",
+      "kind": "update-exe",
+      "filename": "windowsserver2003-kb4022747-x64-custom-enu_04642f64f5d406e6afab333a6ff69b9fff8e4cb7.exe",
+      "bytes": 800504,
+      "sha256": "4ef2a60090f63f0c91cac28de7c1b55d4898d9db58bbf83e5462173c590533c5",
+      "catalog_update_id": "00eda4f2-d8e2-441e-869e-a59bf97d98ce",
+      "catalog_sha1": "04642f64f5d406e6afab333a6ff69b9fff8e4cb7",
+      "url": "https://catalog.s.download.windowsupdate.com/c/csa/csa/secu/2017/05/windowsserver2003-kb4022747-x64-custom-enu_04642f64f5d406e6afab333a6ff69b9fff8e4cb7.exe"
+    },
+    {
+      "id": "KB4018466",
+      "kind": "update-exe",
+      "filename": "windowsserver2003-kb4018466-x64-custom-enu_401a818ee05a2d3ab44f82bd98e8c5e60b0a68ca.exe",
+      "bytes": 974072,
+      "sha256": "50b728c44985f96b3ef7518df063f7e288674bf259f75fbf37e1eaa3348447a5",
+      "catalog_update_id": "d71f4cf7-ec1f-4d29-8a3e-20e7b23c0b9f",
+      "catalog_sha1": "401a818ee05a2d3ab44f82bd98e8c5e60b0a68ca",
+      "url": "https://catalog.s.download.windowsupdate.com/c/csa/csa/secu/2017/04/windowsserver2003-kb4018466-x64-custom-enu_401a818ee05a2d3ab44f82bd98e8c5e60b0a68ca.exe"
+    },
+    {
+      "id": "KB3197835",
+      "kind": "update-exe",
+      "filename": "windowsserver2003-kb3197835-x64-custom-enu_8e98e29d5ec7be84a2f68f654c983847a8504d27.exe",
+      "bytes": 935160,
+      "sha256": "1d4c6d290ef276f2eb4a5c6363940b73b75a5f0a94f88ff141f85093a2c9a568",
+      "catalog_update_id": "54bb8de8-0f29-411a-9ba4-ee273fa46e1c",
+      "catalog_sha1": "8e98e29d5ec7be84a2f68f654c983847a8504d27",
+      "url": "https://catalog.s.download.windowsupdate.com/c/csa/csa/secu/2016/10/windowsserver2003-kb3197835-x64-custom-enu_8e98e29d5ec7be84a2f68f654c983847a8504d27.exe"
+    },
+    {
+      "id": "KB4024323",
+      "kind": "update-exe",
+      "filename": "windowsserver2003-kb4024323-x64-custom-enu_d0f8e8826f9c4ec5bb4453e0a938c9357abf21e5.exe",
+      "bytes": 1500920,
+      "sha256": "6dabaa07391ab6f500f7ce93b60e03aa0481dbd9ab6508751d15d6507d29239d",
+      "catalog_update_id": "792a77d7-dd04-4d03-a5aa-18cd1760b7d9",
+      "catalog_sha1": "d0f8e8826f9c4ec5bb4453e0a938c9357abf21e5",
+      "url": "https://catalog.s.download.windowsupdate.com/c/csa/csa/secu/2017/06/windowsserver2003-kb4024323-x64-custom-enu_d0f8e8826f9c4ec5bb4453e0a938c9357abf21e5.exe"
+    },
+    {
+      "id": "KB4025218",
+      "kind": "update-exe",
+      "filename": "windowsserver2003-kb4025218-x64-custom-enu_c58ea3f1a4e71fcf141a4d45a058ae6640f73c11.exe",
+      "bytes": 721656,
+      "sha256": "6f43f4407bff6b54623f5cd47fb89098cc7ef0a889e49394cb2437a946bc95f2",
+      "catalog_update_id": "449d6bcc-f44e-41bb-95cc-111589530413",
+      "catalog_sha1": "c58ea3f1a4e71fcf141a4d45a058ae6640f73c11",
+      "url": "https://catalog.s.download.windowsupdate.com/c/msdownload/update/software/secu/2017/06/windowsserver2003-kb4025218-x64-custom-enu_c58ea3f1a4e71fcf141a4d45a058ae6640f73c11.exe"
+    },
+    {
+      "id": "KB4024402",
+      "kind": "update-exe",
+      "filename": "windowsserver2003-kb4024402-x64-custom-enu_fa6e1192eeeb28b9b35cf0c7358008c772224691.exe",
+      "bytes": 2066168,
+      "sha256": "1d6fb34180bacf8082b0cb30c1d062e0c5094bdb54e9b789fcf58dc05dcf81d0",
+      "catalog_update_id": "bb8d0475-1d2b-4bc6-a85d-ec521087babf",
+      "catalog_sha1": "fa6e1192eeeb28b9b35cf0c7358008c772224691",
+      "url": "https://catalog.s.download.windowsupdate.com/d/csa/csa/secu/2017/06/windowsserver2003-kb4024402-x64-custom-enu_fa6e1192eeeb28b9b35cf0c7358008c772224691.exe"
+    },
+    {
+      "id": "KB4019204",
+      "kind": "update-exe",
+      "filename": "windowsserver2003-kb4019204-x64-custom-enu_3eec1c1206737c36f6b3dae8ccde4b5de26e01a0.exe",
+      "bytes": 2564856,
+      "sha256": "0307a44b2f403e919a7615b0efeb62f361a6c81988286d85c70fd8911430f9b2",
+      "catalog_update_id": "f099f582-988c-45a0-bcfc-ae0b31222c4e",
+      "catalog_sha1": "3eec1c1206737c36f6b3dae8ccde4b5de26e01a0",
+      "url": "https://catalog.s.download.windowsupdate.com/c/csa/csa/secu/2017/05/windowsserver2003-kb4019204-x64-custom-enu_3eec1c1206737c36f6b3dae8ccde4b5de26e01a0.exe"
+    },
+    {
+      "id": "KB4500331",
+      "kind": "update-exe",
+      "filename": "windowsserver2003-kb4500331-x64-custom-enu_e2fd240c402134839cfa22227b11a5ec80ddafcf.exe",
+      "bytes": 710176,
+      "sha256": "d3d49dc82cd6ace28150bbc040431f7988f346385c1df533d043c6c9c30e4ae9",
+      "catalog_update_id": "b1c2b421-2367-46c0-b2b3-e003d19de834",
+      "catalog_sha1": "e2fd240c402134839cfa22227b11a5ec80ddafcf",
+      "url": "https://catalog.s.download.windowsupdate.com/d/csa/csa/secu/2019/04/windowsserver2003-kb4500331-x64-custom-enu_e2fd240c402134839cfa22227b11a5ec80ddafcf.exe"
+    }
+  ]
+}

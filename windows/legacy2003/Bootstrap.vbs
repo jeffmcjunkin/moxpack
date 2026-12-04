@@ -1,0 +1,462 @@
+Option Explicit
+' NT5-only bootstrap. Host acceptance and clone validation remain separate gates.
+Dim fso, shell, wmi, root, config, state, action, lockPath, lockFile, lastReceiptText, lastReceiptStage, helper
+Set fso = CreateObject("Scripting.FileSystemObject")
+Set shell = CreateObject("WScript.Shell")
+Set wmi = GetObject("winmgmts:{impersonationLevel=impersonate}!\\.\root\cimv2")
+root = "C:\Moxpack"
+lockPath = root & "\private\operation.lock"
+Set config = ReadIni(root & "\bootstrap.ini")
+If Not fso.FolderExists(root & "\private") Then fso.CreateFolder(root & "\private")
+Set state = CreateObject("Scripting.Dictionary")
+If fso.FileExists(root & "\private\state.ini") Then Set state = ReadIni(root & "\private\state.ini")
+action = "resume"
+If WScript.Arguments.Count <> 1 Then Fail "Exactly one action is required"
+action = LCase(WScript.Arguments(0))
+If action <> "bootstrap" And action <> "resume" And action <> "patch" And action <> "inventory" And action <> "status" And action <> "windows-update" And action <> "reboot" And action <> "seal" Then Fail "Unsupported action"
+Set helper = fso.OpenTextFile(root & "\WindowsUpdate.vbs",1,False)
+ExecuteGlobal helper.ReadAll : helper.Close
+If action = "inventory" Then Inventory : WScript.Quit 0
+If action = "status" Then Readiness : WScript.Quit 0
+If fso.FileExists(lockPath) Then Fail "An earlier operation lock remains; installation will not be replayed"
+Set lockFile = fso.CreateTextFile(lockPath, False, False)
+lockFile.WriteLine action : lockFile.Close
+If action = "bootstrap" Then Bootstrap
+If action = "resume" Then ResumeBoot
+If action = "patch" Then PatchNext
+If action = "windows-update" Then WindowsUpdate
+If action = "reboot" Then
+    If Value(state,"state.stage","") <> "ready" Then Fail "Guest is not ready for an audit reboot"
+    Receipt "audit-reboot", ",""passed"":true,""reboot_required"":true"
+    NormalReboot "audit-reboot"
+End If
+If action = "seal" Then Seal
+If fso.FileExists(lockPath) Then fso.DeleteFile lockPath, True
+If Len(lastReceiptText) > 0 Then EmitReceipt False
+WScript.Quit 0
+
+Function ReadIni(path)
+    Dim result, stream, line, section, equals, key
+    Set result = CreateObject("Scripting.Dictionary")
+    Set stream = fso.OpenTextFile(path, 1, False)
+    section = ""
+    Do Until stream.AtEndOfStream
+        line = Trim(stream.ReadLine)
+        If Len(line) > 0 Then
+            If Left(line, 1) = "[" And Right(line, 1) = "]" Then
+                section = Mid(line, 2, Len(line)-2)
+            Else
+                equals = InStr(line, "=")
+                If equals < 2 Or section = "" Then Err.Raise 5, , "Invalid INI structure"
+                key = section & "." & Left(line, equals-1)
+                If result.Exists(key) Then Err.Raise 5, , "Duplicate INI field"
+                result.Add key, Mid(line, equals+1)
+            End If
+        End If
+    Loop
+    stream.Close
+    Set ReadIni = result
+End Function
+
+Function Value(map, key, fallback)
+    Value = fallback
+    If map.Exists(key) Then Value = map(key)
+End Function
+
+Function Quote(value)
+    If InStr(value, Chr(34)) > 0 Or InStr(value, vbCr) > 0 Or InStr(value, vbLf) > 0 Then Fail "Invalid quoted argument"
+    Quote = Chr(34) & value & Chr(34)
+End Function
+
+Function Json(value)
+    Dim text, i, character, code
+    text = ""
+    If IsNull(value) Then Json = "null" : Exit Function
+    For i = 1 To Len(CStr(value))
+        character = Mid(CStr(value),i,1) : code = AscW(character)
+        If code < 0 Then code = code+65536
+        If code = 34 Or code = 92 Then
+            text = text & "\" & character
+        ElseIf code < 32 Or code > 126 Then
+            text = text & "\u" & Right("0000" & Hex(code),4)
+        Else
+            text = text & character
+        End If
+    Next
+    Json = Chr(34) & text & Chr(34)
+End Function
+
+Sub WriteText(path, text)
+    Dim temporary, stream
+    temporary = path & ".tmp"
+    Set stream = fso.CreateTextFile(temporary, True, False)
+    stream.Write text : stream.Close
+    If fso.FileExists(path) Then fso.DeleteFile path, True
+    fso.MoveFile temporary, path
+End Sub
+
+Sub Receipt(stage, fields)
+    Dim text
+    text = "{""schema_version"":1,""profile_id"":""server2003r2"",""action"":" & Json(action) & ",""stage"":" & Json(stage) & ",""boot_time"":" & Json(BootTime()) & ",""manifest_sha256"":" & Json(Hash(root & "\bootstrap.ini")) & fields & "}"
+    If Len(text) > 700000 Then Fail "Operation evidence exceeded its size bound"
+    WriteText root & "\" & stage & ".json", text
+    lastReceiptText = text
+    lastReceiptStage = stage
+    If Left(stage,14) = "windows-update" Then
+        WriteText root & "\windows-update.json",text
+        state("state.wu_receipt_sha256") = Hash(root & "\windows-update.json")
+    End If
+End Sub
+
+Sub SaveState(stage)
+    Dim text, key
+    state("state.stage") = stage
+    text = "[state]" & vbCrLf
+    For Each key In state.Keys
+        text = text & Mid(key, 7) & "=" & state(key) & vbCrLf
+    Next
+    WriteText root & "\private\state.ini", text
+End Sub
+
+Sub Fail(message)
+    WScript.StdErr.WriteLine "Moxpack NT5: " & message
+    WScript.Quit 1
+End Sub
+
+Function BootTime()
+    Dim os
+    For Each os In wmi.ExecQuery("SELECT LastBootUpTime FROM Win32_OperatingSystem")
+        BootTime = os.LastBootUpTime : Exit Function
+    Next
+    Fail "Boot evidence is unavailable"
+End Function
+
+Function Hash(path)
+    Dim process, result
+    ' Machine-readable output uses StdOut explicitly, including batch mode.
+    Set process = shell.Exec("cscript.exe //Nologo " & Quote(root & "\HashFile.js") & " " & Quote(path))
+    result = process.StdOut.ReadAll
+    If Right(result,2) = vbCrLf Then result = Left(result,Len(result)-2)
+    Do While process.Status = 0 : WScript.Sleep 100 : Loop
+    If process.ExitCode <> 0 Or Len(result) <> 64 Then Fail "File hash failed"
+    If Not WuMatches("^[a-f0-9]{64}$",result) Then Fail "File hash result is malformed"
+    Hash = LCase(result)
+End Function
+
+Function Reg(path, fallback)
+    Dim number
+    On Error Resume Next
+    Reg = shell.RegRead(path)
+    number = Err.Number
+    If number <> 0 Then Err.Clear : Reg = fallback
+    On Error GoTo 0
+    If number <> 0 And number <> -2147024894 And number <> -2147024893 Then Fail "Registry evidence query failed"
+End Function
+
+Function MachineSid()
+    Dim account, sid, matches
+    matches = 0
+    For Each account In wmi.ExecQuery("SELECT SID FROM Win32_UserAccount WHERE LocalAccount=True")
+        sid = account.SID
+        If Right(sid, 4) = "-500" Then MachineSid = Left(sid, Len(sid)-4) : matches = matches+1
+    Next
+    If matches <> 1 Then Fail "Exactly one built-in Administrator SID is required"
+End Function
+
+Sub VerifyPayload()
+    Dim i, section, path
+    For i = 0 To CLng(config("build.file_count"))-1
+        section = "file" & i & "."
+        path = root & "\" & config(section & "path")
+        If Not fso.FileExists(path) Then Fail "Pinned payload is missing"
+        If CDbl(fso.GetFile(path).Size) <> CDbl(config(section & "bytes")) Then Fail "Pinned payload size changed"
+        If Hash(path) <> config(section & "sha256") Then Fail "Pinned payload SHA-256 changed"
+    Next
+End Sub
+
+Sub NormalReboot(nextStage)
+    Dim operation
+    operation = "{""receipt_path"":" & Json(root & "\" & lastReceiptStage & ".json") & ",""receipt_sha256"":" & Json(Hash(root & "\" & lastReceiptStage & ".json")) & "}"
+    state("state.wu_complete") = "0"
+    state("state.wu_clean_scan_boot") = ""
+    state("state.previous_boot") = BootTime()
+    SaveState nextStage
+    Receipt "reboot-request", ",""passed"":true,""reboot_required"":true,""next_stage"":" & Json(nextStage) & ",""patch_index"":" & CLng(Value(state,"state.patch_index","0")) & ",""operation"":" & operation
+    If shell.Run("shutdown.exe /r /t 10", 0, True) <> 0 Then Fail "Normal reboot request failed"
+    If fso.FileExists(lockPath) Then fso.DeleteFile lockPath, True
+    EmitReceipt True
+    WScript.Quit 0
+End Sub
+
+Sub Bootstrap()
+    Dim code, driver, found, acl
+    If Value(state, "state.stage", "") <> "" Then Fail "Bootstrap has already been attempted"
+    Set acl = shell.Exec("cacls.exe C:\Moxpack\private /T /G Administrators:F SYSTEM:F")
+    acl.StdIn.WriteLine "Y" : acl.StdIn.Close
+    Do While acl.Status = 0 : WScript.Sleep 100 : Loop
+    If acl.ExitCode <> 0 Then Fail "Could not restrict private answer-file access"
+    VerifyPayload
+    ' NT5 setup must have installed this signed driver using its normal policy.
+    found = False
+    For Each driver In wmi.ExecQuery("SELECT DeviceName,IsSigned FROM Win32_PnPSignedDriver")
+        If InStr(1, driver.DeviceName, "VirtIO Serial", vbTextCompare) > 0 Then
+            If IsNull(driver.IsSigned) Then Fail "VirtIO serial signature evidence is absent"
+            If driver.IsSigned <> True Then Fail "VirtIO serial driver is not signed"
+            found = True
+        End If
+    Next
+    If Not found Then Fail "Signed NT5 VirtIO serial driver was not installed"
+    code = shell.Run("schtasks.exe /Create /TN MoxpackNT5Resume /SC ONSTART /RU SYSTEM /TR " & Quote("cscript.exe //B //Nologo C:\Moxpack\Bootstrap.vbs resume"), 0, True)
+    If code <> 0 Then Fail "Could not create the bounded startup continuation task"
+    SaveState "r2-installing"
+    ' Original R2Setup.chm requires cmd /c to wait for setup and documents /sr
+    ' to suppress its reboot; only NormalReboot owns the continuation boundary.
+    code = shell.Run("cmd.exe /d /s /c " & Quote(Quote(root & "\R2\CMPNENTS\R2\SETUP2.EXE") & " /q /a /sr"), 0, True)
+    Receipt "r2-install", ",""exit_code"":" & CStr(code)
+    If code <> 0 And code <> 3010 Then Fail "R2 component installation failed"
+    SaveState "qga-installing"
+    code = shell.Run("msiexec.exe /i " & Quote(root & "\packages\qga.msi") & " /qn /norestart /l*v " & Quote(root & "\qga-install.log"), 0, True)
+    Receipt "qga-install", ",""exit_code"":" & CStr(code)
+    If code <> 0 And code <> 3010 Then Fail "QGA installation failed"
+    NormalReboot "bootstrap-reboot"
+End Sub
+
+Sub ResumeBoot()
+    Dim stage, service, ready, count
+    stage = Value(state, "state.stage", "")
+    If stage = "sealed" Then FirstBoot : Exit Sub
+    If stage <> "bootstrap-reboot" And stage <> "patch-reboot" And stage <> "windows-update-reboot" And stage <> "audit-reboot" Then Fail "No completed operation authorizes resume"
+    If BootTime() = Value(state, "state.previous_boot", "") Then Fail "Expected a new boot before resuming"
+    If stage = "bootstrap-reboot" Then
+        If Reg("HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\R2Setup\Installed", 0) <> 1 Then Fail "R2 component installation did not persist"
+        ready = False
+        For count = 1 To 36
+            For Each service In wmi.ExecQuery("SELECT State,StartMode,ExitCode FROM Win32_Service WHERE Name='QEMU-GA'")
+                If service.State = "Running" Then ready = True
+                If service.StartMode <> "Auto" Or (service.ExitCode <> 0 And service.ExitCode <> 1077) Then Fail "QGA automatic service startup failed"
+            Next
+            If ready Then Exit For
+            WScript.Sleep 5000
+        Next
+        If Not ready Then Fail "QGA service is not running"
+        ' Handoff needs no automatic interactive sign-in.
+        shell.RegWrite "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\AutoAdminLogon", "0", "REG_SZ"
+        DeleteReg "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\DefaultPassword"
+        DeleteReg "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\AutoLogonCount"
+        state("state.patch_index") = 0
+    End If
+    SaveState "ready"
+    Receipt "ready", ",""passed"":true,""machine_sid"":" & Json(MachineSid())
+End Sub
+
+Sub PatchNext()
+    Dim index, prefix, path, kind, code, command
+    If Value(state, "state.stage", "") <> "ready" Then Fail "Guest is not ready for an update"
+    index = CLng(Value(state, "state.patch_index", "0"))
+    If index >= CLng(config("build.patch_count")) Then Fail "All declared updates were already attempted"
+    VerifyPayload
+    prefix = "patch" & index & "."
+    path = root & "\" & config(prefix & "path")
+    kind = config(prefix & "kind")
+    If kind <> "legacy-update" And InstalledKb(config(prefix & "id")) Then
+        state("state.patch_index") = index+1
+        state("state.wu_complete") = "0"
+        state("state.wu_clean_scan_boot") = ""
+        Receipt "patch-" & index, ",""passed"":true,""kb"":" & Json(config(prefix & "id")) & ",""exit_code"":null,""skipped_installed"":true,""evidence"":""Win32_QuickFixEngineering"",""patch_index_before"":" & index & ",""patch_index_after"":" & (index+1) & ",""reboot_required"":false"
+        SaveState "ready"
+        Exit Sub
+    End If
+    If kind = "update-exe" Then
+        command = Quote(path) & " /quiet /norestart"
+    ElseIf kind = "msi" Then
+        command = "msiexec.exe /i " & Quote(path) & " /qn /norestart /l*v " & Quote(root & "\patch-" & index & ".log")
+    ElseIf kind = "legacy-update" Then
+        command = Quote(path) & " /S /norestart"
+    Else
+        Fail "Unsupported installer kind"
+    End If
+    state("state.pending_patch") = config(prefix & "id")
+    state("state.wu_complete") = "0"
+    state("state.wu_clean_scan_boot") = ""
+    SaveState "patch-installing"
+    code = shell.Run(command, 0, True)
+    Receipt "patch-" & index, ",""passed"":" & WuBool(code=0 Or code=3010) & ",""kb"":" & Json(config(prefix & "id")) & ",""exit_code"":" & CStr(code) & ",""patch_index_before"":" & index & ",""patch_index_after"":" & (index+1) & ",""reboot_required"":" & WuBool(code=3010 Or config(prefix & "reboot_after")="1")
+    If code <> 0 And code <> 3010 Then Fail "Update failed; it will not be replayed"
+    state("state.patch_index") = index+1
+    state.Remove "state.pending_patch"
+    If code = 3010 Or config(prefix & "reboot_after") = "1" Then NormalReboot "patch-reboot"
+    SaveState "ready"
+End Sub
+
+Sub EmitReceipt(rebootRequired)
+    Dim path, embedded
+    path = root & "\" & lastReceiptStage & ".json"
+    If action = "windows-update" Then path = root & "\windows-update.json"
+    embedded = ""
+    If action = "seal" Then embedded = ",""receipt_text"":" & Json(lastReceiptText)
+    WScript.StdOut.WriteLine "{""schema_version"":1,""profile_id"":""server2003r2"",""action"":" & Json(action) & ",""stage"":" & Json(lastReceiptStage) & ",""manifest_sha256"":" & Json(Hash(root & "\bootstrap.ini")) & ",""boot_time"":" & Json(BootTime()) & ",""passed"":true,""patch_index"":" & CLng(Value(state,"state.patch_index","0")) & ",""pass"":" & CLng(Value(state,"state.wu_pass","0")) & ",""complete"":" & WuBool(Value(state,"state.wu_complete","0")="1") & ",""reboot_required"":" & WuBool(rebootRequired) & ",""receipt_path"":" & Json(path) & ",""receipt_sha256"":" & Json(Hash(path)) & embedded & "}"
+End Sub
+
+Function InstalledKb(kb)
+    Dim row
+    InstalledKb = False
+    For Each row In wmi.ExecQuery("SELECT HotFixID FROM Win32_QuickFixEngineering")
+        If UCase(Trim(row.HotFixID)) = UCase(kb) Then InstalledKb = True
+    Next
+End Function
+
+Function PendingFileRename()
+    Dim entries, entry
+    entries = Reg("HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\PendingFileRenameOperations",Empty)
+    PendingFileRename = False
+    If IsArray(entries) Then
+        For Each entry In entries
+            If Len(CStr(entry)) > 0 Then PendingFileRename = True
+        Next
+    ElseIf Not IsEmpty(entries) Then
+        Fail "Pending rename evidence has an unexpected registry type"
+    End If
+End Function
+
+Function NumberJson(value)
+    If IsNull(value) Or IsEmpty(value) Then NumberJson = "null" Else NumberJson = CStr(value)
+End Function
+
+Function KeyboardJson()
+    Dim registry, names, types, code, i, entry, text, separator
+    Set registry = GetObject("winmgmts:{impersonationLevel=impersonate}!\\.\root\default:StdRegProv")
+    code = registry.EnumValues(&H80000003,".DEFAULT\Keyboard Layout\Preload",names,types)
+    If code <> 0 Or IsNull(names) Then Fail "Default keyboard evidence is unavailable"
+    text = "[" : separator = ""
+    For i = 0 To UBound(names)
+        If types(i) <> 1 Then Fail "Keyboard preload has an unexpected registry type"
+        code = registry.GetStringValue(&H80000003,".DEFAULT\Keyboard Layout\Preload",names(i),entry)
+        If code <> 0 Then Fail "Keyboard preload could not be measured"
+        text = text & separator & Json(entry) : separator = ","
+    Next
+    KeyboardJson = text & "]"
+End Function
+
+Function CleanupJson()
+    Dim files, path, present, separator
+    files = Array("C:\Sysprep\Sysprep.inf", "C:\WINDOWS\system32\$winnt$.inf", "C:\WINDOWS\system32\winnt.sif", root & "\private\Sysprep.inf")
+    present = "[" : separator = ""
+    For Each path In files
+        If fso.FileExists(path) Then present = present & separator & Json(path) : separator = ","
+    Next
+    CleanupJson = "{""answer_files"":" & present & "],""default_password_present"":" & WuBool(Not IsEmpty(Reg("HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\DefaultPassword",Empty))) & ",""auto_admin_logon"":" & Json(Reg("HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\AutoAdminLogon","missing")) & ",""resume_task_present"":" & WuBool(fso.FileExists(shell.ExpandEnvironmentStrings("%WINDIR%\Tasks\MoxpackNT5Resume.job"))) & "}"
+End Function
+
+Sub Readiness()
+    WScript.StdOut.WriteLine "{""schema_version"":1,""profile_id"":""server2003r2"",""action"":""status"",""stage"":" & Json(Value(state,"state.stage","")) & ",""manifest_sha256"":" & Json(Hash(root & "\bootstrap.ini")) & ",""boot_time"":" & Json(BootTime()) & ",""system_setup"":" & NumberJson(Reg("HKLM\SYSTEM\Setup\SystemSetupInProgress",Null)) & ",""mini_setup"":" & NumberJson(Reg("HKLM\SYSTEM\Setup\MiniSetupInProgress",0)) & ",""first_boot_receipt_present"":" & WuBool(fso.FileExists(root & "\first-boot.json")) & ",""operation_lock_present"":" & WuBool(fso.FileExists(lockPath)) & "}"
+End Sub
+
+Sub Inventory()
+    Dim os, row, fixes, separator, text, service, signedDrivers, activation, count, qga, info, kernel, regional, pending, wu
+    fixes = "[" : separator = ""
+    For Each row In wmi.ExecQuery("SELECT HotFixID FROM Win32_QuickFixEngineering")
+        If Not IsNull(row.HotFixID) Then
+            fixes = fixes & separator & Json(row.HotFixID) : separator = ","
+        End If
+    Next
+    fixes = fixes & "]"
+    count = 0 : activation = ""
+    For Each row In wmi.ExecQuery("SELECT RemainingEvaluationPeriod,ActivationRequired,RemainingGracePeriod FROM Win32_WindowsProductActivation")
+        count = count+1
+        activation = ",""remaining_evaluation_period"":" & NumberJson(row.RemainingEvaluationPeriod) & ",""activation_required"":" & NumberJson(row.ActivationRequired) & ",""remaining_grace_period"":" & NumberJson(row.RemainingGracePeriod)
+    Next
+    activation = "{""instances"":" & count & activation & "}"
+    count = 0 : qga = ""
+    For Each service In wmi.ExecQuery("SELECT State,StartMode,PathName FROM Win32_Service WHERE Name='QEMU-GA'")
+        count = count+1
+        qga = ",""state"":" & Json(service.State) & ",""start_mode"":" & Json(service.StartMode) & ",""path"":" & Json(service.PathName)
+    Next
+    qga = "{""instances"":" & count & qga & "}"
+    signedDrivers = "[" : separator = ""
+    For Each row In wmi.ExecQuery("SELECT DeviceName,DeviceID,DriverVersion,InfName,IsSigned FROM Win32_PnPSignedDriver")
+        If Not IsNull(row.DeviceName) Then
+            If InStr(1,row.DeviceName,"VirtIO Serial",vbTextCompare) > 0 Then
+                signedDrivers = signedDrivers & separator & "{""device_name"":" & Json(row.DeviceName) & ",""device_id"":" & Json(row.DeviceID) & ",""driver_version"":" & Json(row.DriverVersion) & ",""inf_name"":" & Json(row.InfName) & ",""is_signed"":" & LCase(CStr(row.IsSigned)) & "}" : separator = ","
+            End If
+        End If
+    Next
+    signedDrivers = signedDrivers & "]"
+    Set info = CreateObject("Microsoft.Update.SystemInfo")
+    pending = "{""wua"":" & WuBool(info.RebootRequired) & ",""pending_file_rename"":" & WuBool(PendingFileRename()) & ",""update_exe_volatile"":" & NumberJson(Reg("HKLM\SOFTWARE\Microsoft\Updates\UpdateExeVolatile",0)) & ",""system_setup"":" & NumberJson(Reg("HKLM\SYSTEM\Setup\SystemSetupInProgress",Null)) & ",""mini_setup"":" & NumberJson(Reg("HKLM\SYSTEM\Setup\MiniSetupInProgress",0)) & "}"
+    regional = "{""timezone_bias"":" & NumberJson(Reg("HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation\Bias",Null)) & ",""timezone_standard_name"":" & Json(Reg("HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation\StandardName",Null)) & ",""system_locale"":" & Json(Reg("HKLM\SYSTEM\CurrentControlSet\Control\Nls\Language\Default",Null)) & ",""culture"":" & Json(Reg("HKU\.DEFAULT\Control Panel\International\Locale",Null)) & ",""keyboard_layouts"":" & KeyboardJson() & "}"
+    kernel = shell.ExpandEnvironmentStrings("%WINDIR%\system32\ntoskrnl.exe")
+    kernel = "{""file_version"":" & Json(fso.GetFileVersion(kernel)) & ",""sha256"":" & Json(Hash(kernel)) & "}"
+    wu = "{""pass"":" & CLng(Value(state,"state.wu_pass","0")) & ",""complete"":" & WuBool(Value(state,"state.wu_complete","0")="1") & ",""clean_scan_boot"":" & Json(Value(state,"state.wu_clean_scan_boot","")) & ",""receipt_sha256"":" & Json(Value(state,"state.wu_receipt_sha256","")) & "}"
+    For Each os In wmi.ExecQuery("SELECT Caption,Version,ServicePackMajorVersion,ProductType,LastBootUpTime FROM Win32_OperatingSystem")
+        text = "{""schema_version"":1,""profile_id"":""server2003r2"",""acceptance"":false,""stage"":" & Json(Value(state,"state.stage","")) & ",""architecture"":" & Json(shell.ExpandEnvironmentStrings("%PROCESSOR_ARCHITECTURE%")) & ",""caption"":" & Json(os.Caption) & ",""version"":" & Json(os.Version) & ",""service_pack"":" & os.ServicePackMajorVersion & ",""product_type"":" & os.ProductType & ",""boot_time"":" & Json(os.LastBootUpTime) & ",""machine_sid"":" & Json(MachineSid()) & ",""manifest_sha256"":" & Json(Hash(root & "\bootstrap.ini")) & ",""patch_index"":" & CLng(Value(state,"state.patch_index","0")) & ",""patch_count"":" & CLng(config("build.patch_count")) & ",""hotfix_ids"":" & fixes & ",""r2_installed"":" & NumberJson(Reg("HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\R2Setup\Installed",Null)) & ",""kernel"":" & kernel & ",""activation"":" & activation & ",""regional"":" & regional & ",""pending_reboot"":" & pending & ",""qga"":" & qga & ",""signed_vioserial"":" & signedDrivers & ",""windows_update"":" & wu & ",""cleanup"":" & CleanupJson() & "}"
+        WriteText root & "\inventory.json", text
+        WScript.StdOut.WriteLine text
+        Exit Sub
+    Next
+    Fail "Operating system evidence is unavailable"
+End Sub
+
+Sub Seal()
+    Dim approval, code
+    If Value(state,"state.stage","") <> "ready" Or CLng(Value(state,"state.patch_index","0")) <> CLng(config("build.patch_count")) Then Fail "Declared patch stages are incomplete"
+    If Value(state,"state.wu_complete","0") <> "1" Or Value(state,"state.wu_clean_scan_boot","") <> BootTime() Then Fail "A successful clean Windows Update scan on this boot is required"
+    If Not fso.FileExists(root & "\windows-update.json") Then Fail "Final Windows Update evidence is missing"
+    If Hash(root & "\windows-update.json") <> Value(state,"state.wu_receipt_sha256","") Then Fail "Final Windows Update evidence changed"
+    ' Only the host's complete NT5 audit may authorize this stage. Inventory is
+    ' deliberately not an audit pass, and no approval is generated by this code.
+    Set approval = ReadIni(root & "\private\seal-approval.ini")
+    If Value(approval,"audit.passed","") <> "true" Then Fail "Host audit has not passed"
+    If Value(approval,"audit.manifest_sha256","") <> Hash(root & "\bootstrap.ini") Then Fail "Host audit manifest differs"
+    If Value(approval,"audit.inventory_sha256","") <> Hash(root & "\inventory.json") Then Fail "Host audit inventory differs"
+    If Value(approval,"audit.audit_sha256","") <> Hash(root & "\audit.json") Then Fail "Host audit receipt differs"
+    If Value(approval,"audit.machine_sid","") <> MachineSid() Then Fail "Host audit machine identity differs"
+    If Value(approval,"audit.boot_time","") <> BootTime() Then Fail "Host audit boot identity differs"
+    VerifyPayload
+    If fso.FolderExists("C:\Sysprep") Then Fail "Sysprep staging directory already exists"
+    fso.CreateFolder "C:\Sysprep"
+    fso.CopyFile root & "\sysprep\*", "C:\Sysprep\", False
+    fso.CopyFile root & "\private\Sysprep.inf", "C:\Sysprep\Sysprep.inf", False
+    state("state.source_sid") = MachineSid()
+    state("state.source_boot") = BootTime()
+    state("state.source_audit_sha256") = Hash(root & "\audit.json")
+    SaveState "sealed"
+    Receipt "seal-request", ",""host_audit_passed"":true,""sysprep_completion_verified"":false,""requires_fresh_clone_proof"":true,""source_sid"":" & Json(MachineSid()) & ",""source_boot"":" & Json(BootTime()) & ",""source_audit_sha256"":" & Json(state("state.source_audit_sha256"))
+    fso.DeleteFile root & "\private\Sysprep.inf", True
+    If fso.FileExists(lockPath) Then fso.DeleteFile lockPath, True
+    ' wait=False confirms process launch only. NT5's supported shutdown can end
+    ' the parent before exit collection; only a fresh clone proves resealing.
+    code = shell.Run("C:\Sysprep\sysprep.exe -mini -reseal -quiet -forceshutdown", 0, False)
+    If code <> 0 Then Fail "Sysprep process could not be launched"
+    EmitReceipt False
+    WScript.Quit 0
+End Sub
+
+Sub DeleteReg(path)
+    Dim number
+    On Error Resume Next
+    shell.RegDelete path
+    number = Err.Number : Err.Clear
+    On Error GoTo 0
+    If number <> 0 And number <> -2147024894 And number <> -2147024893 Then Fail "Temporary registry cleanup failed"
+End Sub
+
+Sub FirstBoot()
+    Dim attempts, sid, files, path
+    For attempts = 1 To 180
+        If Reg("HKLM\SYSTEM\Setup\SystemSetupInProgress", 1) = 0 And Reg("HKLM\SYSTEM\Setup\MiniSetupInProgress", 0) = 0 Then Exit For
+        WScript.Sleep 10000
+    Next
+    If attempts > 180 Then Fail "Mini-Setup did not complete within its deadline"
+    sid = MachineSid()
+    If sid = Value(state,"state.source_sid","") Or BootTime() = Value(state,"state.source_boot","") Then Fail "Clone has not generalized to a new SID and boot"
+    shell.RegWrite "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\AutoAdminLogon", "0", "REG_SZ"
+    DeleteReg "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\DefaultPassword"
+    DeleteReg "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\AutoLogonCount"
+    files = Array("C:\Sysprep\Sysprep.inf", "C:\WINDOWS\system32\$winnt$.inf", "C:\WINDOWS\system32\winnt.sif", root & "\private\Sysprep.inf")
+    For Each path In files
+        If fso.FileExists(path) Then fso.DeleteFile path, True
+    Next
+    If shell.Run("schtasks.exe /Delete /TN MoxpackNT5Resume /F", 0, True) <> 0 Then Fail "Startup continuation task could not be removed"
+    SaveState "first-boot-complete"
+    Receipt "first-boot", ",""passed"":true,""machine_sid"":" & Json(sid) & ",""source_sid"":" & Json(state("state.source_sid")) & ",""source_boot"":" & Json(state("state.source_boot")) & ",""source_audit_sha256"":" & Json(state("state.source_audit_sha256")) & ",""system_setup"":" & Reg("HKLM\SYSTEM\Setup\SystemSetupInProgress",1) & ",""mini_setup"":" & Reg("HKLM\SYSTEM\Setup\MiniSetupInProgress",0) & ",""cleanup"":" & CleanupJson()
+End Sub

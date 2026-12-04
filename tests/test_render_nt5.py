@@ -1,0 +1,167 @@
+"""Validate the private NT5 overlay from complete pinned media inventories."""
+import copy
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('render_nt5', ROOT / 'tools/render_nt5.py')
+render = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(render)
+
+
+class Nt5RendererTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        self.cd1, self.cd2 = self.base/'cd1', self.base/'cd2'
+        self.cd1.mkdir(); self.cd2.mkdir()
+        self.write(self.cd1/'AMD64/TXTSETUP.SIF', b'fixture')
+        self.write(self.cd1/'AMD64/UTOPIA~1.WA_', b'tilde 8.3 name')
+        self.write(self.cd1/'EMPTY.TXT', b'')
+        self.write(self.cd2/'CMPNENTS/R2/SETUP2.EXE', b'fixture R2')
+        files = []
+        for i, destination in enumerate(sorted(render.REQUIRED)):
+            source = self.base/'inputs'/str(i)
+            content = b'NTamd64.5.2\r\nCatalogFile = vioser.cat\r\n' if destination.endswith('.inf') else b'fixture payload'
+            self.write(source, content)
+            files.append(dict(self.pin(source), destination=destination))
+        for destination in ['patches/legacyupdate.exe','patches/KB4500331.exe']:
+            source = self.base/'inputs'/Path(destination).name
+            self.write(source,b'fixture package')
+            files.append(dict(self.pin(source),destination=destination))
+        media = {}
+        for disc, tree in [('cd1',self.cd1),('cd2',self.cd2)]:
+            source = self.base/(disc+'.iso'); self.write(source,b'fixture ISO')
+            media[disc] = dict(self.pin(source),tree_files=self.inventory(tree))
+        self.manifest = dict(schema_version=1,profile_id='server2003r2',architecture='amd64',edition='Enterprise',channel='retail',computer_name='MOXPACK-NT5',patch_ceiling='2015-07-15',media=media,files=files,public_update_exceptions=['KB4500331'],patches=[dict(id='LegacyUpdate-1.14.1',kind='legacy-update',path='patches/legacyupdate.exe',reboot_after=True),dict(id='KB4500331',kind='update-exe',path='patches/KB4500331.exe',reboot_after=True)])
+        self.key = 'AAAAA-BBBBB-CCCCC-DDDDD-EEEEE'
+        self.password = 'FixturePassword123!'
+
+    def write(self,path,content):
+        path.parent.mkdir(parents=True,exist_ok=True); path.write_bytes(content)
+
+    def pin(self,path):
+        return dict(source=str(path),bytes=path.stat().st_size,sha256=render.digest(path))
+
+    def inventory(self,tree):
+        return [dict(path=p.relative_to(tree).as_posix(),bytes=p.stat().st_size,sha256=render.digest(p)) for p in sorted(tree.rglob('*')) if p.is_file()]
+
+    def prepare(self,manifest=None,name='out'):
+        return render.prepare(manifest or self.manifest,self.cd1,self.cd2,self.key,self.password,self.base/name)
+
+    def test_complete_overlay_is_private_and_does_not_claim_runtime_acceptance(self):
+        result = self.prepare()
+        out = self.base/'out'; payload=out/'overlay/$OEM$/$1/Moxpack'
+        proof=json.loads((out/'provenance.json').read_text())
+        self.assertFalse(result['runtime_verified']); self.assertFalse(proof['runtime_verified'])
+        for p in out.rglob('*'):
+            self.assertEqual(p.stat().st_mode & 0o077,0,p)
+        answer=(out/'overlay/AMD64/WINNT.SIF').read_text()
+        final=(payload/'private/Sysprep.inf').read_text()
+        self.assertIn(self.key,answer); self.assertIn(self.password,answer)
+        self.assertIn('AutoLogon=No',final); self.assertNotIn('DriverSigningPolicy',answer)
+        self.assertIn('2015-07-15',(payload/'bootstrap.ini').read_text())
+        self.assertIn('legacy-update',(payload/'bootstrap.ini').read_text())
+        self.assertIn('public_update_exceptions=KB4500331',(payload/'bootstrap.ini').read_text())
+        for row in proof['payload']:
+            self.assertEqual(render.digest(payload/row['path']),row['sha256'])
+            self.assertNotIn('private/',row['path'])
+        self.assertNotIn(self.key,(out/'provenance.json').read_text())
+        self.assertNotIn(self.password,(payload/'bootstrap.ini').read_text())
+        self.assertEqual((payload/'R2/CMPNENTS/R2/SETUP2.EXE').read_bytes(),b'fixture R2')
+
+    def test_same_inputs_produce_identical_bytes(self):
+        self.prepare(name='a'); self.prepare(name='b')
+        self.assertEqual(self.inventory(self.base/'a'),self.inventory(self.base/'b'))
+
+    def test_lowercase_media_extraction_is_supported(self):
+        (self.cd1/'AMD64').rename(self.cd1/'amd64')
+        (self.cd2/'CMPNENTS').rename(self.cd2/'cmpnents')
+        self.manifest['media']['cd1']['tree_files']=self.inventory(self.cd1)
+        self.manifest['media']['cd2']['tree_files']=self.inventory(self.cd2)
+        self.prepare()
+
+    def test_zero_length_media_and_original_tilde_names_are_supported(self):
+        self.prepare()
+        self.assertEqual(render.relative('AMD64/UTOPIA~4.WA_'),'AMD64/UTOPIA~4.WA_')
+
+    def test_changed_tree_file_fails_before_output(self):
+        (self.cd1/'EMPTY.TXT').write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError,'size'): self.prepare()
+        self.assertFalse((self.base/'out').exists())
+
+    def test_unlisted_tree_file_is_rejected(self):
+        self.write(self.cd2/'extra.txt',b'x')
+        with self.assertRaisesRegex(ValueError,'complete file manifest'): self.prepare()
+
+    def test_media_symlink_rejected_even_when_pinned(self):
+        (self.cd1/'alias').symlink_to(self.cd1/'EMPTY.TXT')
+        self.manifest['media']['cd1']['tree_files']=self.inventory(self.cd1)
+        with self.assertRaisesRegex(ValueError,'symlinks'): self.prepare()
+
+    def test_private_inputs_reject_public_mode_and_symlinks(self):
+        p=self.base/'private'; p.write_text(self.password); p.chmod(0o600)
+        self.assertEqual(render.read_private(p,'Password'),self.password)
+        p.chmod(0o644)
+        with self.assertRaisesRegex(ValueError,'private'): render.read_private(p,'Password')
+        p.chmod(0o600); alias=self.base/'alias'; alias.symlink_to(p)
+        with self.assertRaisesRegex(ValueError,'private'): render.read_private(alias,'Password')
+
+    def test_windows_reserved_and_traversal_paths_rejected(self):
+        for value in ['CON','aux.txt','drivers/LPT1.sys','COM9.foo','../secret','/absolute','a/../b','a//b','a.','a ','a:b']:
+            with self.subTest(value=value), self.assertRaises(ValueError): render.relative(value)
+
+    def test_payload_case_collision_rejected(self):
+        self.manifest['files'].append(dict(self.manifest['files'][0],destination=self.manifest['files'][0]['destination'].upper()))
+        with self.assertRaisesRegex(ValueError,'case-colliding'): self.prepare()
+
+    def test_unpinned_payload_change_rejected(self):
+        Path(self.manifest['files'][0]['source']).write_bytes(b'changed')
+        with self.assertRaises(ValueError): self.prepare()
+
+    def test_package_arguments_cannot_be_injected(self):
+        self.manifest['patches'][0]['arguments']='/unsupported'
+        with self.assertRaisesRegex(ValueError,'command strings'): self.prepare()
+
+    def test_bootstrap_must_be_first_and_exact_version(self):
+        self.manifest['patches'].reverse()
+        with self.assertRaisesRegex(ValueError,'first'): self.prepare()
+        self.manifest['patches'].reverse();self.manifest['patches'][0]['id']='LegacyUpdate-other'
+        with self.assertRaisesRegex(ValueError,'identifier'): self.prepare()
+
+    def test_public_exception_must_be_explicit_pinned_kb(self):
+        for value in [['KB9999999'],['KB4500331','KB4500331'],['LegacyUpdate-1.14.1'],'KB4500331']:
+            self.manifest['public_update_exceptions']=value
+            with self.subTest(value=value),self.assertRaisesRegex(ValueError,'exceptions'): self.prepare()
+
+    def test_cutoff_cannot_silently_include_paid_updates(self):
+        self.manifest['patch_ceiling']='2020-01-15'
+        with self.assertRaisesRegex(ValueError,'2015-07-15'): self.prepare()
+
+    def test_existing_output_is_never_overwritten(self):
+        self.prepare()
+        before=self.inventory(self.base/'out')
+        with self.assertRaisesRegex(ValueError,'new private'): self.prepare()
+        self.assertEqual(before,self.inventory(self.base/'out'))
+
+    def test_hash_engine_matches_sha256_across_chunk_and_padding_boundaries(self):
+        script="""const Sha=require(process.argv[1]); const crypto=require('crypto');
+for(const size of [0,1,55,56,63,64,65,1024,1048577]) {
+ const bytes=Buffer.alloc(size); for(let i=0;i<size;i++)bytes[i]=i%251;
+ for(const chunk of [1,63,64,1025,1048576]) {
+  if(size>1024 && chunk<64)continue;
+  const h=new Sha();for(let i=0;i<size;i+=chunk)h.update(Array.from(bytes.subarray(i,i+chunk)));
+  if(h.digest()!==crypto.createHash('sha256').update(bytes).digest('hex'))throw Error(size+':'+chunk);
+ }
+} """
+        subprocess.run(['node','-e',script,str(ROOT/'windows/legacy2003/HashFile.js')],check=True)
+
+
+if __name__ == '__main__': unittest.main()

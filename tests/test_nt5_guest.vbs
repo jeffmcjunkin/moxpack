@@ -1,0 +1,164 @@
+Option Explicit
+' Run on an isolated Windows test VM with a directory containing the three
+' legacy2003 scripts. Exercises real WSH syntax, JSON, WUA callbacks and policy.
+Dim fso, shell, wmi, root, config, state, action, lockPath, lastReceiptText, lastReceiptStage, text, stream, tests
+Set fso = CreateObject("Scripting.FileSystemObject")
+Set shell = CreateObject("WScript.Shell")
+Set wmi = GetObject("winmgmts:{impersonationLevel=impersonate}!\\.\root\cimv2")
+If WScript.Arguments.Count < 1 Or WScript.Arguments.Count > 2 Then WScript.Quit 2
+root = WScript.Arguments(0)
+Set stream = fso.OpenTextFile(root & "\Bootstrap.vbs",1,False)
+text = stream.ReadAll : stream.Close
+ExecuteGlobal Mid(text,InStr(text,"Function ReadIni("))
+Set stream = fso.OpenTextFile(root & "\WindowsUpdate.vbs",1,False)
+ExecuteGlobal stream.ReadAll : stream.Close
+Set config = CreateObject("Scripting.Dictionary")
+Set state = CreateObject("Scripting.Dictionary")
+config("build.public_update_exceptions") = "KB4500331"
+config("build.wu_pass_timeout_seconds") = "60"
+tests = 0
+Class WaitFixture
+    Public finished, aborts, failStatus
+    Private Sub Class_Initialize
+        finished = False : aborts = 0 : failStatus = False
+    End Sub
+    Public Property Get IsCompleted
+        If failStatus Then Err.Raise vbObjectError+700, , "Unrecognized fixture COM error"
+        IsCompleted = finished
+    End Property
+    Public Sub RequestAbort
+        aborts = aborts+1 : finished = True
+    End Sub
+End Class
+Dim waitJob
+If WScript.Arguments.Count = 2 Then
+    If WScript.Arguments(1) = "status" Then
+        action = "status"
+        state("state.stage") = "sealed"
+        lockPath = root & "\private\operation.lock"
+        WriteText root & "\bootstrap.ini","[fixture]" & vbCrLf & "test=status"
+        Readiness
+        WScript.Quit 0
+    End If
+    If WScript.Arguments(1) = "receipt" Then
+        action = "seal"
+        WriteText root & "\bootstrap.ini","[fixture]" & vbCrLf & "test=receipt"
+        Receipt "seal-request", ",""host_audit_passed"":true,""sysprep_completion_verified"":false"
+        EmitReceipt False
+        WScript.Quit 0
+    End If
+    If WScript.Arguments(1) <> "timeout" Then WScript.Quit 2
+    config("build.wu_pass_timeout_seconds") = "0"
+    state("state.wu_pass") = "1"
+    action = "windows-update"
+    WriteText root & "\bootstrap.ini","[fixture]" & vbCrLf & "test=bounded-timeout"
+    Set waitJob = New WaitFixture
+    WuAwait waitJob,Now,"fixture"
+    WScript.Quit 2
+End If
+
+Sub AssertEqual(actual,expected,label)
+    If actual <> expected Then WScript.StdErr.WriteLine label & ": " & actual : WScript.Quit 1
+    tests = tests+1
+End Sub
+
+Class FakeIdentity
+    Public UpdateID, RevisionNumber
+End Class
+Class FakeCategory
+    Public Name, CategoryID
+End Class
+Class FakeUpdate
+    Public Categories, KBArticleIDs, Title, LastDeploymentChangeTime, Identity, IsHidden, EulaAccepted
+End Class
+Class FakeResult
+    Public ResultCode, HResult, Item
+    Public Function GetUpdateResult(index)
+        Set GetUpdateResult = Item
+    End Function
+End Class
+Class FakeUpdates
+    Public Count
+End Class
+
+Dim update, identity, category, result, perUpdate, collection, number, decision
+Set update = New FakeUpdate
+Set identity = New FakeIdentity
+identity.UpdateID = "00000000-0000-0000-0000-000000000001" : identity.RevisionNumber = 3
+Set update.Identity = identity
+update.Categories = Array() : update.KBArticleIDs = Array("1234567")
+update.IsHidden = False : update.EulaAccepted = False
+update.Title = "2015-07 Security Update (KB1234567)"
+update.LastDeploymentChangeTime = DateSerial(2026,1,1)
+AssertEqual WuDisposition(update),"include:ordinary_public_release_month","republished ordinary update"
+update.Title = "2017-01 Security Update (KB1234567)"
+AssertEqual WuDisposition(update),"exclude:release_month_after_ordinary_public_support","later ordinary update"
+update.Title = "Security Update (KB1234567)"
+AssertEqual WuDisposition(update),"review:undated_post_eos_public_applicability_requires_review","undated revised update"
+update.LastDeploymentChangeTime = DateSerial(2015,7,14)
+AssertEqual WuDisposition(update),"include:published_before_end_of_public_support","original cutoff"
+update.LastDeploymentChangeTime = DateSerial(2026,1,1)
+update.KBArticleIDs = Array("4500331")
+AssertEqual WuDisposition(update),"include:explicit_public_package","explicit exception"
+update.KBArticleIDs = Array("1234567")
+update.Title = "2026-01 Windows Malicious Software Removal Tool x64"
+AssertEqual WuDisposition(update),"include:independently_serviced_public_tool_or_definitions","public tool"
+update.Title = "2026-01 Definition Update"
+AssertEqual WuDisposition(update),"include:independently_serviced_public_tool_or_definitions","public definitions"
+update.Title = "Extended Security Updates"
+AssertEqual WuDisposition(update),"exclude:extended_security_update_entitlement","ESU excluded"
+Set category = New FakeCategory : category.Name = "Upgrades" : category.CategoryID = "other"
+update.Categories = Array(category)
+AssertEqual WuDisposition(update),"exclude:operating_system_upgrade_not_current_release_patch","upgrade excluded"
+AssertEqual Json("a" & vbLf & ChrW(&H2028) & Chr(34) & "\"),Chr(34) & "a\u000A\u2028\" & Chr(34) & "\\" & Chr(34),"ASCII JSON escaping"
+AssertEqual Json(Null),"null","null JSON"
+AssertEqual WuIso(DateSerial(2015,7,14)),"2015-07-14T00:00:00","ISO date"
+AssertEqual Reg("HKLM\SOFTWARE\MoxpackTestMissingValue\Absent","fallback"),"fallback","missing registry value"
+Set result = New FakeResult : Set perUpdate = New FakeResult : Set collection = New FakeUpdates
+result.ResultCode = 2 : result.HResult = 0 : perUpdate.ResultCode = 2 : perUpdate.HResult = 0
+Set result.Item = perUpdate : collection.Count = 1
+WuRequireSuccess result,collection,"fixture"
+tests = tests+1
+perUpdate.ResultCode = 3
+On Error Resume Next
+WuRequireSuccess result,collection,"fixture"
+number = Err.Number : Err.Clear
+On Error GoTo 0
+AssertEqual number,vbObjectError+211,"partial per-update result is fatal"
+perUpdate.ResultCode = 2 : result.HResult = -1
+On Error Resume Next
+WuRequireSuccess result,collection,"fixture"
+number = Err.Number : Err.Clear
+On Error GoTo 0
+AssertEqual number,vbObjectError+210,"nonzero overall HRESULT is fatal"
+
+Set waitJob = New WaitFixture
+waitJob.finished = True
+WuAwait waitJob,Now,"fixture"
+AssertEqual waitJob.aborts,0,"completed job is not aborted"
+waitJob.failStatus = True
+On Error Resume Next
+WuAwait waitJob,Now,"fixture"
+number = Err.Number : Err.Clear
+On Error GoTo 0
+AssertEqual number,vbObjectError+700,"unrecognized COM failure is propagated"
+AssertEqual waitJob.aborts,0,"unrecognized COM failure is not retried"
+
+WriteText root & "\hash-fixture.txt","abc"
+AssertEqual Hash(root & "\hash-fixture.txt"),"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","native hash process and CRLF"
+
+' Native asynchronous callback wiring with a read-only offline cache search.
+Dim session, searcher, callback, job, started
+Set session = CreateObject("Microsoft.Update.Session")
+Set searcher = session.CreateUpdateSearcher
+searcher.Online = False
+Set callback = New MoxpackWuCallback
+Set job = searcher.BeginSearch("IsInstalled=1 and UpdateID='00000000-0000-0000-0000-000000000000'",callback,Empty)
+started = Now
+Do Until job.IsCompleted
+    If DateDiff("s",started,Now) > 60 Then job.RequestAbort : WScript.Quit 1
+    WScript.Sleep 100
+Loop
+Set result = searcher.EndSearch(job)
+AssertEqual result.ResultCode,2,"native asynchronous WUA search"
+WScript.StdOut.WriteLine "NT5 guest helper checks passed: " & tests

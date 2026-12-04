@@ -47,6 +47,49 @@ architecture, and retail/volume/OEM media channel. Newer Windows Server generic
 KMS setup keys do not apply. The key and generated installation media remain in
 private ignored storage, and are redacted from ordinary build output.
 
+The initial automated profile targets **Enterprise x64 SP2 retail/MSDN**. Its
+two original-media SHA-256 pins are in `patches/nt5.json`; other editions and
+channels need a separately reviewed media profile. On the Linux runner, install
+`xorriso` and `7z`/`7zz`, then configure these private entries:
+
+```json
+"server2003r2": {
+  "edition": "Enterprise",
+  "channel": "retail",
+  "cd1_path": "/private/en_win_srv_2003_r2_enterprise_x64_with_sp2_cd1_x13-06188.iso",
+  "cd2_path": "/private/en_win_srv_2003_r2_enterprise_x64_with_sp2_cd2_x13-68588.iso",
+  "product_key_file": "/private/server2003r2-key.txt"
+}
+```
+
+The key file must belong to the runner's account and have mode `0600` or narrower.
+Relative paths resolve against the configuration file. `./moxpack.sh build
+server2003r2` verifies both discs, obtains pinned official Fedora drivers and
+agent media, expands the matching Microsoft deployment tools, and makes a
+private installation DVD. The remaster preserves and independently verifies the
+original BIOS boot image and all original files. Packer installs it using IDE
+storage and an inbox Intel e1000 driver. No console setup steps are expected.
+
+The separate NT5 provisioner uses the QEMU guest agent and Windows Script Host;
+it does not require installing PowerShell or enabling WinRM on Server 2003.
+[Legacy Update](https://legacyupdate.net/help/compatibility) provides the update
+service compatibility layer; actual updates remain Microsoft packages. The
+installer version and hash are pinned, and it runs with documented
+[`/S /norestart` flags](https://legacyupdate.net/help/flags). The guest records
+update identities, results and excluded offers, reboots normally, and repeats
+scans to convergence. The ordinary cutoff is July 14, 2015, supplemented by the
+explicit public fixes in Microsoft's [June 2017 older-platform guidance](https://support.microsoft.com/help/4025687)
+and [May 2019 update](https://support.microsoft.com/help/4500331). Installation of
+the last published fix alone is insufficient to establish the patch baseline.
+
+The build must pass its complete audit, another normal reboot and audit, and
+then matching NT5 Sysprep. A separate clone must prove a new machine SID,
+completed Mini-Setup, retained patch state, and removal of private answer files.
+Powering off the source alone is insufficient. Successful clone verification
+also removes the private installation DVD from Proxmox storage and the run
+directory. Failed runs retain their private evidence for diagnosis. Keep about
+8 GiB free on the runner for the additional NT5 media work.
+
 Existing profile VM IDs remain unchanged. With the default base 9200,
-Server 2008 R2 uses 9212; 9213 is reserved for the planned Server 2003 R2 profile.
+Server 2008 R2 uses 9212 and Server 2003 R2 uses 9213.
 Use separate free smoke-clone IDs when running builds concurrently.

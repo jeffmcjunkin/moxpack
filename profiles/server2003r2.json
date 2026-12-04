@@ -1,0 +1,11 @@
+{
+  "id": "server2003r2",
+  "description": "Windows Server 2003 R2 SP2 Enterprise x64",
+  "backend": "nt5",
+  "offset": 13,
+  "os": "w2k3",
+  "bios": "seabios",
+  "secure_boot": false,
+  "tpm": false,
+  "expected_build": "5.2.3790.5583"
+}

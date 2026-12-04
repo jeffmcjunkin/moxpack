@@ -1,0 +1,306 @@
+"""Fail closed at NT5 transport, immutable-plan, audit and sealing boundaries."""
+import copy
+import json
+from pathlib import Path
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+import service_nt5 as nt5
+
+BOOT = '20261203180000.000000-480'
+SID = 'S-1-5-21-111-222-333'
+HASH = 'a' * 64
+
+
+def fixture():
+    plan = dict(profile_id='server2003r2', manifest_sha256=HASH, input_manifest_sha256='b'*64,
+                minimum_kernel_version='5.2.3790.5583', edition='Enterprise', channel='retail',
+                driver_version='52.73.104.12600', wu_max_passes=20, wu_pass_timeout_seconds=7200,
+                patches=[dict(id='LegacyUpdate-1.14.1'), dict(id='KB4500331')],
+                required_kbs=['KB4500331'], public_update_exceptions=['KB4500331'])
+    wu = dict(schema_version=1, profile_id='server2003r2', action='windows-update', stage='windows-update-pass-2',
+              manifest_sha256=HASH, boot_time=BOOT, passed=True, search_result=2, **{'pass': 2},
+              source=dict(online=True, server_selection=0, service_id='', wu_server='http://legacyupdate.net/v6'),
+              offers=[], selected=[], selected_count=0, download_results=[], install_results=[], history=[],
+              complete=True, reboot_required=False, clean_scan_boot=BOOT)
+    inventory = dict(schema_version=1, profile_id='server2003r2', acceptance=False, stage='ready',
+                     manifest_sha256=HASH, machine_sid=SID, boot_time=BOOT, patch_index=2, patch_count=2,
+                     version='5.2.3790', service_pack=2, product_type=3, architecture='AMD64', r2_installed=1,
+                     caption='Microsoft Windows Server 2003 R2 Enterprise x64 Edition',
+                     kernel=dict(file_version='5.2.3790.5583', sha256='c'*64),
+                     activation=dict(instances=1, remaining_evaluation_period=4294967295, activation_required=0),
+                     regional=dict(timezone_bias=480, timezone_standard_name='Pacific Standard Time',
+                                   system_locale='0409', culture='00000409', keyboard_layouts=['00000409']),
+                     pending_reboot=dict(wua=False, pending_file_rename=False, update_exe_volatile=0,
+                                         system_setup=0, mini_setup=0),
+                     qga=dict(instances=1, state='Running', start_mode='Auto', path='C:\\qemu-ga.exe'),
+                     signed_vioserial=[dict(device_id='PCI\\VEN_1AF4', is_signed=True, driver_version='52.73.104.12600')],
+                     hotfix_ids=['KB4500331'],
+                     cleanup=dict(answer_files=['C:\\Moxpack\\private\\Sysprep.inf'], default_password_present=False,
+                                  auto_admin_logon='0', resume_task_present=True),
+                     windows_update=dict(complete=True, clean_scan_boot=BOOT, receipt_sha256='d'*64, **{'pass': 2}))
+    return plan, inventory, wu
+
+
+class AuditTests(unittest.TestCase):
+    def setUp(self):
+        self.plan, self.inv, self.wu = fixture()
+
+    def audit(self):
+        return nt5.validate_audit(self.inv, self.plan, SID, self.wu, 'd'*64, 'e'*64)
+
+    def test_complete_non_eval_current_boot_evidence_passes(self):
+        audit = self.audit()
+        self.assertTrue(audit['passed'])
+        self.assertEqual(audit['os']['machine_sid'], SID)
+        self.assertEqual(audit['required_kbs'], ['KB4500331'])
+
+    def test_material_audit_failures_cannot_be_downgraded(self):
+        failures = [('acceptance', True), ('stage', 'patch-installing'), ('manifest_sha256', 'f'*64),
+                    ('machine_sid', SID+'-1'), ('boot_time', 'unknown'), ('patch_index', 1),
+                    ('version', '5.2.3800'), ('service_pack', 1), ('product_type', 2),
+                    ('architecture', 'x86'), ('r2_installed', 0), ('caption', 'Standard'), ('hotfix_ids', [])]
+        for key, value in failures:
+            with self.subTest(key=key):
+                old = self.inv[key]; self.inv[key] = value
+                with self.assertRaises(ValueError): self.audit()
+                self.inv[key] = old
+
+    def test_runtime_evidence_must_be_complete_and_exact(self):
+        cases = [('kernel', 'file_version', '5.2.3790.5582'), ('kernel', 'sha256', ''),
+                 ('activation', 'instances', 0), ('activation', 'remaining_evaluation_period', 180),
+                 ('regional', 'timezone_bias', 0), ('regional', 'culture', '0407'),
+                 ('regional', 'keyboard_layouts', ['00000409', '00000407']), ('qga', 'state', 'Stopped'),
+                 ('qga', 'start_mode', 'Manual'), ('cleanup', 'default_password_present', True),
+                 ('cleanup', 'auto_admin_logon', '1'), ('cleanup', 'resume_task_present', False),
+                 ('windows_update', 'clean_scan_boot', '20261202180000.000000-480'),
+                 ('windows_update', 'receipt_sha256', 'f'*64)]
+        cases += [('pending_reboot', key, 1) for key in self.inv['pending_reboot']]
+        for section, key, value in cases:
+            with self.subTest(section=section, key=key):
+                old = self.inv[section][key]; self.inv[section][key] = value
+                with self.assertRaises(ValueError): self.audit()
+                self.inv[section][key] = old
+        self.inv['signed_vioserial'][0]['is_signed'] = False
+        with self.assertRaises(ValueError): self.audit()
+
+    def test_unknown_review_hidden_and_failed_updates_block(self):
+        offer = dict(update_id='id', revision=1, title='2015-06 Security Update', kbs=['KB1234567'],
+                     last_deployment_change_time='2015-06-09T00:00:00Z', decision='include',
+                     reason='ordinary_public_release_month', is_hidden=False)
+        self.wu.update(offers=[offer], selected=['id'], selected_count=1, complete=False,
+                       download_results=[dict(update_id='id', result_code=2, hresult=0)], download_result=2,
+                       download_hresult=0, install_results=[dict(update_id='id', result_code=2, hresult=0)],
+                       install_result=2, install_hresult=0)
+        nt5.validate_wu(self.wu, self.inv, self.plan, 'd'*64)
+        for key, value in [('decision', 'review'), ('is_hidden', True), ('reason', 'unknown'),
+                           ('title', '2016-06 Security Update')]:
+            old = offer[key]; offer[key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                nt5.validate_wu(self.wu, self.inv, self.plan, 'd'*64)
+            offer[key] = old
+        self.wu['install_results'][0]['result_code'] = 3
+        with self.assertRaises(ValueError): nt5.validate_wu(self.wu, self.inv, self.plan, 'd'*64)
+
+    def test_untrusted_update_provider_is_rejected(self):
+        for server in ['http://example.com', 'http://legacyupdate.net.example.com', 'http://user@legacyupdate.net']:
+            self.wu['source']['wu_server'] = server
+            with self.subTest(server=server), self.assertRaises(ValueError): self.audit()
+
+    def test_exclusive_selection_requires_explicit_matching_evidence(self):
+        offers = [dict(update_id=value, revision=1, title='2015-06 Security Update', kbs=[],
+                       decision='include', reason='ordinary_public_release_month', is_hidden=False,
+                       installation_impact=impact) for value, impact in [('ordinary', 0), ('exclusive', 2)]]
+        self.wu.update(offers=offers, selected=['exclusive'], selected_count=1,
+                       exclusive_update_id='exclusive', complete=False, reboot_required=True,
+                       download_result=2, download_hresult=0,
+                       download_results=[dict(update_id='exclusive', result_code=2, hresult=0)])
+        nt5.validate_wu(self.wu, self.inv, self.plan, 'd'*64)
+        for exclusive in [None, 'ordinary', 'missing']:
+            self.wu['exclusive_update_id'] = exclusive
+            with self.subTest(exclusive=exclusive), self.assertRaises(ValueError):
+                nt5.validate_wu(self.wu, self.inv, self.plan, 'd'*64)
+        self.wu['exclusive_update_id'] = 'exclusive'
+        with self.assertRaises(ValueError): nt5.validate_wu(self.wu, self.inv, self.plan, 'd'*64, require_clean=True)
+
+
+class TransportTests(unittest.TestCase):
+    def test_mutation_is_never_replayed_after_lost_response(self):
+        for responses in [[RuntimeError('QEMU guest agent is not running')],
+                          [{'pid': 7}, RuntimeError('QEMU guest agent is not running')]]:
+            with patch.object(nt5, 'request', side_effect=responses) as api:
+                with self.assertRaises(RuntimeError):
+                    nt5.guest_action({}, '/owned', 'patch', time.monotonic()+30)
+                self.assertEqual(sum(call.args[1] == 'POST' for call in api.call_args_list), 1)
+
+    def test_mutation_requires_real_pid_and_complete_result(self):
+        for pid in [None, False, 0, -1, '7']:
+            with patch.object(nt5, 'request', return_value={'pid': pid}) as api:
+                with self.subTest(pid=pid), self.assertRaises(ValueError):
+                    nt5.guest_action({}, '/owned', 'seal', time.monotonic()+30)
+                self.assertEqual(api.call_count, 1)
+        for report in [dict(exited=True, exitcode=1), dict(exited=True, exitcode=0, signal=9),
+                       dict(exited=True, exitcode=0, **{'out-truncated': True}),
+                       dict(exited=True, exitcode=0, **{'out-data': 'not json'})]:
+            with patch.object(nt5, 'request', side_effect=[{'pid': 7}, report]):
+                with self.assertRaises(nt5.GuestAuditError):
+                    nt5.guest_action({}, '/owned', 'patch', time.monotonic()+30)
+
+    def test_fixed_actions_and_private_file_allowlist(self):
+        with patch.object(nt5, 'request') as api:
+            for action in ['cmd.exe', 'patch & whoami', 'inventory']:
+                with self.assertRaises(ValueError): nt5.guest_action({}, '/owned', action, time.monotonic()+30)
+            for name in ['private\\Sysprep.inf', '..\\password', 'C:\\key.txt']:
+                with self.assertRaises(ValueError): nt5.read_guest_file({}, '/owned', name)
+            api.assert_not_called()
+
+    def test_inventory_can_retry_a_transient_read_only_failure(self):
+        replies = [RuntimeError('QEMU guest agent is not running'), {'pid': 7},
+                   dict(exited=True, exitcode=0, **{'out-data': '{"ok":true}'})]
+        with patch.object(nt5, 'request', side_effect=replies) as api, patch.object(nt5, 'pause'):
+            self.assertEqual(nt5.guest_action({}, '/owned', 'inventory', time.monotonic()+30, read_only=True), {'ok': True})
+            self.assertEqual(sum(c.args[1] == 'POST' for c in api.call_args_list), 2)
+
+
+class SessionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.plan, self.inv, self.wu = fixture()
+        with patch.object(nt5, 'identity', return_value={'name': 'nt5-build'}):
+            self.session = nt5.Session({'proxmox_node': 'node'}, 9209, 'nt5-build', self.plan, self.tmp.name)
+
+    def test_durable_intent_survives_ambiguous_mutation_and_blocks_restart(self):
+        with patch.object(self.session, 'check_identity'), patch.object(nt5, 'guest_action', side_effect=RuntimeError('lost reply')):
+            with self.assertRaises(RuntimeError): self.session.mutate('patch', self.inv)
+        saved = json.loads(self.session.journal_path.read_text())
+        self.assertTrue(saved['operations'][0]['submitted'])
+        self.assertFalse(saved['operations'][0]['completed'])
+        with patch.object(nt5, 'identity', return_value={'name': 'nt5-build'}):
+            with self.assertRaises(FileExistsError):
+                nt5.Session({'proxmox_node': 'node'}, 9209, 'nt5-build', self.plan, self.tmp.name)
+
+    def test_identity_drift_blocks_before_any_mutation(self):
+        with patch.object(nt5, 'identity', return_value={'name': 'replacement'}), patch.object(nt5, 'guest_action') as guest:
+            with self.assertRaisesRegex(ValueError, 'identity changed'): self.session.mutate('patch', self.inv)
+            guest.assert_not_called()
+        self.assertEqual(self.session.journal['operations'], [])
+
+    def test_readiness_waits_for_new_boot_before_full_inventory(self):
+        status = dict(schema_version=1, profile_id='server2003r2', action='status', stage='ready',
+                      manifest_sha256=HASH, boot_time=BOOT, operation_lock_present=False, system_setup=0, mini_setup=0)
+        newer = dict(status, boot_time='20261203190000.000000-480')
+        inventory = dict(self.inv, boot_time=newer['boot_time'])
+        with patch.object(self.session, 'check_identity'), patch.object(nt5, 'pause'), \
+                patch.object(nt5, 'guest_action', side_effect=[status, newer]) as action, \
+                patch.object(self.session, 'inventory', return_value=inventory) as full:
+            self.assertEqual(self.session.ready(BOOT), inventory)
+            self.assertEqual(action.call_count, 2)
+            full.assert_called_once()
+
+    def test_unexpected_readiness_script_failure_is_fatal(self):
+        with patch.object(self.session, 'check_identity'), \
+                patch.object(nt5, 'guest_action', side_effect=nt5.GuestAuditError('NT5 status failed', {'exitcode': 1})) as action:
+            with self.assertRaises(nt5.GuestAuditError): self.session.ready()
+            action.assert_called_once()
+
+    def test_seal_receipt_is_verified_without_guest_reads_during_shutdown(self):
+        receipt = dict(schema_version=1, profile_id='server2003r2', manifest_sha256=HASH,
+                       action='seal', stage='seal-request', boot_time=BOOT)
+        raw = json.dumps(receipt).encode('ascii')
+        pointer = dict(receipt_path=nt5.ROOT+'\\seal-request.json', receipt_sha256=nt5.digest(raw), receipt_text=raw.decode())
+        with patch.object(self.session, 'read') as read:
+            self.assertEqual(self.session.receipt(pointer, 'seal', BOOT)[0], receipt)
+            read.assert_not_called()
+            pointer['receipt_text'] += ' '
+            with self.assertRaisesRegex(ValueError, 'SHA-256'): self.session.receipt(pointer, 'seal', BOOT)
+
+    def test_shutdown_wait_observes_stopped_and_never_force_stops(self):
+        with patch.object(self.session, 'check_identity'), patch.object(nt5, 'pause'), \
+                patch.object(nt5, 'request', side_effect=[{'status': 'running'}, {'status': 'stopped'}]) as api:
+            result = self.session.wait_shutdown()
+        self.assertTrue(result['normal_sysprep_shutdown_observed'])
+        self.assertTrue(result['requires_fresh_clone_proof'])
+        self.assertTrue(all(call.args[1] == 'GET' for call in api.call_args_list))
+
+    def test_shutdown_timeout_cannot_claim_success_or_force_power_off(self):
+        self.session.deadline = 100
+        with patch.object(self.session, 'check_identity'), patch.object(nt5.time, 'monotonic', side_effect=[0, 0, 11]), \
+                patch.object(nt5, 'pause'), patch.object(nt5, 'request', return_value={'status': 'running'}) as api:
+            with self.assertRaisesRegex(TimeoutError, 'will not force-stop'): self.session.wait_shutdown(timeout=10)
+        self.assertFalse(self.session.journal['passed'])
+        self.assertTrue(all(call.args[1] == 'GET' for call in api.call_args_list))
+
+    def test_ambiguous_approval_write_is_never_replayed(self):
+        with patch.object(self.session, 'check_identity'), patch.object(nt5, 'request', side_effect=RuntimeError('lost reply')) as api:
+            with self.assertRaises(RuntimeError): self.session.write_approval_file('audit.json', b'{}')
+        self.assertEqual(api.call_count, 1)
+        saved = json.loads(self.session.journal_path.read_text())
+        self.assertTrue(saved['operations'][0]['submitted'])
+        self.assertFalse(saved['operations'][0]['completed'])
+
+    def test_failed_second_audit_cannot_issue_seal_approval(self):
+        first = copy.deepcopy(self.inv); first['patch_index'] = 0; first['windows_update']['pass'] = 0
+        final = copy.deepcopy(self.inv); final['boot_time'] = '20261203190000.000000-480'
+        audit = nt5.validate_audit(self.inv, self.plan, SID, self.wu, 'd'*64, 'e'*64)
+        with patch.object(self.session, 'ready', side_effect=[first, final]), \
+                patch.object(self.session, 'patch', return_value=self.inv), \
+                patch.object(self.session, 'converge', return_value=self.inv), \
+                patch.object(self.session, 'audit', side_effect=[(audit, self.inv), ValueError('pending reboot')]), \
+                patch.object(self.session, 'mutate', return_value=({'reboot_required': True},
+                             {'passed': True, 'reboot_required': True, 'stage': 'audit-reboot'}, b'')) as mutate, \
+                patch.object(self.session, 'write_approval_file') as write:
+            with self.assertRaisesRegex(ValueError, 'pending reboot'): self.session.run()
+            write.assert_not_called()
+            self.assertEqual([call.args[0] for call in mutate.call_args_list], ['reboot'])
+        self.assertFalse(json.loads(self.session.journal_path.read_text())['passed'])
+
+
+class PlanTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        driver = self.base/'drivers/vioserial/vioser.inf'; driver.parent.mkdir(parents=True)
+        driver.write_bytes(b'[Version]\r\nDriverVer=07/17/2016,52.73.104.12600\r\n')
+        files = [dict(destination='drivers/vioserial/vioser.inf', source='/removed/original',
+                      sha256=nt5.digest(driver.read_bytes()), bytes=driver.stat().st_size)]
+        files += [dict(destination='patches/'+name+'.exe', source='/removed/original', sha256=HASH, bytes=10)
+                  for name in ('legacy', 'KB4500331')]
+        self.manifest = dict(schema_version=1, profile_id='server2003r2', architecture='amd64', edition='Enterprise',
+                             channel='retail', minimum_kernel_version='5.2.3790.5583', patch_ceiling='2015-07-15', files=files,
+                             public_update_exceptions=['KB4500331'], patches=[
+                                 dict(id='LegacyUpdate-1.14.1', kind='legacy-update', path='patches/legacy.exe', reboot_after=True),
+                                 dict(id='KB4500331', kind='update-exe', path='patches/KB4500331.exe', reboot_after=True)])
+        ini = '[build]\nschema_version=1\nprofile_id=server2003r2\narchitecture=amd64\nedition=Enterprise\nchannel=retail\npatch_ceiling=2015-07-15\npatch_count=2\npublic_update_exceptions=KB4500331\nwu_max_passes=20\nwu_pass_timeout_seconds=7200\nfile_count=3\n'
+        for index, row in enumerate(files):
+            ini += '\n[file%d]\npath=%s\nsha256=%s\nbytes=%s\n' % (index, row['destination'].replace('/', '\\'), row['sha256'], row['bytes'])
+        for index, row in enumerate(self.manifest['patches']):
+            ini += '\n[patch%d]\n' % index
+            ini += ''.join(key+'='+('1' if value is True else value.replace('/', '\\'))+'\n' for key, value in row.items())
+        self.bootstrap = self.base/'bootstrap.ini'; self.bootstrap.write_text(ini)
+        self.path = self.base/'manifest.json'
+
+    def load(self):
+        self.path.write_text(json.dumps(self.manifest))
+        return nt5.load_plan(self.path, self.bootstrap)
+
+    def test_retained_overlay_survives_deleted_original_sources(self):
+        result = self.load()
+        self.assertEqual(result['driver_version'], '52.73.104.12600')
+        self.assertEqual(result['required_kbs'], ['KB4500331'])
+
+    def test_plan_drift_and_arbitrary_commands_are_rejected(self):
+        for mutation in [lambda: self.manifest['patches'][0].update(arguments='/unsafe'),
+                         lambda: self.manifest.update(minimum_kernel_version='5.2.3790.1'),
+                         lambda: self.manifest['files'][1].update(sha256='f'*64),
+                         lambda: self.manifest.update(edition='Standard')]:
+            old = copy.deepcopy(self.manifest); mutation()
+            with self.assertRaises(ValueError): self.load()
+            self.manifest = old
+
+
+if __name__ == '__main__': unittest.main()

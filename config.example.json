@@ -13,6 +13,13 @@
   "vm_cpu_cores": 4,
   "vm_memory": 8192,
   "media": {
+    "server2003r2": {
+      "edition": "Enterprise",
+      "channel": "retail",
+      "cd1_path": "/path/to/en_win_srv_2003_r2_enterprise_x64_with_sp2_cd1_x13-06188.iso",
+      "cd2_path": "/path/to/en_win_srv_2003_r2_enterprise_x64_with_sp2_cd2_x13-68588.iso",
+      "product_key_file": "/path/to/private-server2003r2-key.txt"
+    },
     "server2008r2": {
       "iso_file": "local:iso/server2008r2-sp1.iso",
       "sha256": "REPLACE_WITH_SHA256"

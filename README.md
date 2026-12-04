@@ -35,6 +35,8 @@ Use a Linux build runner that can reach both the Proxmox API and the guests'
 DHCP addresses. The runner needs Python 3.9+, Packer 1.14+, and `xorriso` or
 `genisoimage`. Packer plugins are pinned and installed by `init`. No Ansible or
 Python packages are required for the supported Windows workflow.
+The Server 2003 R2 path specifically requires `xorriso` and `7z`/`7zz` for its
+boot-preserving private media preparation; see [legacy setup](docs/legacy-windows.md).
 
 Reserve disk space for the downloaded media and package caches, retained build
 evidence, and Packer's temporary seed copies. If the runner and Proxmox ISO store

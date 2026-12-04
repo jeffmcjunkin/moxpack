@@ -29,7 +29,7 @@ class BuildTests(unittest.TestCase):
         return {target:{'VM.Allocate':0,'VM.Config.Options':0}}
 
     def test_profile_matrix_is_exact_and_rejects_misspellings(self):
-        self.assertEqual(set(build.selected(['all'])), {'server2008r2','server2012r2','server2016','server2019','server2022','server2025','windows11-insider'})
+        self.assertEqual(set(build.selected(['all'])), {'server2003r2','server2008r2','server2012r2','server2016','server2019','server2022','server2025','windows11-insider'})
         with self.assertRaises(ValueError):
             build.selected(['server2008'])
         with self.assertRaises(ValueError):
@@ -280,12 +280,12 @@ class BuildTests(unittest.TestCase):
 
     def test_reserved_smoke_id_is_separate_and_supports_legacy_config(self):
         masters, smoke = build.reserved_vmids({'vmid_base':9300})
-        self.assertEqual(set(masters.values()),set(range(9300,9306)) | {9312})
+        self.assertEqual(set(masters.values()),set(range(9300,9306)) | {9312,9313})
         self.assertEqual(smoke,9306)
         for config in ({'smoke_vmid':9205},{'smoke_vmid':True},{'smoke_vmid':99},{'smoke_vmid':'9206'},{'vmid_base':999999994}):
             with self.subTest(config=config), self.assertRaises(ValueError):
                 build.reserved_vmids(config)
-        self.assertEqual(build.reserved_vmids({'vmid_base':999999987,'smoke_vmid':100})[1],100)
+        self.assertEqual(build.reserved_vmids({'vmid_base':999999986,'smoke_vmid':100})[1],100)
 
     def test_sparse_profile_offsets_preserve_existing_ids_and_enforce_bounds(self):
         fixture = {'original': {'offset': 0}, 'insider': {'offset': 5},
@@ -362,6 +362,78 @@ class BuildTests(unittest.TestCase):
             with patch.object(build.sys, 'argv', ['build.py', 'init', '--config', str(config)]), patch.object(build.shutil, 'which', return_value='/private/tools/packer'), patch.object(build, 'run_command') as command:
                 self.assertEqual(build.main(), 0)
             self.assertEqual(command.call_args.args[0][:2], ['/private/tools/packer','init'])
+
+    def test_nt5_paths_are_config_relative_and_backend_is_separate(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            path = directory / 'config.json'
+            path.write_text(json.dumps({'media': {'server2003r2': {
+                'cd1_path': 'cd1.iso', 'cd2_path': 'cd2.iso', 'product_key_file': 'private/key.txt'}}}))
+            config = build.load_config(path)['media']['server2003r2']
+            for key, relative in [('cd1_path', 'cd1.iso'), ('cd2_path', 'cd2.iso'),
+                                  ('product_key_file', 'private/key.txt')]:
+                self.assertEqual(config[key], str((directory / relative).resolve()))
+            self.assertEqual(build.template_directory('server2003r2').name, 'windows-nt5')
+            self.assertEqual(build.template_directory('server2008r2').name, 'windows')
+
+    def test_nt5_private_iso_cannot_overwrite_an_existing_volume(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = {'proxmox_node': 'pve', 'proxmox_iso_storage_pool': 'local'}
+            values = {'iso_url': str(Path(temporary) / 'moxpack-nt5-9213-abcdef.iso'), 'vm_id': 9213,
+                      'iso_checksum': 'sha256:' + 'a' * 64}
+            with patch.object(build, 'api_get', return_value=[{'volid': 'local:iso/moxpack-nt5-9213-abcdef.iso'}]), \
+                    self.assertRaisesRegex(ValueError, 'overwrite'):
+                build.prepare_nt5_upload(config, Path(temporary), values)
+            self.assertFalse((Path(temporary) / 'nt5/upload-ownership.json').exists())
+
+    def test_nt5_private_iso_cleanup_requires_matching_upload_ownership(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            run = Path(temporary)
+            config = {'proxmox_node': 'pve', 'proxmox_iso_storage_pool': 'local'}
+            values = {'iso_url': str(run / 'moxpack-nt5-9213-abcdef.iso'), 'vm_id': 9213,
+                      'iso_checksum': 'sha256:' + 'a' * 64}
+            build.private_json(run / 'nt5/upload-ownership.json', {'volume': 'local:iso/unrelated.iso'})
+            with patch.object(build, 'api_request') as request, self.assertRaisesRegex(ValueError, 'ownership'):
+                build.cleanup_nt5_secrets(config, run, values)
+            request.assert_not_called()
+
+    def test_nt5_build_uses_its_verifier_and_cleans_secrets_only_after_clone_pass(self):
+        for clone_passed in (True, False):
+            with self.subTest(clone_passed=clone_passed), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                run = directory / 'run'; run.mkdir()
+                config = json.loads((ROOT / 'config.example.json').read_text())
+                config_path = directory / 'config.json'; config_path.write_text(json.dumps(config))
+                values = {'vm_id': 9213, 'iso_url': str(run / 'moxpack-nt5-9213-abcdef.iso')}
+                invoked = []
+
+                def execute(command, **kwargs):
+                    invoked.append(command)
+                    if len(command) > 1 and command[1] == 'build':
+                        self.assertEqual(Path(command[-1]).name, 'windows-nt5')
+                        build.private_json(run / 'audit.json', {'passed': True, 'profile_id': 'server2003r2'})
+                    if any(str(arg).endswith('verify_nt5_clone.py') for arg in command):
+                        build.private_json(run / 'clone-audit.json', {'passed': clone_passed,
+                            'template_vmid': 9213, 'clone_removed': clone_passed})
+
+                with patch.object(build, 'prepare', return_value=(values, 'PrivatePassword123!')), \
+                        patch.object(build, 'new_run', return_value=run), \
+                        patch.object(build, 'resolve_patch_bundle') as catalog, \
+                        patch.object(build, 'prepare_nt5_upload') as upload, \
+                        patch.object(build, 'cleanup_nt5_secrets') as cleanup, \
+                        patch.object(build, 'packer_binary', return_value='packer'), \
+                        patch.object(build, 'api_get', side_effect=self.authorized_api), \
+                        patch.object(build, 'run_command', side_effect=execute), \
+                        patch.object(build.sys, 'argv', ['build.py', 'build', 'server2003r2', '--config', str(config_path)]), \
+                        patch.dict(os.environ, {'PROXMOX_API_TOKEN': 'private-api-token'}), \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(build.main(), 0 if clone_passed else 1)
+                catalog.assert_not_called()
+                upload.assert_called_once()
+                self.assertEqual(cleanup.call_count, int(clone_passed))
+                self.assertTrue(any(str(arg).endswith('verify_nt5_clone.py') for command in invoked for arg in command))
+                self.assertEqual(json.loads((run / 'state.json').read_text())['status'],
+                                 'build_passed' if clone_passed else 'build_failed')
 
     def test_build_requires_successful_clone_and_owned_cleanup_before_success(self):
         for clone_state in ('passed', 'failed', 'wrong-template', 'not-removed'):

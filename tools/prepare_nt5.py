@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Make a private, boot-preserving Server 2003 R2 installation DVD."""
+from __future__ import annotations
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import tempfile
+import urllib.parse
+import urllib.request
+from render_nt5 import prepare as render, read_private
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def digest(path):
+    value = hashlib.sha256()
+    with Path(path).open('rb') as stream:
+        for block in iter(lambda: stream.read(4 * 1024 * 1024), b''):
+            value.update(block)
+    return value.hexdigest()
+
+
+def checked(path, row):
+    path = Path(path).expanduser().absolute()
+    if (path.is_symlink() or not path.is_file()
+            or type(row.get('bytes')) is not int or row['bytes'] < 1
+            or not re.fullmatch(r'[a-f0-9]{64}', row.get('sha256', ''))
+            or path.stat().st_size != row['bytes'] or digest(path) != row['sha256']):
+        raise ValueError('NT5 input differs from its pinned bytes: ' + path.name)
+    return path
+
+
+def allowed_download(url):
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname or ''
+    return (parsed.scheme == 'https' and not parsed.username and not parsed.password
+            and (host in {'fedorapeople.org', 'github.com', 'release-assets.githubusercontent.com',
+                          'objects.githubusercontent.com', 'download.microsoft.com',
+                          'download.windowsupdate.com'} or host.endswith('.download.windowsupdate.com')))
+
+
+def fetch(row, cache):
+    name = row['filename']
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+\.(iso|exe)', name, re.I) or not allowed_download(row['url']):
+        raise ValueError('Unexpected NT5 download source or filename')
+    cache = Path(cache)
+    cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+    destination = cache / name
+    if destination.exists() or destination.is_symlink():
+        return checked(destination, row)
+    descriptor, temporary = tempfile.mkstemp(prefix='.download-', dir=cache)
+    try:
+        request = urllib.request.Request(row['url'], headers={'User-Agent': 'Moxpack/1.0'})
+        with os.fdopen(descriptor, 'wb') as stream, urllib.request.urlopen(request, timeout=120) as response:
+            if not allowed_download(response.geturl()) or response.status != 200:
+                raise ValueError('NT5 download redirected outside its allowed HTTPS sources')
+            size = 0
+            for block in iter(lambda: response.read(4 * 1024 * 1024), b''):
+                size += len(block)
+                if size > row['bytes']:
+                    raise ValueError('NT5 download exceeds its pinned size')
+                stream.write(block)
+        checked(temporary, row)
+        try:
+            os.link(temporary, destination)
+        except FileExistsError:
+            checked(destination, row)
+    finally:
+        os.unlink(temporary)
+    return destination
+
+
+def run(command, log):
+    with Path(log).open('ab') as output:
+        result = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, timeout=3600)
+    if result.returncode:
+        raise RuntimeError('NT5 media command failed; inspect ' + str(log))
+
+
+def extract_iso(iso, directory, log):
+    if directory.exists():
+        raise ValueError('Media extraction directory must be new')
+    run(['xorriso', '-no_rc', '-abort_on', 'FAILURE', '-osirrox', 'on',
+         '-indev', str(iso), '-extract', '/', str(directory)], log)
+    # ISO directories are read-only. Private working copies must be removable
+    # by an unprivileged runner and must not expose generated answers.
+    directory.chmod(0o700)
+    for path in directory.rglob('*'):
+        if path.is_symlink():
+            raise ValueError('Extracted media contains a symbolic link')
+        path.chmod(0o700 if path.is_dir() else 0o600)
+
+
+def find_file(tree, relative):
+    matches = [p for p in Path(tree).rglob('*') if p.is_file()
+               and p.relative_to(tree).as_posix().casefold() == relative.casefold()]
+    if len(matches) != 1 or matches[0].is_symlink():
+        raise ValueError('Original media lacks one exact file: ' + relative)
+    return matches[0]
+
+
+def tree_manifest(tree):
+    rows = []
+    for path in sorted(Path(tree).rglob('*')):
+        if path.is_symlink():
+            raise ValueError('Media tree contains a symbolic link')
+        if path.is_file():
+            rows.append({'path': path.relative_to(tree).as_posix(),
+                         'bytes': path.stat().st_size, 'sha256': digest(path)})
+    if len({row['path'].casefold() for row in rows}) != len(rows):
+        raise ValueError('Media tree contains case-colliding paths')
+    return rows
+
+
+def boot_signature(path):
+    """Read the BIOS El Torito entry independently of the remasterer."""
+    with Path(path).open('rb') as stream:
+        catalog_lba = None
+        for sector in range(16, 80):
+            stream.seek(sector * 2048)
+            record = stream.read(2048)
+            if len(record) != 2048 or record[1:6] != b'CD001':
+                raise ValueError('Invalid ISO volume descriptor')
+            if record[0] == 0 and record[7:39].rstrip(b'\0 ') == b'EL TORITO SPECIFICATION':
+                catalog_lba = struct.unpack_from('<I', record, 71)[0]
+                break
+            if record[0] == 255:
+                break
+        if not catalog_lba:
+            raise ValueError('ISO lacks its El Torito boot catalog')
+        stream.seek(catalog_lba * 2048)
+        catalog = stream.read(64)
+        if (len(catalog) != 64 or catalog[0] != 1 or catalog[1] != 0
+                or catalog[30:32] != b'\x55\xaa'
+                or sum(struct.unpack('<16H', catalog[:32])) % 65536
+                or catalog[32:34] != b'\x88\x00'):
+            raise ValueError('ISO lacks a valid bootable, no-emulation BIOS entry')
+        count, lba = struct.unpack_from('<HI', catalog, 38)
+        if count != 4 or not lba:
+            raise ValueError('Unexpected NT5 boot image geometry')
+        stream.seek(lba * 2048)
+        image = stream.read(count * 512)
+        if len(image) != count * 512:
+            raise ValueError('Truncated NT5 boot image')
+    return {'platform': 'BIOS', 'load_segment': struct.unpack_from('<H', catalog, 34)[0],
+            'sectors': count, 'sha256': hashlib.sha256(image).hexdigest()}
+
+
+def remaster(original, original_tree, overlay, destination, work):
+    """Replay the original boot entry and verify original and added files."""
+    before = boot_signature(original)
+    if destination.exists():
+        raise ValueError('Refusing to overwrite an installation ISO')
+    command = ['xorriso', '-no_rc', '-abort_on', 'FAILURE', '-indev', str(original),
+               '-outdev', str(destination), '-boot_image', 'any', 'replay', '-joliet', 'on']
+    for child in sorted(overlay.iterdir()):
+        command += ['-map', str(child), '/' + child.name]
+    command += ['-commit', '-end']
+    run(command, work / 'remaster.log')
+    destination.chmod(0o600)
+    after = boot_signature(destination)
+    if after != before:
+        raise ValueError('Remaster changed the original BIOS boot image')
+    verification = work / 'iso-verification'
+    extract_iso(destination, verification, work / 'verify-extraction.log')
+    original_rows = tree_manifest(original_tree)
+    overlay_rows = tree_manifest(overlay)
+    expected = {row['path'].casefold(): row for row in original_rows}
+    for row in overlay_rows:
+        expected[row['path'].casefold()] = row
+    actual = {row['path'].casefold(): row for row in tree_manifest(verification)}
+    extra = set(actual) - set(expected)
+    if any(name not in {'boot.catalog', 'boot.cat'} for name in extra):
+        raise ValueError('Remaster contains unexpected files: ' + ', '.join(sorted(extra)))
+    for name, row in expected.items():
+        if name not in actual or any(row[key] != actual[name][key] for key in ('bytes', 'sha256')):
+            raise ValueError('Remastered file differs from its input: ' + row['path'])
+    shutil.rmtree(verification)
+    return {'boot': after, 'sha256': digest(destination), 'bytes': destination.stat().st_size,
+            'original_files_verified': len(original_rows), 'overlay_files_verified': len(overlay_rows)}
+
+
+def prepare(config, run_dir, vmid, password):
+    if not shutil.which('xorriso'):
+        raise ValueError('NT5 preparation requires xorriso on the build runner')
+    seven = shutil.which('7zz') or shutil.which('7z')
+    if not seven:
+        raise ValueError('NT5 preparation requires 7zz or 7z on the build runner')
+    lock = json.loads((ROOT / 'patches/nt5.json').read_text())
+    media = config.get('media', {}).get('server2003r2', {})
+    if media.get('edition') != 'Enterprise' or media.get('channel') != 'retail':
+        raise ValueError('The tested NT5 profile requires Enterprise x64 SP2 retail/MSDN media')
+    key = read_private(media['product_key_file'], 'Server 2003 R2 installation key')
+    original = {disc: checked(media[disc + '_path'], lock['media'][disc]) for disc in ('cd1', 'cd2')}
+    work = Path(run_dir) / 'nt5'
+    work.mkdir(mode=0o700)
+    cache = ROOT / '.state/nt5-cache'
+    manifest = {key: lock[key] for key in ('schema_version', 'profile_id', 'patch_ceiling', 'minimum_kernel_version')}
+    manifest.update(architecture='amd64', edition='Enterprise', channel='retail',
+                    computer_name='NT5-' + str(vmid), media={}, files=[], patches=[])
+    for disc, iso in original.items():
+        tree = work / disc
+        extract_iso(iso, tree, work / 'extract.log')
+        manifest['media'][disc] = dict(lock['media'][disc], source=str(iso), tree_files=tree_manifest(tree))
+    assets = {name: fetch(row, cache) for name, row in lock['assets'].items()}
+    for name, iso in assets.items():
+        extract_iso(iso, work / name, work / 'extract.log')
+    deploy = work / 'deploy'
+    deploy.mkdir(mode=0o700)
+    run([seven, 'x', '-y', '-o' + str(deploy), str(find_file(work / 'cd1', 'SUPPORT/TOOLS/DEPLOY.CAB'))],
+        work / 'deploy-extract.log')
+
+    def add(source, destination):
+        manifest['files'].append({'source': str(source), 'destination': destination,
+                                  'bytes': source.stat().st_size, 'sha256': digest(source)})
+
+    for name in ('vioser.inf', 'vioser.cat', 'vioser.sys', 'WdfCoInstaller01009.dll'):
+        add(find_file(work / 'virtio_nt5', 'vioserial/2k3/amd64/' + name), 'drivers/vioserial/' + name)
+    qga = find_file(work / 'qga_iso', 'guest-agent/qemu-ga-x64.msi')
+    checked(qga, {'bytes': 1932288, 'sha256': '5b511e99353771a98209a965d829d72a6a12ff67766be740133ba996073111b0'})
+    add(qga, 'packages/qga.msi')
+    for name in ('sysprep.exe', 'setupcl.exe'):
+        add(find_file(deploy, name), 'sysprep/' + name)
+    for row in lock['patches']:
+        path = fetch(row, cache)
+        relative = 'patches/' + row['id'] + '.exe'
+        add(path, relative)
+        manifest['patches'].append({'id': row['id'], 'kind': row['kind'], 'path': relative, 'reboot_after': True})
+    manifest['public_update_exceptions'] = [row['id'] for row in lock['patches'] if row['id'].startswith('KB')]
+    manifest_path = work / 'manifest.json'
+    manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
+    manifest_path.chmod(0o600)
+    rendered = work / 'rendered'
+    render(manifest, work / 'cd1', work / 'cd2', key, password, rendered)
+    destination = Path(run_dir) / ('moxpack-nt5-' + str(vmid) + '-' + Path(run_dir).name.split('-')[-1] + '.iso')
+    receipt = remaster(original['cd1'], work / 'cd1', rendered / 'overlay', destination, work)
+    receipt.update(profile_id='server2003r2', path=str(destination), manifest_sha256=digest(manifest_path))
+    (work / 'media-receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
+    for name in ('cd1', 'cd2', 'virtio_nt5', 'qga_iso', 'deploy'):
+        shutil.rmtree(work / name)
+    return {'iso_url': str(destination), 'iso_checksum': 'sha256:' + receipt['sha256'],
+            'nt5_manifest': str(manifest_path),
+            'nt5_bootstrap_manifest': str(rendered / 'overlay/$OEM$/$1/Moxpack/bootstrap.ini')}

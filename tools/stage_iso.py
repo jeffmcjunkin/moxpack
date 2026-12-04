@@ -15,7 +15,9 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / '.state'
-PROFILES = tuple(sorted(path.stem for path in (ROOT / 'profiles').glob('*.json') if not path.name.startswith('.')))
+PROFILES = tuple(sorted(path.stem for path in (ROOT / 'profiles').glob('*.json')
+                        if not path.name.startswith('.') and
+                        json.loads(path.read_text()).get('backend') != 'nt5'))
 VIRTIO_RELEASES = {'modern': ('0.1.285', '1'), 'legacy': ('0.1.215', '1'), 'legacy2008': ('0.1.173', '4')}
 ARCHIVE = 'https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/'
 
@@ -166,6 +168,8 @@ def fetch_virtio(kind):
 
 
 def validate_options(args):
+    if args.profile == 'server2003r2':
+        raise StageError('Server 2003 R2 uses two local CD paths and a private key file; see docs/legacy-windows.md.')
     host = r'(?:[A-Za-z_][A-Za-z0-9_-]*@)?(?:[A-Za-z0-9][A-Za-z0-9.-]*|\[[0-9A-Fa-f:]+\])'
     for target in [args.ssh_target] + (args.jump.split(',') if args.jump else []):
         if not re.fullmatch(host, target):

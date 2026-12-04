@@ -8,12 +8,35 @@ permissions:
   contents: read
 
 jobs:
+  nt5-script-host:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Check native WSH, hashing and offline update callbacks
+        shell: pwsh
+        run: |
+          $fixture = Join-Path $env:RUNNER_TEMP 'moxpack-nt5-guest-tests'
+          New-Item -ItemType Directory -Path $fixture | Out-Null
+          Copy-Item windows/legacy2003/* $fixture
+          & cscript.exe //B //NoLogo tests/test_nt5_guest.vbs $fixture
+          if ($LASTEXITCODE -ne 0) { throw 'Native NT5 guest helper tests failed' }
+          $out = Join-Path $env:RUNNER_TEMP 'nt5-timeout.stdout'
+          $err = Join-Path $env:RUNNER_TEMP 'nt5-timeout.stderr'
+          $arguments = '//B //NoLogo "' + (Resolve-Path tests/test_nt5_guest.vbs).Path + '" "' + $fixture + '" timeout'
+          $process = Start-Process cscript.exe -ArgumentList $arguments -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+          if ($process.ExitCode -ne 1) { throw 'Timeout did not fail closed' }
+          $receipt = Get-Content (Join-Path $fixture 'windows-update-pass-1.json') -Raw | ConvertFrom-Json
+          if ($receipt.passed -ne $false -or $receipt.failure -ne 'deadline_exceeded' -or $receipt.job_completed_after_abort -ne $true) {
+            throw 'Timeout evidence was incomplete'
+          }
   checks:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Test build orchestration and media verification
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y xorriso
           python3 -m unittest discover -s tests -v
           python3 -m unittest discover -s patches -p 'test_*.py' -v
           python3 -m py_compile tools/*.py patches/*.py
@@ -43,3 +66,6 @@ jobs:
           "$RUNNER_TEMP/packer-bin/packer" fmt -check windows
           "$RUNNER_TEMP/packer-bin/packer" init windows
           "$RUNNER_TEMP/packer-bin/packer" validate -syntax-only windows
+          "$RUNNER_TEMP/packer-bin/packer" fmt -check windows-nt5
+          "$RUNNER_TEMP/packer-bin/packer" init windows-nt5
+          "$RUNNER_TEMP/packer-bin/packer" validate -syntax-only windows-nt5
