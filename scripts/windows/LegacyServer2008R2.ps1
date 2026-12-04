@@ -14,6 +14,42 @@ function Get-MoxpackServer2008R2Runtime {
     return @{powershell_version=[string]$PSVersionTable.PSVersion; dotnet_release=$release}
 }
 
+function Initialize-MoxpackServer2008R2Sysprep([string]$ProfileId) {
+    Assert-MoxpackServer2008R2 $ProfileId
+    if (-not [Environment]::Is64BitProcess -or $PSVersionTable.PSVersion -lt [version]'5.1') {
+        throw 'Legacy Sysprep preparation requires native x64 PowerShell 5.1 or later'
+    }
+    # WMF 5.1's MiStreamProv generalize provider fails with ERROR_FILE_NOT_FOUND
+    # when this value is absent. Initialize the documented value, then let the
+    # unchanged provider perform its cleanup during actual Sysprep.
+    # https://learn.microsoft.com/en-us/archive/blogs/brandonlinton/sysprep-fails-if-installing-windows-management-framework-5-1
+    $path = 'HKLM:\SOFTWARE\Microsoft\Windows\StreamProvider'
+    $name = 'LastFullPayloadTime'
+    $present = $false
+    $previous = $null
+    if (Test-Path -LiteralPath $path) {
+        $key = Get-Item -LiteralPath $path -ErrorAction Stop
+        $present = @($key.GetValueNames()) -contains $name
+        if ($present) {
+            if ($key.GetValueKind($name) -ne [Microsoft.Win32.RegistryValueKind]::DWord) {
+                throw 'Unexpected legacy StreamProvider payload-time registry type'
+            }
+            $previous = $key.GetValue($name)
+        }
+    } else {
+        New-Item -Path $path -Force -ErrorAction Stop | Out-Null
+    }
+    New-ItemProperty -LiteralPath $path -Name $name -PropertyType DWord -Value 0 -Force -ErrorAction Stop | Out-Null
+    $key = Get-Item -LiteralPath $path -ErrorAction Stop
+    if (@($key.GetValueNames()) -notcontains $name -or
+        $key.GetValueKind($name) -ne [Microsoft.Win32.RegistryValueKind]::DWord -or $key.GetValue($name) -ne 0) {
+        throw 'Legacy StreamProvider Sysprep preparation did not persist DWORD zero'
+    }
+    return @{schema_version=1; profile_id=$ProfileId; passed=$true; registry_path=$path; value_name=$name;
+        value_kind='DWord'; value=0; previously_present=$present; previous_value=$previous;
+        completed_at=[DateTime]::UtcNow.ToString('o')}
+}
+
 function Get-MoxpackWindowsEdition([string]$ProfileId) {
     if ($ProfileId -ne 'server2008r2') { return (Get-WindowsEdition -Online).Edition }
     Assert-MoxpackServer2008R2 $ProfileId

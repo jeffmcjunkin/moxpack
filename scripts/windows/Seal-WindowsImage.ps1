@@ -41,6 +41,10 @@ $sealPath = Join-Path $MoxpackRoot 'seal.json'
 $seal = @{schema_version=1; profile_id=$audit.profile_id; passed=$false; started_at=[DateTime]::UtcNow.ToString('o'); audited_build=$audit.os.build; preseal_machine_sid=(Get-MoxpackMachineSid); audit_sha256=(Get-FileHash $auditPath -Algorithm SHA256).Hash.ToLowerInvariant()}
 Write-MoxpackJson $seal $sealPath
 try {
+    if ($audit.profile_id -eq 'server2008r2') {
+        $seal.legacy_sysprep_preparation = Initialize-MoxpackServer2008R2Sysprep -ProfileId $audit.profile_id
+        Write-MoxpackJson $seal $sealPath
+    }
     if ($audit.profile_id -eq 'windows11-insider') {
         . (Join-Path $PSScriptRoot 'Prepare-OsEncryption.ps1')
         $seal.encryption_preparation = Invoke-MoxpackPrepareOsEncryption -ProfileId $audit.profile_id -ReceiptPath (Join-Path $MoxpackRoot 'encryption-preparation.json')

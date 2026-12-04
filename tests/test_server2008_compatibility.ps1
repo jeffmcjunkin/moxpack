@@ -111,3 +111,4 @@ $dotnetKbs = @(Get-MoxpackServer2008R2DotNetKbs)
 if ($dotnetKbs.Count -ne 1 -or $dotnetKbs[0] -ne 'KB4532941') { throw 'Legacy .NET installed-update evidence differs' }
 Write-Output 'Passed Server 2008 R2 OS gates, legacy package parsing, firewall ownership, offline manifest and reboot journal tests.'
 & (Join-Path $PSScriptRoot 'test_server2008_regional.ps1')
+& (Join-Path $PSScriptRoot 'test_server2008_sysprep.ps1')

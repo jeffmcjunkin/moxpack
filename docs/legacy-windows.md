@@ -35,6 +35,14 @@ Windows Update then checks other applicable public software. The ordinary public
 cutoff is January 14, 2020; explicitly reviewed public exceptions remain allowed.
 Paid ESU enrollment and entitlement bypasses are not part of this workflow.
 
+Before sealing, the Server 2008 R2 path applies the
+[documented WMF 5.1 Sysprep prerequisite](https://learn.microsoft.com/en-us/archive/blogs/brandonlinton/sysprep-fails-if-installing-windows-management-framework-5-1):
+it initializes `HKLM\SOFTWARE\Microsoft\Windows\StreamProvider\LastFullPayloadTime`
+to DWORD zero and records the prior value and verified readback. This lets the
+unchanged `Sysprep_Generalize_MiStreamProv` provider perform its cleanup.
+The build still requires native Sysprep success, the generalized OOBE image
+state, and a separate clone with a new machine SID and completed cleanup.
+
 ## Server 2003 R2
 
 This release uses `WINNT.SIF` and matching deployment tools for Sysprep, rather
