@@ -73,6 +73,31 @@ only the build tooling, not images or credentials.
 Storage replication serves VM availability; it is not a replacement for a
 catalog of independently addressable templates on every node.
 
+### Restore without target archive staging
+
+The archive-storage workflow above remains the default. When target root space
+is limited, stream a completed `.vma.zst` archive whose SHA-256 and full VMA
+integrity have already been verified. Check the target's `qmrestore help` for
+stdin support: the [CLI accepts `-`](https://github.com/proxmox/qemu-server/blob/master/src/PVE/CLI/qmrestore.pm),
+and the installed `PVE/QemuServer.pm` [restore implementation](https://github.com/proxmox/qemu-server/blob/master/src/PVE/QemuServer.pm)
+feeds stdin to the VMA extractor. Decompress the stream before `qmrestore`,
+whose stdin expects raw VMA.
+
+Run from the host holding the verified archive, replacing every placeholder and
+confirming the target VMID is unused:
+
+```sh
+ssh root@TARGET_NODE \
+  'bash -o pipefail -c "zstd -dc | qmrestore - TARGET_VMID --storage TARGET_STORAGE --unique 1 --start 0"' \
+  < "ARCHIVE"
+```
+
+Require a zero SSH exit status; `pipefail` also makes decoder or restore failures
+fail the command. On failure, retain logs and inspect the owned partial restore
+before cleanup and a fresh retry. Confirm the restored master is a stopped
+template, preserve the original audit and seal unchanged, and run the fresh-clone
+verification below, including the original audit hash, new SID and cleanup gates.
+
 ## Verify each restored template
 
 Run the appropriate verifier from a checkout with API access to the target
