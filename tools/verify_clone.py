@@ -3,6 +3,7 @@
 import argparse
 import base64
 import errno
+import gzip
 import hashlib
 import json
 from pathlib import Path
@@ -18,6 +19,7 @@ SUPPORTED_PROFILES = {'server2008r2', 'server2012r2', 'server2016', 'server2019'
                       'server2025', 'windows11-insider'}
 GUEST_DIAGNOSTIC_BYTES = 65536
 WINRM_STARTUP_TIMEOUT = 180
+LEGACY_CAPTURE_BYTES = 262144
 
 
 class GuestAuditError(RuntimeError):
@@ -71,6 +73,7 @@ $result = @{
 if ($audit.profile_id -eq 'server2008r2') {
     $result.preseal_legacy_runtime = $audit.legacy_runtime
     $result.preseal_legacy_components = @($audit.legacy_components)
+    $result.preseal_legacy_regional = $audit.legacy_regional
 }
 if ($imageState -eq 'IMAGE_STATE_COMPLETE' -and -not $setup.SystemSetupInProgress -and -not $setup.OOBEInProgress -and $firstBoot.passed) {
     if ($audit.profile_id -eq 'windows11-insider') {
@@ -108,7 +111,9 @@ if ($imageState -eq 'IMAGE_STATE_COMPLETE' -and -not $setup.SystemSetupInProgres
         $result.legacy_runtime = Get-MoxpackServer2008R2Runtime
         $result.legacy_ie11 = Get-MoxpackIe11Evidence
         $result.edition = Get-MoxpackWindowsEdition -ProfileId 'server2008r2'
-        $regional = Get-MoxpackRegionalSettings -ProfileId 'server2008r2'
+        $regional = Get-MoxpackServer2008R2RegionalEvidence -ProfileId 'server2008r2'
+        if (-not (Test-MoxpackServer2008R2RegionalEvidence $regional)) { throw 'Legacy clone regional settings differ from the required values' }
+        $result.legacy_regional = $regional
         $result.timezone = $regional.timezone
         $result.system_locale = $regional.system_locale
     } else {
@@ -215,7 +220,158 @@ def transient_guest_agent_error(error):
     )
 
 
-def guest_snapshot(config, prefix, deadline):
+def legacy_capture_command(script, nonce):
+    """Start the NT 6.1 console host with a bounded, protected result file."""
+    if not isinstance(nonce, str) or not re.fullmatch(r'[a-f0-9]{32}', nonce):
+        raise ValueError('Invalid legacy audit nonce')
+    path = 'C:\\ProgramData\\Moxpack\\clone-audit-' + nonce + '.json'
+    wrapper = r"""
+$ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
+$record=@{schema_version=1;nonce='@NONCE@';complete=$true;identity=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value}
+try {
+    if ($record.identity -ne 'S-1-5-18') { throw 'Expected SYSTEM audit process' }
+    $lines=@(& {
+@SCRIPT@
+    })
+    if ($lines.Count -ne 1 -or $lines[0] -isnot [string]) { throw 'Expected one JSON audit string' }
+    $record.passed=$true; $record.output=[string]$lines[0]; $code=0
+} catch {
+    $message=($_ | Out-String)
+    $record.passed=$false; $record.error=$message.Substring(0,[Math]::Min(8192,$message.Length)); $code=1
+}
+$record.exit_code=$code
+$bytes=[Text.UTF8Encoding]::new($false).GetBytes(($record | ConvertTo-Json -Depth 5 -Compress))
+if ($bytes.Length -ge @LIMIT@) { exit 85 }
+$acl=[Security.AccessControl.FileSecurity]::new()
+$acl.SetAccessRuleProtection($true,$false)
+foreach ($sid in @('S-1-5-18','S-1-5-32-544')) {
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($sid),[Security.AccessControl.FileSystemRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow))
+}
+$stream=[IO.FileStream]::new('@PATH@',[IO.FileMode]::CreateNew,[Security.AccessControl.FileSystemRights]::Write,[IO.FileShare]::None,4096,[IO.FileOptions]::None,$acl)
+try { $stream.Write($bytes,0,$bytes.Length); $stream.Flush() } finally { $stream.Dispose() }
+exit $code
+"""
+    wrapper = wrapper.replace('@SCRIPT@', script).replace('@NONCE@', nonce).replace('@PATH@', path)
+    wrapper = wrapper.replace('@LIMIT@', str(LEGACY_CAPTURE_BYTES))
+    payload = base64.b64encode(gzip.compress(wrapper.encode('utf-8'), mtime=0)).decode('ascii')
+    # Only the fixed loader is shell text; the complete audit is compressed and
+    # encoded. This stays below cmd.exe's 8 KiB limit without changing its body.
+    loader = ("& ([scriptblock]::Create(([IO.StreamReader]::new([IO.Compression.GZipStream]::new("
+              "[IO.MemoryStream]::new([Convert]::FromBase64String('" + payload +
+              "')),[IO.Compression.CompressionMode]::Decompress))).ReadToEnd()))")
+    command = ['cmd.exe', '/d', '/c', 'start', '/wait', '/min', 'powershell.exe',
+               '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+               '-Command', loader, '&', 'exit', '/b']
+    # The explicit exit is necessary: plain start /wait masks the child status
+    # on the pinned Windows 2008 R2 command interpreter.
+    if len(' '.join(command)) + 2 >= 8000:
+        raise ValueError('Legacy audit exceeds the Windows command-line bound')
+    return path, command
+
+
+def legacy_guest_snapshot(config, prefix, deadline, identity_check):
+    """Collect one fresh NT 6.1 audit without trusting stale or partial files."""
+    if not callable(identity_check):
+        raise ValueError('Legacy snapshot requires a disposable clone ownership check')
+    nonce = secrets.token_hex(16)
+    path, command = legacy_capture_command(GUEST_SCRIPT, nonce)
+
+    def call(method, suffix, body=None):
+        if time.monotonic() >= deadline:
+            raise TimeoutError('Clone audit reached its verification deadline')
+        identity_check()
+        if time.monotonic() >= deadline:
+            raise TimeoutError('Clone audit reached its verification deadline')
+        return request(config, method, prefix + suffix, body) if body is not None else request(config, method, prefix + suffix)
+
+    def execute(arguments):
+        execution = call('POST', '/agent/exec', {'command': arguments})
+        pid = execution.get('pid')
+        if type(pid) is not int or pid < 1:
+            raise RuntimeError('Guest agent did not return a process ID')
+        while time.monotonic() < deadline:
+            report = call('GET', '/agent/exec-status?pid=' + str(pid))
+            if report.get('exited'):
+                return report
+            time.sleep(min(2, max(0, deadline - time.monotonic())))
+        raise TimeoutError('Clone audit command did not finish before the verification deadline')
+
+    report = execute(command)
+    owned_capture = False
+    failure = None
+    try:
+        query = urllib.parse.urlencode({'file': path, 'decode': 0, 'count': LEGACY_CAPTURE_BYTES})
+        try:
+            value = call('GET', '/agent/file-read?' + query)
+        except Exception as error:
+            if report.get('signal') or report.get('exitcode') != 0:
+                raise GuestAuditError('Legacy clone audit failed without a complete capture', report) from error
+            raise
+        if not isinstance(value, dict) or value.get('truncated'):
+            raise GuestAuditError('Legacy clone audit capture was truncated', report)
+        try:
+            raw = base64.b64decode(value.get('content', ''), validate=True)
+            if not 0 < len(raw) < LEGACY_CAPTURE_BYTES:
+                raise ValueError('Capture exceeds its bound')
+            capture = json.loads(raw.decode('utf-8'))
+        except (TypeError, ValueError, UnicodeError):
+            raise GuestAuditError('Legacy clone audit capture is invalid', report) from None
+        if not (isinstance(capture, dict) and type(capture.get('schema_version')) is int and
+                capture['schema_version'] == 1 and capture.get('nonce') == nonce and
+                capture.get('complete') is True and capture.get('identity') == 'S-1-5-18'):
+            raise GuestAuditError('Legacy clone audit capture is stale or incomplete', report)
+        owned_capture = True
+        evidence = dict(report, **{'out-data': raw.decode('utf-8')})
+        if (report.get('signal') or type(report.get('exitcode')) is not int or report['exitcode'] != 0 or
+                report.get('out-truncated') or report.get('err-truncated') or
+                capture.get('passed') is not True or type(capture.get('exit_code')) is not int or
+                capture['exit_code'] != 0):
+            raise GuestAuditError('Legacy clone audit command failed or its status disagrees with the capture', evidence)
+        try:
+            guest = json.loads(capture.get('output', ''))
+        except (TypeError, ValueError):
+            raise GuestAuditError('Legacy clone audit returned invalid JSON', evidence) from None
+        if not isinstance(guest, dict):
+            raise GuestAuditError('Legacy clone audit returned an invalid snapshot', evidence)
+        guest['legacy_audit_transport'] = {'method': 'new-console', 'nonce': nonce,
+                                            'capture_sha256': hashlib.sha256(raw).hexdigest(),
+                                            'capture_bytes': len(raw)}
+    except Exception as error:
+        failure = error
+        raise
+    finally:
+        if owned_capture:
+            # Never delete a guessed/stale filename. The complete SYSTEM receipt
+            # must first prove this invocation's unpredictable nonce.
+            try:
+                cleanup = execute(['cmd.exe', '/d', '/c', 'del', '/f', '/q', path, '&',
+                                   'if', 'exist', path, '(exit', '/b', '1)', 'else', '(exit', '/b', '0)'])
+                if cleanup.get('signal') or type(cleanup.get('exitcode')) is not int or cleanup['exitcode'] != 0:
+                    raise GuestAuditError('Legacy audit capture cleanup failed', cleanup)
+            except Exception as cleanup_error:
+                # Cleanup transport loss must never turn a completed audit
+                # failure into a retryable reboot. Retain both private facts.
+                fatal = failure or GuestAuditError('Legacy audit capture cleanup failed', report)
+                if isinstance(fatal, GuestAuditError):
+                    fatal.execution['capture_cleanup_error'] = str(cleanup_error)
+                raise fatal from cleanup_error
+    guest['legacy_audit_transport']['capture_removed'] = True
+    return guest
+
+
+def guest_snapshot(config, prefix, deadline, *, profile=None, identity_check=None):
+    if profile == 'server2008r2':
+        # OOBE can reboot between readiness and execution. Retry only transport
+        # loss, using a fresh nonce; completed audit failures remain fatal.
+        while time.monotonic() < deadline:
+            try:
+                return legacy_guest_snapshot(config, prefix, deadline, identity_check)
+            except (RuntimeError, OSError) as error:
+                if not transient_guest_agent_error(error):
+                    raise
+                time.sleep(min(5, max(0, deadline - time.monotonic())))
+        raise TimeoutError('Clone audit command did not finish before the verification deadline')
     encoded = base64.b64encode(GUEST_SCRIPT.encode('utf-16le')).decode('ascii')
     # The Proxmox API requires a JSON array, not a JSON string in form data.
     command = {
@@ -354,6 +510,18 @@ def validate_server2008r2_runtime(guest):
         runtimes.append((version, release))
     if runtimes[0] != runtimes[1]:
         raise RuntimeError('Post-Sysprep verification failed: Server 2008 R2 runtime changed after the source audit')
+    regional = []
+    for key in ('preseal_legacy_regional', 'legacy_regional'):
+        value = guest.get(key)
+        if not (isinstance(value, dict) and all(value.get(name) == 'en-US' for name in
+                ('system_locale', 'culture', 'ui_culture', 'current_user_culture', 'logon_culture')) and
+                value.get('keyboard_layouts') == ['00000409'] and
+                value.get('logon_keyboard_layouts') == ['00000409'] and
+                value.get('timezone') == 'Pacific Standard Time'):
+            raise RuntimeError('Post-Sysprep verification failed: Server 2008 R2 regional evidence is missing or incorrect')
+        regional.append(value)
+    if regional[0] != regional[1]:
+        raise RuntimeError('Post-Sysprep verification failed: Server 2008 R2 regional settings changed after the source audit')
 
 
 def validate_server2008r2_ie11(guest):
@@ -509,7 +677,9 @@ def verify(config, template, output, timeout=2700):
         while time.monotonic() < deadline:
             if startup_deadline is not None and time.monotonic() >= startup_deadline:
                 raise TimeoutError('WinRM delayed auto-start did not become ready within its verification deadline')
-            guest = guest_snapshot(config, prefix, min(deadline, startup_deadline) if startup_deadline is not None else deadline)
+            guest = guest_snapshot(config, prefix, min(deadline, startup_deadline) if startup_deadline is not None else deadline,
+                                   profile=profile,
+                                   identity_check=lambda: require_identity(config, prefix, name, description))
             result['guest'] = guest
             if time.monotonic() >= deadline or (startup_deadline is not None and time.monotonic() >= startup_deadline):
                 raise TimeoutError('Clone audit reached its verification deadline')

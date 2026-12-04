@@ -2,16 +2,18 @@
 import base64
 import contextlib
 import copy
+import gzip
 import hashlib
 import importlib.util
 import io
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
 import urllib.error
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
@@ -86,6 +88,12 @@ def good_server2008r2_guest():
     runtime = {'powershell_version': '5.1.14409.1018', 'dotnet_release': 528049}
     guest['legacy_runtime'] = copy.deepcopy(runtime)
     guest['preseal_legacy_runtime'] = copy.deepcopy(runtime)
+    regional = {key: 'en-US' for key in
+                ('system_locale', 'culture', 'ui_culture', 'current_user_culture', 'logon_culture')}
+    regional.update(keyboard_layouts=['00000409'], logon_keyboard_layouts=['00000409'],
+                    timezone='Pacific Standard Time')
+    guest['legacy_regional'] = copy.deepcopy(regional)
+    guest['preseal_legacy_regional'] = copy.deepcopy(regional)
     ie11 = {'registry_version': '11.0.9600.19597', 'file_version': '11.0.9600.19596', 'present': True}
     guest['legacy_ie11'] = copy.deepcopy(ie11)
     guest['preseal_legacy_components'] = [
@@ -108,6 +116,8 @@ class FakeAPI:
         self.lost_clone_response = lost_clone_response
         self.smoke_vmid = smoke_vmid
         self.occupied = occupied
+        self.commands = {}
+        self.legacy_nonce = None
 
     def __call__(self, config, method, path, body=None):
         self.calls.append((method, path, copy.deepcopy(body)))
@@ -142,8 +152,23 @@ class FakeAPI:
             return {'result': {}}
         if path.endswith('/agent/exec'):
             self.executions += 1
+            self.commands[self.executions] = body['command']
+            if body['command'][:4] == ['cmd.exe', '/d', '/c', 'start']:
+                loader = body['command'][body['command'].index('-Command') + 1]
+                payload = re.search(r"FromBase64String\('([^']+)'\)", loader).group(1)
+                script = gzip.decompress(base64.b64decode(payload)).decode()
+                self.legacy_nonce = re.search(r"nonce='([a-f0-9]{32})'", script).group(1)
             return {'pid': self.executions}
+        if '/agent/file-read?' in path:
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+            assert query['file'] == ['C:\\ProgramData\\Moxpack\\clone-audit-' + self.legacy_nonce + '.json']
+            guest = self.snapshots[min(self.executions - 1, len(self.snapshots) - 1)]
+            capture = {'schema_version': 1, 'nonce': self.legacy_nonce, 'complete': True,
+                       'identity': 'S-1-5-18', 'passed': True, 'exit_code': 0, 'output': json.dumps(guest)}
+            return {'content': base64.b64encode(json.dumps(capture).encode()).decode()}
         if '/agent/exec-status?' in path:
+            if self.commands[self.executions][0] == 'cmd.exe':
+                return {'exited': 1, 'exitcode': 0}
             guest = self.snapshots[min(self.executions - 1, len(self.snapshots) - 1)]
             return {'exited': 1, 'exitcode': 0, 'out-data': json.dumps(guest)}
         if method == 'DELETE':
@@ -197,6 +222,24 @@ class CloneVerificationTests(unittest.TestCase):
         self.assertEqual(result['profile_id'], 'server2008r2')
         self.assertEqual(result['guest']['build'], '7601.24545')
         self.assertEqual(result['guest']['legacy_runtime'], result['guest']['preseal_legacy_runtime'])
+        self.assertEqual(result['guest']['legacy_regional'], result['guest']['preseal_legacy_regional'])
+        self.assertTrue(result['guest']['legacy_audit_transport']['capture_removed'])
+
+    def test_server2008r2_requires_all_actual_and_source_regional_values(self):
+        changes = {key: 'en-GB' for key in
+                   ('system_locale', 'culture', 'ui_culture', 'current_user_culture', 'logon_culture')}
+        changes.update(keyboard_layouts=['00000409', '00000809'], logon_keyboard_layouts=[],
+                       timezone='UTC')
+        for evidence in ('legacy_regional', 'preseal_legacy_regional'):
+            guest = good_server2008r2_guest()
+            guest.pop(evidence)
+            with self.subTest(missing=evidence), self.assertRaisesRegex(RuntimeError, 'regional evidence'):
+                clone.validate_guest(guest, expected_profile='server2008r2')
+            for key, value in changes.items():
+                guest = good_server2008r2_guest()
+                guest[evidence][key] = value
+                with self.subTest(evidence=evidence, key=key), self.assertRaisesRegex(RuntimeError, 'regional evidence'):
+                    clone.validate_guest(guest, expected_profile='server2008r2')
 
     def test_server2008r2_missing_old_malformed_and_changed_runtime_fail(self):
         invalid = [None, {}, {'powershell_version': '5.0.10586.0', 'dotnet_release': 528049},
@@ -924,6 +967,161 @@ class CloneVerificationTests(unittest.TestCase):
                 report = clone.verify({'proxmox_node': 'pve', 'vmid_base': 9200}, 9200, Path(tmp) / 'audit.json')
         self.assertEqual(report['clone_vmid'], 9206)
         self.assertEqual(next(body['newid'] for _, path, body in remote.calls if path.endswith('/clone')), 9206)
+
+
+class LegacySnapshotTests(unittest.TestCase):
+    nonce = 'a' * 32
+    prefix = '/nodes/pve/qemu/100'
+
+    def capture(self, **changes):
+        value = {'schema_version': 1, 'nonce': self.nonce, 'complete': True,
+                 'identity': 'S-1-5-18', 'passed': True, 'exit_code': 0, 'output': '{"measured":true}'}
+        value.update(changes)
+        return {'content': base64.b64encode(json.dumps(value).encode()).decode()}
+
+    def execute(self, response=None, report=None, cleanup=None, owner=None):
+        replies = [{'pid': 11}, report or {'exited': 1, 'exitcode': 0},
+                   response if response is not None else self.capture(),
+                   {'pid': 12}, cleanup or {'exited': 1, 'exitcode': 0}]
+        with patch.object(clone, 'request', side_effect=replies) as api, \
+             patch.object(clone.secrets, 'token_hex', return_value=self.nonce):
+            self.api = api
+            self.owner = owner or Mock()
+            return clone.guest_snapshot({}, self.prefix, clone.time.monotonic() + 20,
+                                        profile='server2008r2', identity_check=self.owner)
+
+    def test_production_script_is_encoded_bounded_and_keeps_child_exit(self):
+        path, command = clone.legacy_capture_command(clone.GUEST_SCRIPT, self.nonce)
+        self.assertEqual(command[:7], ['cmd.exe', '/d', '/c', 'start', '/wait', '/min', 'powershell.exe'])
+        self.assertEqual(command[-3:], ['&', 'exit', '/b'])
+        self.assertLess(len(' '.join(command)) + 2, 8000)
+        loader = command[command.index('-Command') + 1]
+        payload = re.search(r"FromBase64String\('([^']+)'\)", loader).group(1)
+        script = gzip.decompress(base64.b64decode(payload)).decode()
+        self.assertIn(clone.GUEST_SCRIPT, script)
+        self.assertIn('[IO.FileMode]::CreateNew', script)
+        self.assertIn('$acl.SetAccessRuleProtection($true,$false)', script)
+        self.assertIn("'S-1-5-18','S-1-5-32-544'", script)
+        self.assertIn(path, script)
+        for invalid in ('../other', 'B' * 32, self.nonce + '&', '', None):
+            with self.subTest(nonce=invalid), self.assertRaises(ValueError):
+                clone.legacy_capture_command(clone.GUEST_SCRIPT, invalid)
+        oversized = ''.join(hashlib.sha256(str(i).encode()).hexdigest() for i in range(600))
+        with self.assertRaisesRegex(ValueError, 'command-line bound'):
+            clone.legacy_capture_command(oversized, self.nonce)
+
+    def test_fresh_capture_is_bounded_checked_and_removed_under_ownership(self):
+        result = self.execute()
+        self.assertTrue(result['measured'])
+        proof = result['legacy_audit_transport']
+        self.assertTrue(proof['capture_removed'])
+        raw = base64.b64decode(self.capture()['content'])
+        self.assertEqual(proof['capture_sha256'], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(proof['capture_bytes'], len(raw))
+        self.assertEqual(self.owner.call_count, self.api.call_count)
+        read = self.api.call_args_list[2].args[2]
+        self.assertEqual(urllib.parse.parse_qs(urllib.parse.urlsplit(read).query)['count'],
+                         [str(clone.LEGACY_CAPTURE_BYTES)])
+        cleanup = self.api.call_args_list[3].args[3]['command']
+        self.assertIn('del', cleanup)
+        self.assertEqual(cleanup.count('C:\\ProgramData\\Moxpack\\clone-audit-' + self.nonce + '.json'), 2)
+        self.assertNotIn('*', ' '.join(cleanup))
+
+    def test_stale_partial_or_untrusted_capture_is_never_deleted(self):
+        for changes in ({'nonce': 'b' * 32}, {'complete': False}, {'complete': 1},
+                        {'identity': 'S-1-5-19'}, {'schema_version': True}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(clone.GuestAuditError, 'stale or incomplete'):
+                self.execute(self.capture(**changes))
+            self.assertEqual(self.api.call_count, 3)
+
+    def test_invalid_oversized_or_truncated_capture_never_passes(self):
+        responses = [{'content': '%%%'}, {'content': ''}, self.capture() | {'truncated': True},
+                     {'content': base64.b64encode(b'x' * clone.LEGACY_CAPTURE_BYTES).decode()},
+                     {'content': base64.b64encode(b'{').decode()}]
+        for response in responses:
+            with self.subTest(response=str(response)[:50]), self.assertRaises(clone.GuestAuditError):
+                self.execute(response)
+            self.assertEqual(self.api.call_count, 3)
+
+    def test_child_failure_and_disagreeing_status_are_fatal_with_private_diagnostics(self):
+        cases = [(self.capture(passed=False, exit_code=1, error='deliberate failure'),
+                  {'exited': 1, 'exitcode': 1}),
+                 (self.capture(), {'exited': 1, 'exitcode': 37}),
+                 (self.capture(passed=False, exit_code=1), {'exited': 1, 'exitcode': 0}),
+                 (self.capture(exit_code=True), {'exited': 1, 'exitcode': 0}),
+                 (self.capture(), {'exited': 1, 'signal': 9}),
+                 (self.capture(), {'exited': 1, 'exitcode': 0, 'out-truncated': True})]
+        for response, report in cases:
+            with self.subTest(report=report), self.assertRaises(clone.GuestAuditError) as error:
+                self.execute(response, report)
+            self.assertIn('out-data-sha256', error.exception.execution)
+            self.assertEqual(self.api.call_count, 5)
+
+    def test_failed_child_without_capture_preserves_observed_exit_code(self):
+        with self.assertRaises(clone.GuestAuditError) as error:
+            self.execute(RuntimeError('Agent error: file does not exist'), {'exited': 1, 'exitcode': 37})
+        self.assertEqual(error.exception.execution['exitcode'], 37)
+        self.assertEqual(self.api.call_count, 3)
+
+    def test_invalid_guest_json_is_fatal_but_owned_capture_is_removed(self):
+        for output in ('{', '[]', 'null', 3):
+            with self.subTest(output=output), self.assertRaises(clone.GuestAuditError):
+                self.execute(self.capture(output=output))
+            self.assertEqual(self.api.call_count, 5)
+
+    def test_cleanup_failure_or_changed_identity_invalidates_success(self):
+        with self.assertRaisesRegex(clone.GuestAuditError, 'cleanup failed'):
+            self.execute(cleanup={'exited': 1, 'exitcode': 1})
+        owner = Mock(side_effect=[None, None, None, RuntimeError('Clone identity changed')])
+        with self.assertRaisesRegex(clone.GuestAuditError, 'cleanup failed') as error:
+            self.execute(owner=owner)
+        self.assertIn('identity changed', error.exception.execution['capture_cleanup_error'])
+        self.assertEqual(self.api.call_count, 3)
+
+    def test_cleanup_transport_loss_cannot_turn_completed_failure_into_retry(self):
+        for failed in (True, False):
+            response = self.capture(passed=not failed, exit_code=int(failed), error='original audit error')
+            replies = [{'pid': 11}, {'exited': 1, 'exitcode': int(failed)}, response,
+                       RuntimeError('QEMU guest agent is not running')]
+            with self.subTest(failed=failed), patch.object(clone, 'request', side_effect=replies) as api, \
+                 patch.object(clone.secrets, 'token_hex', return_value=self.nonce), \
+                 patch.object(clone.time, 'sleep') as sleep:
+                with self.assertRaises(clone.GuestAuditError) as error:
+                    clone.guest_snapshot({}, self.prefix, clone.time.monotonic() + 20,
+                                          profile='server2008r2', identity_check=Mock())
+                self.assertFalse(clone.transient_guest_agent_error(error.exception))
+                self.assertIn('QEMU guest agent is not running', error.exception.execution['capture_cleanup_error'])
+                self.assertEqual(error.exception.execution['exitcode'], int(failed))
+                if failed:
+                    self.assertIn('original audit error', error.exception.execution['out-data'])
+                self.assertEqual(api.call_count, 4)
+                sleep.assert_not_called()
+
+    def test_wait_is_bounded_and_never_replays_a_running_command(self):
+        now = [0.0]
+        def sleep(seconds): now[0] += seconds
+        def request(config, method, path, body=None):
+            return {'pid': 11} if method == 'POST' else {'exited': False}
+        with patch.object(clone, 'request', side_effect=request) as api, \
+             patch.object(clone.time, 'monotonic', side_effect=lambda: now[0]), \
+             patch.object(clone.time, 'sleep', side_effect=sleep):
+            with self.assertRaisesRegex(TimeoutError, 'verification deadline'):
+                clone.guest_snapshot({}, self.prefix, 3, profile='server2008r2', identity_check=Mock())
+        self.assertEqual(now[0], 3)
+        self.assertEqual(sum(call.args[1] == 'POST' for call in api.call_args_list), 1)
+
+    def test_oobe_transport_retry_uses_a_new_nonce_and_keeps_the_deadline(self):
+        second = 'b' * 32
+        replies = [{'pid': 1}, RuntimeError('QEMU guest agent is not running'),
+                   {'pid': 2}, {'exited': 1, 'exitcode': 0}, self.capture(nonce=second),
+                   {'pid': 3}, {'exited': 1, 'exitcode': 0}]
+        with patch.object(clone, 'request', side_effect=replies) as api, \
+             patch.object(clone.secrets, 'token_hex', side_effect=[self.nonce, second]), \
+             patch.object(clone.time, 'sleep'):
+            result = clone.guest_snapshot({}, self.prefix, clone.time.monotonic() + 20,
+                                          profile='server2008r2', identity_check=Mock())
+        self.assertEqual(result['legacy_audit_transport']['nonce'], second)
+        self.assertNotEqual(api.call_args_list[0].args[3], api.call_args_list[2].args[3])
 
 
 if __name__ == '__main__':
