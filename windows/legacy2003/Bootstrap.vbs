@@ -485,7 +485,9 @@ Function RunR2ArchiveTool(arguments,stem,started)
     If fso.GetFile(outputPath).Size > 8388608 Or fso.GetFile(errorPath).Size > 65536 Then Fail "CD2 extraction diagnostics exceed their bounds"
     If process.ExitCode <> 0 Or fso.GetFile(errorPath).Size <> 0 Then Fail "Pinned CD2 archive tool failed; private extraction diagnostics retained"
     Set stream = fso.OpenTextFile(outputPath,1,False)
-    output = stream.ReadAll : stream.Close
+    output = ""
+    If Not stream.AtEndOfStream Then output = stream.ReadAll
+    stream.Close
     RunR2ArchiveTool = output
 End Function
 

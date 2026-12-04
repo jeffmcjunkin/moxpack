@@ -6,12 +6,17 @@ $test = (Resolve-Path (Join-Path $PSScriptRoot 'test_nt5_guest.vbs')).Path
 function Invoke-Archive([string]$Directory, [string]$Label, [bool]$ExpectedPass) {
     $stdout = Join-Path $temporary ($Label + '.stdout')
     $stderr = Join-Path $temporary ($Label + '.stderr')
-    $arguments = '//B //NoLogo "' + $test + '" "' + $Directory + '" r2-extract'
+    $arguments = '//NoLogo "' + $test + '" "' + $Directory + '" r2-extract'
     $process = Start-Process (Join-Path $env:WINDIR 'System32/cscript.exe') -ArgumentList $arguments -PassThru -Wait -RedirectStandardOutput $stdout -RedirectStandardError $stderr
     if ($ExpectedPass) {
-        if ($process.ExitCode -ne 0) { throw ('CD2 extraction failed: ' + [IO.File]::ReadAllText($stderr)) }
-        $proof = [IO.File]::ReadAllText($stdout) | ConvertFrom-Json
-        if ($proof.member_count -ne 4 -or $proof.extraction_receipt_sha256 -notmatch '^[a-f0-9]{64}$') { throw 'CD2 completion evidence is incomplete' }
+        $outputText = [IO.File]::ReadAllText($stdout)
+        $errorText = [IO.File]::ReadAllText($stderr)
+        if ($process.ExitCode -ne 0 -or $errorText.Length -ne 0) { throw ('CD2 extraction failed: ' + $errorText.Substring(0,[Math]::Min(4096,$errorText.Length))) }
+        $proof = $outputText | ConvertFrom-Json
+        if ($proof.member_count -ne 4 -or $proof.extraction_receipt_sha256 -notmatch '^[a-f0-9]{64}$') {
+            $diagnostic = @{ label=$Label; exit_code=$process.ExitCode; stdout=$outputText.Substring(0,[Math]::Min(4096,$outputText.Length)); stderr=$errorText.Substring(0,[Math]::Min(4096,$errorText.Length)) } | ConvertTo-Json -Compress
+            throw ('CD2 completion evidence is incomplete: ' + $diagnostic)
+        }
     } elseif ($process.ExitCode -ne 1 -or [IO.File]::ReadAllText($stderr) -notmatch 'Moxpack NT5:') {
         throw ('Invalid CD2 state was not rejected: ' + $Label)
     }
@@ -23,6 +28,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'CD2 fixture creation failed' }
         Invoke-Archive $directory $mode ($mode -eq 'healthy')
         if ($mode -eq 'healthy') {
+            if ((Get-Item -LiteralPath (Join-Path $directory 'private/r2-extract.stdout')).Length -ne 0) { throw 'Quiet extraction must exercise the empty output read' }
             $original = Join-Path $directory 'fixture-original'
             foreach ($file in Get-ChildItem -LiteralPath $original -File -Recurse) {
                 $relative = $file.FullName.Substring($original.Length + 1)
