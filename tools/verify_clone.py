@@ -17,6 +17,7 @@ from build import api_request as request, private_json, reserved_vmids, STATE
 SUPPORTED_PROFILES = {'server2012r2', 'server2016', 'server2019', 'server2022',
                       'server2025', 'windows11-insider'}
 GUEST_DIAGNOSTIC_BYTES = 65536
+WINRM_STARTUP_TIMEOUT = 180
 
 
 class GuestAuditError(RuntimeError):
@@ -69,6 +70,27 @@ $result = @{
 }
 if ($imageState -eq 'IMAGE_STATE_COMPLETE' -and -not $setup.SystemSetupInProgress -and -not $setup.OOBEInProgress -and $firstBoot.passed) {
     if ($audit.profile_id -eq 'windows11-insider') {
+        # Client OOBE can finish before SCM starts delayed automatic services.
+        # Report concrete readiness evidence; the host bounds any waiting and
+        # requires a new, complete audit after WinRM is actually running.
+        $winrm = @(Get-CimInstance Win32_Service -Filter "Name='WinRM'" -ErrorAction Stop)
+        if ($winrm.Count -ne 1) { throw 'Expected exactly one WinRM service' }
+        $delayed = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\WinRM' -Name DelayedAutoStart -ErrorAction Stop
+        $result.winrm_startup = @{
+            schema_version = 1
+            service_name = [string]$winrm[0].Name
+            state = [string]$winrm[0].State
+            start_mode = [string]$winrm[0].StartMode
+            process_id = [int]$winrm[0].ProcessId
+            exit_code = [int]$winrm[0].ExitCode
+            delayed_auto_start = $delayed.DelayedAutoStart
+            boot_time = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o')
+            observed_at = [DateTime]::UtcNow.ToString('o')
+        }
+        if ($winrm[0].State -ne 'Running') {
+            $result | ConvertTo-Json -Depth 8 -Compress
+            return
+        }
         . 'C:\ProgramData\Moxpack\scripts\ClientPolicy.ps1'
         $result.client_policy = Get-MoxpackClientPolicy
         Assert-MoxpackClientPolicy -Policy $result.client_policy -RequireDecrypted
@@ -231,6 +253,29 @@ def valid_boot_time(value):
     return isinstance(value, str) and bool(re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z', value))
 
 
+def winrm_startup_readiness(guest, expected_profile):
+    """Recognize measured delayed startup, never retry a completed audit error."""
+    if 'winrm_startup' not in guest:
+        return None
+    service = guest['winrm_startup']
+    first_boot = guest.get('first_boot')
+    if not (expected_profile == guest.get('profile_id') == 'windows11-insider' and
+            oobe_complete(guest) and isinstance(first_boot, dict) and first_boot.get('passed') is True and
+            isinstance(service, dict) and type(service.get('schema_version')) is int and service['schema_version'] == 1 and
+            service.get('service_name') == 'WinRM' and service.get('start_mode') == 'Auto' and
+            type(service.get('delayed_auto_start')) is int and service['delayed_auto_start'] == 1 and
+            type(service.get('process_id')) is int and service['process_id'] >= 0 and
+            type(service.get('exit_code')) is int and
+            valid_boot_time(service.get('boot_time')) and valid_boot_time(service.get('observed_at'))):
+        raise RuntimeError('Invalid WinRM delayed auto-start readiness evidence')
+    if service.get('state') == 'Running' and service['process_id'] > 0 and service['exit_code'] == 0:
+        return 'ready'
+    if ((service.get('state') == 'Stopped' and service['process_id'] == 0 and service['exit_code'] == 1077) or
+            (service.get('state') == 'Start Pending' and service['exit_code'] in (0, 1077))):
+        return 'pending'
+    raise RuntimeError('WinRM has an unexpected state or startup error')
+
+
 def file_rename_reboot_evidence(guest):
     """Recognize a concrete first-boot rename queue, never a missing audit."""
     paths = guest.get('pending_file_renames')
@@ -295,6 +340,8 @@ def validate_guest(guest, *, expected_profile, allow_pending_file_rename=False):
     """Fail closed when any required evidence is absent or contradictory."""
     if expected_profile not in SUPPORTED_PROFILES or guest.get('profile_id') != expected_profile:
         raise RuntimeError('Post-Sysprep verification failed: guest profile does not match the source template')
+    if winrm_startup_readiness(guest, expected_profile) == 'pending':
+        raise RuntimeError('Post-Sysprep verification failed: WinRM startup audit is incomplete')
     if expected_profile == 'windows11-insider':
         # The seal may decrypt the OS volume after the source audit. Its TPM,
         # Secure Boot, and persistent Auto-DE policy must already be correct;
@@ -395,12 +442,36 @@ def verify(config, template, output, timeout=2700):
                 time.sleep(min(10, max(0, deadline - time.monotonic())))
         else:
             raise TimeoutError('Cloned Windows guest agent did not become ready')
+        startup_wait = None
+        startup_deadline = None
+        startup_started = None
         while time.monotonic() < deadline:
-            guest = guest_snapshot(config, prefix, deadline)
+            if startup_deadline is not None and time.monotonic() >= startup_deadline:
+                raise TimeoutError('WinRM delayed auto-start did not become ready within its verification deadline')
+            guest = guest_snapshot(config, prefix, min(deadline, startup_deadline) if startup_deadline is not None else deadline)
             result['guest'] = guest
+            if time.monotonic() >= deadline or (startup_deadline is not None and time.monotonic() >= startup_deadline):
+                raise TimeoutError('Clone audit reached its verification deadline')
             first_boot = guest.get('first_boot')
             if isinstance(first_boot, dict) and first_boot.get('passed') is False:
                 raise RuntimeError('Clone first-boot cleanup failed: ' + str(first_boot.get('error', 'unknown error')))
+            readiness = winrm_startup_readiness(guest, profile)
+            if readiness == 'pending':
+                if startup_wait is None:
+                    startup_started = time.monotonic()
+                    startup_deadline = min(deadline, startup_started + WINRM_STARTUP_TIMEOUT)
+                    startup_wait = {'timeout_seconds': WINRM_STARTUP_TIMEOUT, 'before': guest}
+                    result.setdefault('winrm_startup_waits', []).append(startup_wait)
+                elif guest['winrm_startup']['boot_time'] != startup_wait['before']['winrm_startup']['boot_time']:
+                    raise RuntimeError('Clone rebooted while waiting for WinRM delayed auto-start')
+                time.sleep(min(5, max(0, startup_deadline - time.monotonic())))
+                continue
+            if startup_wait is not None:
+                if readiness != 'ready' or guest['winrm_startup']['boot_time'] != startup_wait['before']['winrm_startup']['boot_time']:
+                    raise RuntimeError('Missing matching WinRM Running transition after delayed auto-start')
+                startup_wait['after'] = guest
+                startup_wait['elapsed_seconds'] = round(time.monotonic() - startup_started, 3)
+                startup_wait = startup_deadline = startup_started = None
             if oobe_complete(guest) and isinstance(first_boot, dict) and first_boot.get('passed') is True:
                 reboot = result.get('first_boot_reboot')
                 if reboot:

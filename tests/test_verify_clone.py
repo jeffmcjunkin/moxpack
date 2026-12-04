@@ -66,6 +66,18 @@ def good_insider_guest():
     return guest
 
 
+def insider_winrm_startup(state='Stopped'):
+    guest = good_insider_guest()
+    guest['winrm_startup'] = {
+        'schema_version': 1, 'service_name': 'WinRM', 'state': state,
+        'start_mode': 'Auto', 'delayed_auto_start': 1,
+        'process_id': 7596 if state == 'Running' else 0,
+        'exit_code': 0 if state == 'Running' else 1077,
+        'boot_time': guest['boot_time'], 'observed_at': '2026-12-03T21:01:30.0000000Z',
+    }
+    return guest
+
+
 class FakeAPI:
     def __init__(self, snapshots=None, identity_change=None, lost_clone_response=False, smoke_vmid=100, occupied=False, master=None):
         self.master = master or {'template': 1, 'name': 'moxpack-server2025'}
@@ -158,6 +170,117 @@ class CloneVerificationTests(unittest.TestCase):
         self.assertEqual(report['profile_id'], 'windows11-insider')
         self.assertEqual(report['client_hardware'], {'source_tpm_present': False, 'clone_tpm_present': False})
         self.assertEqual(len([p for _, p, _ in remote.calls if p == '/nodes/pve/qemu/9200/config']), 2)
+
+    def test_delayed_winrm_startup_preserves_wait_and_running_transition(self):
+        remote = FakeAPI([insider_winrm_startup(), insider_winrm_startup('Start Pending'),
+                          insider_winrm_startup('Running')], master={'template': 1, 'name': 'moxpack-windows11-insider'})
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.run_verify(remote, Path(tmp) / 'audit.json')
+        self.assertTrue(result['passed'])
+        self.assertTrue(result['clone_removed'])
+        self.assertEqual(remote.executions, 3)
+        waits = result['winrm_startup_waits']
+        self.assertEqual(len(waits), 1)
+        self.assertEqual(waits[0]['before']['winrm_startup']['state'], 'Stopped')
+        self.assertEqual(waits[0]['after']['winrm_startup']['state'], 'Running')
+        self.assertEqual(waits[0]['timeout_seconds'], 180)
+        with self.assertRaisesRegex(RuntimeError, 'startup audit is incomplete'):
+            clone.validate_guest(insider_winrm_startup(), expected_profile='windows11-insider')
+
+    def test_delayed_winrm_startup_cannot_bypass_final_policy_audit(self):
+        ready = insider_winrm_startup('Running')
+        ready['client_policy']['os_volume']['encryption_percentage'] = 1
+        remote = FakeAPI([insider_winrm_startup(), ready], master={'template': 1, 'name': 'moxpack-windows11-insider'})
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'audit.json'
+            with self.assertRaisesRegex(RuntimeError, 'not fully decrypted'):
+                self.run_verify(remote, output)
+            result = json.loads(output.read_text())
+        self.assertFalse(result['passed'])
+        self.assertTrue(result['clone_removed'])
+
+    def test_delayed_winrm_startup_respects_180_seconds_and_original_deadline(self):
+        for timeout in (600, 12):
+            now = [0.0]
+            remote = FakeAPI([insider_winrm_startup()], master={'template': 1, 'name': 'moxpack-windows11-insider'})
+            def sleep(seconds):
+                now[0] += seconds
+            with self.subTest(timeout=timeout), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / 'audit.json'
+                with patch.object(clone, 'request', side_effect=remote), \
+                        patch.object(clone.time, 'monotonic', side_effect=lambda: now[0]), \
+                        patch.object(clone.time, 'sleep', side_effect=sleep):
+                    with self.assertRaises(TimeoutError):
+                        clone.verify({'proxmox_node': 'pve', 'smoke_vmid': 100}, 9200, output, timeout=timeout)
+                result = json.loads(output.read_text())
+            self.assertEqual(now[0], min(timeout, 180))
+            self.assertFalse(result['passed'])
+            self.assertTrue(result['clone_removed'])
+            self.assertNotIn('after', result['winrm_startup_waits'][0])
+
+    def test_unrecognized_winrm_startup_states_fail_without_waiting(self):
+        changes = [('state', 'Paused'), ('start_mode', 'Manual'), ('start_mode', 'Disabled'),
+                   ('delayed_auto_start', 0), ('delayed_auto_start', True), ('exit_code', 5),
+                   ('exit_code', 0), ('process_id', 10), ('boot_time', None), ('observed_at', None)]
+        for key, value in changes:
+            guest = insider_winrm_startup()
+            guest['winrm_startup'][key] = value
+            remote = FakeAPI([guest], master={'template': 1, 'name': 'moxpack-windows11-insider'})
+            with self.subTest(key=key, value=value), tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(RuntimeError):
+                    self.run_verify(remote, Path(tmp) / 'audit.json')
+            self.assertEqual(remote.executions, 1)
+
+    def test_winrm_wait_does_not_retry_a_later_guest_execution_failure(self):
+        class FailedAfterWaitAPI(FakeAPI):
+            def __call__(self, config, method, path, body=None):
+                if '/agent/exec-status?' in path and self.executions == 2:
+                    self.calls.append((method, path, copy.deepcopy(body)))
+                    return {'exited': 1, 'exitcode': 1, 'err-data': 'Actual configuration query failure'}
+                return super().__call__(config, method, path, body)
+        remote = FailedAfterWaitAPI([insider_winrm_startup()], master={'template': 1, 'name': 'moxpack-windows11-insider'})
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'audit.json'
+            with self.assertRaises(clone.GuestAuditError):
+                self.run_verify(remote, output)
+            result = json.loads(output.read_text())
+        self.assertEqual(remote.executions, 2)
+        self.assertFalse(result['passed'])
+        self.assertTrue(result['clone_removed'])
+        self.assertEqual(result['guest_execution_error']['err-data'], 'Actual configuration query failure')
+
+    def test_winrm_wait_requires_matching_running_evidence(self):
+        absent = good_insider_guest()
+        rebooted = insider_winrm_startup('Running')
+        rebooted['winrm_startup']['boot_time'] = '2026-12-03T21:02:00.0000000Z'
+        for ready in (absent, rebooted):
+            remote = FakeAPI([insider_winrm_startup(), ready], master={'template': 1, 'name': 'moxpack-windows11-insider'})
+            with self.subTest(ready=ready.get('winrm_startup')), tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaisesRegex(RuntimeError, 'matching WinRM Running transition'):
+                    self.run_verify(remote, Path(tmp) / 'audit.json')
+            self.assertEqual(remote.executions, 2)
+
+    def test_running_reply_arriving_after_startup_deadline_cannot_pass(self):
+        now = [0.0]
+        class LateReadyAPI(FakeAPI):
+            def __call__(self, config, method, path, body=None):
+                report = super().__call__(config, method, path, body)
+                if '/agent/exec-status?' in path and self.executions == 2:
+                    now[0] = 181
+                return report
+        remote = LateReadyAPI([insider_winrm_startup(), insider_winrm_startup('Running')],
+                              master={'template': 1, 'name': 'moxpack-windows11-insider'})
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'audit.json'
+            with patch.object(clone, 'request', side_effect=remote), \
+                    patch.object(clone.time, 'monotonic', side_effect=lambda: now[0]), \
+                    patch.object(clone.time, 'sleep', side_effect=lambda seconds: now.__setitem__(0, now[0] + seconds)):
+                with self.assertRaisesRegex(TimeoutError, 'verification deadline'):
+                    clone.verify({'proxmox_node': 'pve', 'smoke_vmid': 100}, 9200, output, timeout=600)
+            result = json.loads(output.read_text())
+        self.assertFalse(result['passed'])
+        self.assertTrue(result['clone_removed'])
+        self.assertNotIn('after', result['winrm_startup_waits'][0])
 
     def test_restored_versioned_template_names_preserve_profile_checks(self):
         cases = [
