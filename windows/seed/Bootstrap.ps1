@@ -38,7 +38,7 @@ try {
     $configPath = Join-Path $PSScriptRoot 'bootstrap.json'
     $configuration = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
     if ($configuration.schema_version -ne 1) { throw 'Unsupported bootstrap configuration' }
-    if ($configuration.virtio_folder -notmatch '^(2k12R2|2k16|2k19|2k22|2k25|w11)$') {
+    if ($configuration.virtio_folder -notmatch '^(2k8R2|2k12R2|2k16|2k19|2k22|2k25|w11)$') {
         throw 'Unsupported VirtIO OS directory'
     }
     foreach ($name in @('scripts','patches','final-unattend.xml','bootstrap.json')) {
@@ -46,6 +46,11 @@ try {
         if (-not (Test-Path -LiteralPath $source)) { throw ('Missing seed payload: ' + $name) }
         Copy-Item -LiteralPath $source -Destination $destination -Recurse -Force
     }
+    if ($configuration.profile_id -eq 'server2008r2') {
+        . (Join-Path $destination 'scripts\LegacyServer2008R2.ps1')
+        Assert-MoxpackServer2008R2 $configuration.profile_id
+        if ($configuration.virtio_folder -ne '2k8R2' -or $PSVersionTable.PSVersion -lt [version]'5.1') { throw 'Server 2008 R2 bootstrap requires WMF 5.1 and its exact driver family' }
+    } elseif ($configuration.virtio_folder -eq '2k8R2') { throw 'Legacy driver family requires the Server 2008 R2 profile' }
     $clientPolicy = $null
     if ($configuration.profile_id -eq 'windows11-insider') {
         . (Join-Path $destination 'scripts\ClientPolicy.ps1')
@@ -109,7 +114,7 @@ try {
 
     # Enable TLS WinRM only after every prerequisite succeeds. Keep Windows
     # Firewall, UAC, Defender and driver-signing enforcement at their defaults.
-    if ($configuration.profile_id -eq 'windows11-insider') {
+    if ($configuration.profile_id -in @('windows11-insider','server2008r2')) {
         # Packer uses WinRS, not a PowerShell remoting session. Avoid Insider's
         # quick-config Public-network checks and remote UAC policy changes.
         Set-Service -Name WinRM -StartupType Automatic
@@ -119,7 +124,9 @@ try {
         Enable-PSRemoting -Force -SkipNetworkProfileCheck
     }
     Get-ChildItem WSMan:\Localhost\Listener | Where-Object { $_.Keys -contains 'Transport=HTTP' } | Remove-Item -Recurse -Force
-    $certificate = New-SelfSignedCertificate -DnsName $env:COMPUTERNAME -CertStoreLocation 'Cert:\LocalMachine\My'
+    $certificate = if ($configuration.profile_id -eq 'server2008r2') {
+        New-MoxpackServer2008R2Certificate -ProfileId $configuration.profile_id -ComputerName $env:COMPUTERNAME
+    } else { New-SelfSignedCertificate -DnsName $env:COMPUTERNAME -CertStoreLocation 'Cert:\LocalMachine\My' }
     New-Item -Path WSMan:\LocalHost\Listener -Transport HTTPS -Address '*' -CertificateThumbPrint $certificate.Thumbprint -Force | Out-Null
     if ($configuration.profile_id -eq 'windows11-insider') {
         # Writing winrm/config/service on this Insider triggers a Public-network
@@ -134,7 +141,11 @@ try {
         Set-Item WSMan:\LocalHost\Service\Auth\Basic -Value $true
         Set-Item WSMan:\LocalHost\Service\AllowUnencrypted -Value $false
     }
-    New-NetFirewallRule -Name 'Moxpack-WinRM-HTTPS' -DisplayName 'Moxpack WinRM HTTPS' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 5986 -Profile Any | Out-Null
+    if ($configuration.profile_id -eq 'server2008r2') {
+        Add-MoxpackLegacyBuildFirewallRule -ProfileId $configuration.profile_id
+    } else {
+        New-NetFirewallRule -Name 'Moxpack-WinRM-HTTPS' -DisplayName 'Moxpack WinRM HTTPS' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 5986 -Profile Any | Out-Null
+    }
     Set-Service -Name WinRM -StartupType Automatic
     Restart-Service -Name WinRM
     @{

@@ -13,6 +13,10 @@
   "vm_cpu_cores": 4,
   "vm_memory": 8192,
   "media": {
+    "server2008r2": {
+      "iso_file": "local:iso/server2008r2-sp1.iso",
+      "sha256": "REPLACE_WITH_SHA256"
+    },
     "server2012r2": {
       "iso_file": "local:iso/server2012r2.iso",
       "sha256": "REPLACE_WITH_SHA256"
@@ -39,6 +43,10 @@
     }
   },
   "virtio": {
+    "legacy2008": {
+      "iso_file": "local:iso/virtio-win-0.1.173.iso",
+      "sha256": "1df4bd30a145af448688f9a52763dfe412355834250e89cd2b2460f05643e2ad"
+    },
     "modern": {
       "iso_file": "local:iso/virtio-win-0.1.285.iso",
       "sha256": "e14cf2b94492c3e925f0070ba7fdfedeb2048c91eea9c5a5afb30232a3976331"

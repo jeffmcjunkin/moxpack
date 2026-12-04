@@ -18,7 +18,11 @@ Supported x64 profiles:
 
 Every profile uses English (United States), **US keyboard only**, and Windows
 **Pacific Standard Time** (US/Pacific, including automatic daylight-saving changes).
-Windows 2003 and 2008 R2 are outside this fork's supported build matrix.
+The Server 2008 R2 SP1 path is being validated against original Microsoft media.
+Server 2003 R2 Enterprise x64 requires a separate NT5 installer path and a private
+key matching its media channel; it is still under development. Neither legacy
+path requires a kernel debugger.
+See the [legacy media and servicing workflow](docs/legacy-windows.md).
 
 The Insider profile omits a virtual TPM and exempts only the installer's TPM
 check. Secure Boot remains enabled. Automatic BitLocker device encryption is
@@ -97,7 +101,10 @@ release history, runs Windows/Microsoft Update repeatedly with reboots, applies
 Catalog-only public fixes, then scans again. Server 2012 R2 and 2016 install their
 pinned servicing prerequisites and final OS baseline before scanning, avoiding
 superseded OS updates. Server 2016 also services its original evaluation media
-before edition conversion. The scan includes nonsecurity updates and
+before edition conversion. Its original Defender platform is upgraded through
+Microsoft's required intermediate version before current security intelligence
+is installed; each platform transition is verified after a normal reboot.
+The scan includes nonsecurity updates and
 installed Microsoft component updates. It excludes OS-generation upgrades and
 uses separately pinned virtual-device drivers.
 

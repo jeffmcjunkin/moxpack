@@ -2,6 +2,7 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts/windows/BuildManagement.ps1')
+. (Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts/windows/LegacyServer2008R2.ps1')
 $thumb = 'A' * 40
 $bootstrap = [pscustomobject]@{complete=$true;profile_id='server2012r2';winrm_certificate_thumbprint=$thumb}
 $certificate = [pscustomobject]@{Thumbprint=$thumb;Subject='CN=MOXPACK-BUILD';Issuer='CN=MOXPACK-BUILD';HasPrivateKey=$true}
@@ -60,6 +61,13 @@ function Remove-Item { param($Path,[switch]$Recurse,[switch]$Force,[switch]$Dele
     $script:changes.Add('remove:'+ $Path)
 }
 function Test-Path { param($Path) return (-not $script:certRemoved) }
+function Assert-MoxpackServer2008R2 { param($ProfileId) if ($ProfileId -ne 'server2008r2') { throw 'Wrong legacy profile' } }
+$legacyRules = [pscustomobject]@{}
+$legacyRules | Add-Member -MemberType ScriptMethod -Name Remove -Value { param($Name) $script:changes.Add('firewall:'+ $Name) }
+function Get-MoxpackLegacyFirewallPolicy { return [pscustomobject]@{Rules=$legacyRules} }
+function Get-MoxpackLegacyBuildFirewallRule { param($Policy)
+    return [pscustomobject]@{Name='Moxpack-WinRM-HTTPS';Description='Moxpack WinRM HTTPS';Direction=1;Action=1;Protocol=6;LocalPorts=$(if($script:wrongPort){'443'}else{'5986'});Enabled=$true;Profiles=2147483647;ApplicationName='';ServiceName='';LocalAddresses='*';RemoteAddresses='*'}
+}
 try {
     $script:wrongPort=$true
     $rejected=$false
@@ -74,5 +82,15 @@ try {
     $script:certRemoved=$false
     $receipt=Remove-MoxpackBuildWinRM 'fixture.json' 'windows11-insider'
     if (-not $receipt.passed -or $script:changes[0] -ne 'native-basic:false' -or $script:changes.Count -ne 4) { throw 'Client cleanup did not use the supported native authentication mutation' }
+    $bootstrap.profile_id='server2008r2'
+    $script:changes.Clear()
+    $script:certRemoved=$false
+    $script:wrongPort=$true
+    $rejected=$false
+    try { Remove-MoxpackBuildWinRM 'fixture.json' 'server2008r2' | Out-Null } catch { $rejected=$true }
+    if (-not $rejected -or $script:changes.Count) { throw 'Legacy firewall validation did not fail before mutations' }
+    $script:wrongPort=$false
+    $receipt=Remove-MoxpackBuildWinRM 'fixture.json' 'server2008r2'
+    if (-not $receipt.passed -or $script:changes.Count -ne 4 -or @($script:changes|Where-Object {$_ -match 'Unrelated|\\HTTP'}).Count) { throw 'Legacy cleanup touched unrelated management resources' }
 } finally { $env:COMPUTERNAME=$savedComputerName }
 Write-Output 'Passed build-management ownership, fail-before-mutation, and scoped private-key cleanup tests.'

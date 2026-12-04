@@ -29,9 +29,9 @@ class BuildTests(unittest.TestCase):
         return {target:{'VM.Allocate':0,'VM.Config.Options':0}}
 
     def test_profile_matrix_is_exact_and_rejects_misspellings(self):
-        self.assertEqual(set(build.selected(['all'])), {'server2012r2','server2016','server2019','server2022','server2025','windows11-insider'})
+        self.assertEqual(set(build.selected(['all'])), {'server2008r2','server2012r2','server2016','server2019','server2022','server2025','windows11-insider'})
         with self.assertRaises(ValueError):
-            build.selected(['server2008r2'])
+            build.selected(['server2008'])
         with self.assertRaises(ValueError):
             build.selected(['server2025','server2025'])
 
@@ -280,12 +280,12 @@ class BuildTests(unittest.TestCase):
 
     def test_reserved_smoke_id_is_separate_and_supports_legacy_config(self):
         masters, smoke = build.reserved_vmids({'vmid_base':9300})
-        self.assertEqual(set(masters.values()),set(range(9300,9306)))
+        self.assertEqual(set(masters.values()),set(range(9300,9306)) | {9312})
         self.assertEqual(smoke,9306)
         for config in ({'smoke_vmid':9205},{'smoke_vmid':True},{'smoke_vmid':99},{'smoke_vmid':'9206'},{'vmid_base':999999994}):
             with self.subTest(config=config), self.assertRaises(ValueError):
                 build.reserved_vmids(config)
-        self.assertEqual(build.reserved_vmids({'vmid_base':999999994,'smoke_vmid':100})[1],100)
+        self.assertEqual(build.reserved_vmids({'vmid_base':999999987,'smoke_vmid':100})[1],100)
 
     def test_sparse_profile_offsets_preserve_existing_ids_and_enforce_bounds(self):
         fixture = {'original': {'offset': 0}, 'insider': {'offset': 5},

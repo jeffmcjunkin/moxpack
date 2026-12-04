@@ -14,7 +14,7 @@ import urllib.error
 
 from build import api_request as request, private_json, reserved_vmids, STATE
 
-SUPPORTED_PROFILES = {'server2012r2', 'server2016', 'server2019', 'server2022',
+SUPPORTED_PROFILES = {'server2008r2', 'server2012r2', 'server2016', 'server2019', 'server2022',
                       'server2025', 'windows11-insider'}
 GUEST_DIAGNOSTIC_BYTES = 65536
 WINRM_STARTUP_TIMEOUT = 180
@@ -68,6 +68,10 @@ $result = @{
     seal = $seal
     first_boot = $firstBoot
 }
+if ($audit.profile_id -eq 'server2008r2') {
+    $result.preseal_legacy_runtime = $audit.legacy_runtime
+    $result.preseal_legacy_components = @($audit.legacy_components)
+}
 if ($imageState -eq 'IMAGE_STATE_COMPLETE' -and -not $setup.SystemSetupInProgress -and -not $setup.OOBEInProgress -and $firstBoot.passed) {
     if ($audit.profile_id -eq 'windows11-insider') {
         # Client OOBE can finish before SCM starts delayed automatic services.
@@ -97,7 +101,22 @@ if ($imageState -eq 'IMAGE_STATE_COMPLETE' -and -not $setup.SystemSetupInProgres
     }
     $keyboard = Get-Item 'Registry::HKEY_USERS\.DEFAULT\Keyboard Layout\Preload'
     $admin = @(Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True' | Where-Object { $_.SID -match '^S-1-5-21-\d+-\d+-\d+-500$' })
-    $result.edition = (Get-WindowsEdition -Online).Edition
+    if ($audit.profile_id -eq 'server2008r2') {
+        . 'C:\ProgramData\Moxpack\scripts\LegacyServer2008R2.ps1'
+        . 'C:\ProgramData\Moxpack\scripts\LegacyCatalogComponents.ps1'
+        Assert-MoxpackServer2008R2 'server2008r2'
+        $result.legacy_runtime = Get-MoxpackServer2008R2Runtime
+        $result.legacy_ie11 = Get-MoxpackIe11Evidence
+        $result.edition = Get-MoxpackWindowsEdition -ProfileId 'server2008r2'
+        $regional = Get-MoxpackRegionalSettings -ProfileId 'server2008r2'
+        $result.timezone = $regional.timezone
+        $result.system_locale = $regional.system_locale
+    } else {
+        # Existing templates do not necessarily contain the newer helpers.
+        $result.edition = (Get-WindowsEdition -Online).Edition
+        $result.timezone = (& tzutil.exe /g | Out-String).Trim()
+        $result.system_locale = (Get-WinSystemLocale).Name
+    }
     $result.build = Get-MoxpackBuild
     $result.machine_sid = Get-MoxpackMachineSid
     $result.administrator_enabled = ($admin.Count -eq 1 -and -not $admin[0].Disabled)
@@ -106,8 +125,6 @@ if ($imageState -eq 'IMAGE_STATE_COMPLETE' -and -not $setup.SystemSetupInProgres
     $result.boot_time = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o')
     $renames = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction SilentlyContinue
     $result.pending_file_renames = @($renames.PendingFileRenameOperations | Where-Object { $null -ne $_ })
-    $result.timezone = (& tzutil.exe /g | Out-String).Trim()
-    $result.system_locale = (Get-WinSystemLocale).Name
     $result.keyboard = $keyboard.GetValue('1')
     $result.keyboard_layouts = @($keyboard.GetValueNames() | ForEach-Object { $keyboard.GetValue($_) })
     $result.autologon = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon').AutoAdminLogon
@@ -125,12 +142,17 @@ if ($imageState -eq 'IMAGE_STATE_COMPLETE' -and -not $setup.SystemSetupInProgres
         $authentication = @(Get-WSManInstance -ResourceURI winrm/config/service/auth -ErrorAction Stop)
         if ($authentication.Count -ne 1) { throw 'Expected exactly one local WinRM authentication configuration' }
         $basicAuthentication = [bool]::Parse([string]$authentication[0].Basic)
+        if ($audit.profile_id -eq 'server2008r2') {
+            $firewallPresent = (@(Get-MoxpackLegacyBuildFirewallRule (Get-MoxpackLegacyFirewallPolicy)).Count -ne 0)
+        } else {
+            $firewallPresent = (@(Get-NetFirewallRule -Name 'Moxpack-WinRM-HTTPS' -ErrorAction SilentlyContinue).Count -ne 0)
+        }
         $result.build_management = @{
             certificate_thumbprint = $thumbprint
             certificate_present = (Test-Path -LiteralPath ('Cert:\LocalMachine\My\' + $thumbprint))
             https_listener_present = ($bindings.Count -ne 0)
             listener_count = $listeners.Count
-            firewall_rule_present = (@(Get-NetFirewallRule -Name 'Moxpack-WinRM-HTTPS' -ErrorAction SilentlyContinue).Count -ne 0)
+            firewall_rule_present = $firewallPresent
             basic_authentication = $basicAuthentication
         }
     }
@@ -316,6 +338,42 @@ def require_client_hardware(identity, label):
         raise RuntimeError('Insider ' + label + ' has a virtual TPM; the requested profile requires no TPM')
 
 
+def validate_server2008r2_runtime(guest):
+    """Require the measured WMF/.NET baseline to survive generalization."""
+    runtimes = []
+    for key in ('preseal_legacy_runtime', 'legacy_runtime'):
+        runtime = guest.get(key)
+        if not isinstance(runtime, dict):
+            raise RuntimeError('Post-Sysprep verification failed: missing Server 2008 R2 runtime evidence')
+        version = runtime.get('powershell_version')
+        release = runtime.get('dotnet_release')
+        if not (isinstance(version, str) and re.fullmatch(r'\d+\.\d+(?:\.\d+){0,2}', version) and
+                tuple(int(part) for part in version.split('.')) >= (5, 1) and
+                type(release) is int and release >= 528040):
+            raise RuntimeError('Post-Sysprep verification failed: Server 2008 R2 requires PowerShell 5.1 and .NET Framework 4.8')
+        runtimes.append((version, release))
+    if runtimes[0] != runtimes[1]:
+        raise RuntimeError('Post-Sysprep verification failed: Server 2008 R2 runtime changed after the source audit')
+
+
+def validate_server2008r2_ie11(guest):
+    components = guest.get('preseal_legacy_components')
+    if not isinstance(components, list) or not all(isinstance(row, dict) for row in components):
+        raise RuntimeError('Post-Sysprep verification failed: missing Server 2008 R2 component evidence')
+    rows = [row for row in components if row.get('installation_kind') == 'ie11']
+    if len(rows) != 1 or rows[0].get('kb') != 'KB2841134' or rows[0].get('installed') is not True:
+        raise RuntimeError('Post-Sysprep verification failed: source audit lacks one installed IE11 component')
+    versions = []
+    for evidence in (rows[0].get('ie11'), guest.get('legacy_ie11')):
+        if not isinstance(evidence, dict) or evidence.get('present') is not True or not all(
+                isinstance(evidence.get(key), str) and re.fullmatch(r'11\.\d+\.\d+\.\d+', evidence[key])
+                for key in ('registry_version', 'file_version')):
+            raise RuntimeError('Post-Sysprep verification failed: missing or invalid actual IE11 version evidence')
+        versions.append((evidence['registry_version'], evidence['file_version']))
+    if versions[0] != versions[1]:
+        raise RuntimeError('Post-Sysprep verification failed: IE11 version changed after the source audit')
+
+
 def template_profile(identity):
     """Resolve one profile from a master or its renamed, tagged restore."""
     name = identity.get('name')
@@ -342,6 +400,9 @@ def validate_guest(guest, *, expected_profile, allow_pending_file_rename=False):
         raise RuntimeError('Post-Sysprep verification failed: guest profile does not match the source template')
     if winrm_startup_readiness(guest, expected_profile) == 'pending':
         raise RuntimeError('Post-Sysprep verification failed: WinRM startup audit is incomplete')
+    if expected_profile == 'server2008r2':
+        validate_server2008r2_runtime(guest)
+        validate_server2008r2_ie11(guest)
     if expected_profile == 'windows11-insider':
         # The seal may decrypt the OS volume after the source audit. Its TPM,
         # Secure Boot, and persistent Auto-DE policy must already be correct;

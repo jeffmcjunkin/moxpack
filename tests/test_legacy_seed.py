@@ -1,0 +1,113 @@
+"""Legacy bootstrap payload integrity and PS2 transport contracts."""
+import hashlib
+import importlib.util
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+import xml.etree.ElementTree as ET
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def module(name, path):
+    spec = importlib.util.spec_from_file_location(name, ROOT / path)
+    value = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(value)
+    return value
+
+
+build = module('legacy_build', 'tools/build.py')
+resolve = module('legacy_resolve', 'patches/resolve.py')
+
+
+class LegacySeedTests(unittest.TestCase):
+    def seed(self, folder):
+        seed = folder / 'seed'
+        packages = seed / 'patches/packages'
+        packages.mkdir(parents=True)
+        items = []
+        for identity, kind in [('KB4490628', 'msu'), ('dotnet48', 'exe'), ('wmf51', 'msu')]:
+            name = identity + '_' + 'a' * 64 + '.' + kind
+            content = identity.encode()
+            (packages / name).write_bytes(content)
+            items.append({'bootstrap_id': identity, 'stage': 'bootstrap', 'kind': kind,
+                          'reboot_after': True, 'path': 'packages/' + name,
+                          'sha256': hashlib.sha256(content).hexdigest()})
+        bundle = {'profile_id': 'server2008r2', 'packages': items}
+        transport = build.prepare_seed_payloads(seed)
+        return seed, bundle, transport
+
+    def test_ps2_manifest_uses_exact_transport_aliases_and_original_hashes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            seed, bundle, transport = self.seed(Path(folder))
+            build.prepare_legacy_bootstrap(seed, bundle, transport)
+            root = ET.parse(seed / 'legacy-bootstrap.xml').getroot()
+            self.assertEqual(root.attrib, {'schema_version': '1', 'profile_id': 'server2008r2'})
+            self.assertEqual([p.get('id') for p in root], ['KB4490628', 'dotnet48', 'wmf51'])
+            for node, item in zip(root, bundle['packages']):
+                source = seed / node.get('path').replace('\\', '/')
+                self.assertTrue(node.get('path').startswith('payload\\'))
+                self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), item['sha256'])
+            self.assertEqual((seed / 'legacy-bootstrap.xml').stat().st_mode & 0o777, 0o600)
+
+    def test_seed_rejects_tamper_executable_substitution_and_missing_final_reboot(self):
+        for change in ('tamper', 'exe', 'reboot', 'order'):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as folder:
+                seed, bundle, transport = self.seed(Path(folder))
+                if change == 'tamper':
+                    (seed / transport['files'][0]['alias']).write_bytes(b'changed')
+                elif change == 'exe':
+                    bundle['packages'][0]['kind'] = 'exe'
+                elif change == 'reboot':
+                    bundle['packages'][-1]['reboot_after'] = False
+                else:
+                    bundle['packages'].reverse()
+                with self.assertRaises(ValueError):
+                    build.prepare_legacy_bootstrap(seed, bundle, transport)
+                self.assertFalse((seed / 'legacy-bootstrap.xml').exists())
+
+    def archive(self, folder, *, duplicate=False, wrong_hash=False):
+        archive = folder / '_archives/wmf.zip'
+        archive.parent.mkdir()
+        content = b'pinned-msu'
+        with zipfile.ZipFile(archive, 'w') as stream:
+            stream.writestr('payload.msu', content)
+            stream.writestr('../not-extracted', b'never extracted')
+            if duplicate:
+                stream.writestr('payload.msu', content)
+        package = {'kb': 'KB3191566', 'stage': 'bootstrap', 'bootstrap_id': 'wmf51', 'reboot_after': True,
+                   'archive': {'filename': 'wmf.zip', 'member': 'payload.msu',
+                               'url': 'https://download.microsoft.com/wmf.zip',
+                               'sha256': hashlib.sha256(archive.read_bytes()).hexdigest(),
+                               'bytes': archive.stat().st_size, 'member_bytes': len(content),
+                               'member_sha256': 'a' * 64 if wrong_hash else hashlib.sha256(content).hexdigest()}}
+        return package
+
+    def test_pinned_zip_extracts_only_exact_member_without_network_for_verified_cache(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            package = self.archive(folder)
+            with patch.object(resolve, 'request', side_effect=AssertionError('unexpected network')):
+                entry = resolve.pinned_archive_package(package, folder / 'server2008r2')
+                resolve.pinned_archive_package(package, folder / 'server2008r2')
+            self.assertEqual((folder / 'server2008r2' / entry['path']).read_bytes(), b'pinned-msu')
+            self.assertFalse((folder / 'not-extracted').exists())
+
+    def test_pinned_zip_rejects_duplicate_member_wrong_hash_and_wrong_host(self):
+        for change in ('duplicate', 'hash', 'host', 'path'):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as folder:
+                folder = Path(folder)
+                package = self.archive(folder, duplicate=change == 'duplicate', wrong_hash=change == 'hash')
+                if change == 'host':
+                    package['archive']['url'] = 'https://example.com/wmf.zip'
+                if change == 'path':
+                    package['archive']['member'] = '../payload.msu'
+                with self.assertRaises(ValueError):
+                    resolve.pinned_archive_package(package, folder / 'server2008r2')
+                self.assertFalse((folder / 'server2008r2/packages/payload.msu').exists())
+
+
+if __name__ == '__main__':
+    unittest.main()

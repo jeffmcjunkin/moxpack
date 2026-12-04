@@ -15,8 +15,8 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / '.state'
-PROFILES = ('server2012r2', 'server2016', 'server2019', 'server2022', 'server2025', 'windows11-insider')
-VIRTIO_RELEASES = {'modern': ('0.1.285', '1'), 'legacy': ('0.1.215', '1')}
+PROFILES = tuple(sorted(path.stem for path in (ROOT / 'profiles').glob('*.json') if not path.name.startswith('.')))
+VIRTIO_RELEASES = {'modern': ('0.1.285', '1'), 'legacy': ('0.1.215', '1'), 'legacy2008': ('0.1.173', '4')}
 ARCHIVE = 'https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/'
 
 # A single SSH command owns its temporary upload, verifies its bytes and links it

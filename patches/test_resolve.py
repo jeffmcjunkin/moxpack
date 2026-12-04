@@ -16,15 +16,29 @@ spec.loader.exec_module(resolver)
 
 
 class CatalogTests(unittest.TestCase):
+    defender = {
+        '4.18.2001.10': ('62afbd9b-097b-4300-9e4d-275c9a35be2c', 'updateplatform_0456e6719c3ee098af03b785230ac020643fa1ac.exe'),
+        '4.18.26100.4': ('384c1ff3-d753-4745-9bae-0a94011ce5a5', 'updateplatform.amd64fre_52a51a30b2dacabcc93c72774d83fefe22b35a87.exe'),
+    }
+
     def catalog_fixture(self, url, data=None):
         if url == resolver.RELEASES:
             return """<strong>Windows Server 2016 (OS build 14393)</strong>
             <table><tr><td>LTSC</td><td>Security</td><td>2027-01-12</td><td>14393.9999</td><td>KB9000000</td></tr></table>"""
         if 'Search.aspx?' in url:
             kb = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)['q'][0]
+            if kb.startswith('KB4052623 '):
+                version = kb.split()[1]
+                uid, _ = self.defender[version]
+                return ''.join("<a id='{0}_link'>Microsoft Defender {1} (KB4052623)</a>".format(candidate, version)
+                               for candidate in (uid, 'ffffffff-ffff-ffff-ffff-ffffffffffff'))
             uid = '00000000-0000-0000-0000-' + kb[2:].zfill(12)
             return "<a id='{0}_link'>Update for Windows Server 2016 for x64 ({1})</a>".format(uid, kb)
         request = json.loads(urllib.parse.parse_qs(data.decode())['updateIDs'][0])[0]
+        for uid, filename in self.defender.values():
+            if uid == request['updateID']:
+                return ''.join("downloadInformation[0].files[{0}].url = 'https://download.windowsupdate.com/{1}';".format(i, name)
+                               for i, name in enumerate(('updateplatform_x86.exe', filename, 'updateplatform_arm64.exe')))
         kb = 'kb' + str(int(request['updateID'].rsplit('-', 1)[1]))
         return "downloadInformation[0].files[0].url = 'https://download.windowsupdate.com/windows10.0-{0}-x64.msu';".format(kb)
 
@@ -38,7 +52,13 @@ class CatalogTests(unittest.TestCase):
             [('KB4132216', 'preconversion', None),
              ('KB5131083', 'preconversion', None),
              ('KB5062560', 'preconversion', '14393.8246'),
+             ('KB4052623', 'defender-bootstrap', None),
+             ('KB4052623', 'defender-platform', None),
              ('KB9000000', 'final', '14393.9999')])
+        platforms = [p for p in bundle['packages'] if p['kb'] == 'KB4052623']
+        self.assertEqual([p['platform_version'] for p in platforms], list(self.defender))
+        self.assertTrue(all(p['kind'] == 'defender-platform' for p in platforms))
+        self.assertEqual([p['path'] for p in platforms], ['packages/' + item[1] for item in self.defender.values()])
 
     def test_preconversion_without_minimum_never_inherits_final_target(self):
         source = json.loads(resolver.PROFILE_FILE.read_text())
@@ -53,6 +73,18 @@ class CatalogTests(unittest.TestCase):
         self.assertIsNone(bundle['packages'][0]['minimum_build'])
         self.assertIsNone(bundle['packages'][1]['minimum_build'])
         self.assertEqual(bundle['packages'][-1]['minimum_build'], '14393.9688')
+
+    def test_refresh_targets_final_os_package_when_platform_entries_follow_it(self):
+        source = json.loads(resolver.PROFILE_FILE.read_text())
+        packages = source['profiles']['server2016']['packages']
+        packages[:] = [p for p in packages if not p.get('platform_version')] + [p for p in packages if p.get('platform_version')]
+        with tempfile.TemporaryDirectory() as directory:
+            profile = Path(directory) / 'catalog.json'
+            profile.write_text(json.dumps(source))
+            with patch.object(resolver, 'PROFILE_FILE', profile), patch.object(resolver, 'fetch_text', side_effect=self.catalog_fixture):
+                bundle = resolver.resolve('server2016', Path('/unused'), refresh=True, metadata_only=True)
+        self.assertEqual([p['kb'] for p in bundle['packages'] if p['stage'] == 'final'], ['KB9000000'])
+        self.assertEqual([p['kb'] for p in bundle['packages'][-2:]], ['KB4052623', 'KB4052623'])
 
     def test_invalid_stage_and_build_fail_before_catalog_access(self):
         for field, value in [('stage', '../final'), ('stage', ''), ('stage', 'FINAL'), ('stage', None), ('minimum_build', '14393'), ('minimum_build', 'wrong')]:

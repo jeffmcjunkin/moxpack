@@ -16,20 +16,47 @@ if ($configuration.profile_id -ne $ProfileId) { throw 'Initialized Windows profi
 $failures = New-Object 'System.Collections.Generic.List[string]'
 $version = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
 $osInfo = Get-CimInstance Win32_OperatingSystem
-$edition = (Get-WindowsEdition -Online).Edition
+$edition = Get-MoxpackWindowsEdition -ProfileId $ProfileId
 $actualBuild = Get-MoxpackBuild
+$legacyRuntime = $null
+if ($ProfileId -eq 'server2008r2') {
+    $legacyRuntime = Get-MoxpackServer2008R2Runtime
+    if ([version]$legacyRuntime.powershell_version -lt [version]'5.1') { $failures.Add('Windows PowerShell 5.1 is required') }
+    if ($legacyRuntime.dotnet_release -lt 528040) { $failures.Add('.NET Framework 4.8 is required') }
+}
 $timezoneValue = (& tzutil.exe /g | Out-String).Trim()
-$languages = @(Get-WinUserLanguageList)
-$tips = @($languages | ForEach-Object { $_.InputMethodTips })
+$regional = if ($ProfileId -eq 'server2008r2') {
+    Get-MoxpackRegionalSettings -ProfileId $ProfileId
+} else {
+    @{keyboard=@(Get-WinUserLanguageList | ForEach-Object { $_.InputMethodTips }); system_locale=(Get-WinSystemLocale).Name; culture=(Get-Culture).Name}
+}
+$tips = @($regional.keyboard)
 $kbs = @(Get-MoxpackInstalledKbs)
 $pendingReboot = @(Get-MoxpackPendingReboot)
-$baseBuilds = @{server2012r2='9600';server2016='14393';server2019='17763';server2022='20348';server2025='26100'}
+$legacyComponents = @()
+if ($ProfileId -eq 'server2008r2') {
+    . (Join-Path $PSScriptRoot 'LegacyCatalogComponents.ps1')
+    foreach ($package in @($manifest.packages)) {
+        try {
+            $kind = Get-MoxpackLegacyCatalogKind $package $manifest
+            if (-not $kind) { continue }
+            $stageProperty = $package.PSObject.Properties['stage']
+            $componentStage = if ($stageProperty) { [string]$stageProperty.Value } else { 'final' }
+            Confirm-MoxpackLegacyCatalogComponent $package $manifest $componentStage $kbs
+            $evidence = @{kb=$package.kb; installation_kind=$kind; installed=$true}
+            if ($kind -eq 'ie11') { $evidence.ie11 = Get-MoxpackIe11Evidence }
+            $legacyComponents += $evidence
+        } catch { $failures.Add('Legacy component verification failed: ' + $_.Exception.Message) }
+    }
+    if (@($legacyComponents | Where-Object { $_.installation_kind -eq 'ie11' }).Count -ne 1) { $failures.Add('Expected one verified IE11 component in the Server 2008 R2 manifest') }
+}
+$baseBuilds = @{server2008r2='7601';server2012r2='9600';server2016='14393';server2019='17763';server2022='20348';server2025='26100'}
 if ($baseBuilds.ContainsKey($ProfileId) -and $version.CurrentBuildNumber -ne $baseBuilds[$ProfileId]) { $failures.Add('Unexpected Windows generation/build') }
 if ($edition -match 'Eval' -or $osInfo.Caption -match 'Evaluation') { $failures.Add('Evaluation Windows edition is not allowed') }
 if ($osInfo.OSArchitecture -notmatch '64') { $failures.Add('Expected x64 Windows') }
 if ($timezoneValue -ne $TimeZone) { $failures.Add('Wrong timezone: ' + $timezoneValue) }
 if ($tips.Count -ne 1 -or $tips[0] -ne $Keyboard) { $failures.Add('Expected only the US keyboard layout') }
-if ((Get-WinSystemLocale).Name -ne 'en-US') { $failures.Add('Wrong Windows system locale') }
+if ($regional.system_locale -ne 'en-US') { $failures.Add('Wrong Windows system locale') }
 if ($pendingReboot.Count -ne 0) { $failures.Add('Windows requires another reboot') }
 if ($manifest.minimum_build -and -not (Test-MoxpackMinimumBuild $manifest.minimum_build)) { $failures.Add('Minimum patched OS build not reached: ' + $manifest.minimum_build) }
 if ($ExpectedBuild -and -not (Test-MoxpackMinimumBuild $ExpectedBuild)) { $failures.Add('Expected media/build baseline not reached: ' + $ExpectedBuild) }
@@ -91,6 +118,7 @@ try {
 $licenses = @(Get-CimInstance SoftwareLicensingProduct -Filter "ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f'" | Where-Object { $_.PartialProductKey } | Select-Object Name,Description,LicenseStatus)
 $kernel = Get-Item "$env:SystemRoot\System32\ntoskrnl.exe"
 $features = @()
+if ($ProfileId -eq 'server2008r2') { Import-Module ServerManager -ErrorAction Stop }
 if (Get-Command Get-WindowsFeature -ErrorAction SilentlyContinue) {
     $features = @(Get-WindowsFeature | Where-Object Installed | Select-Object -ExpandProperty Name)
 } else {
@@ -99,7 +127,7 @@ if (Get-Command Get-WindowsFeature -ErrorAction SilentlyContinue) {
 $audit = @{
     schema_version=1; profile_id=$ProfileId; verified_at=[DateTime]::UtcNow.ToString('o'); passed=($failures.Count -eq 0); failures=@($failures.ToArray());
     os=@{caption=$osInfo.Caption; edition=$edition; version=$osInfo.Version; build=$actualBuild; architecture=$osInfo.OSArchitecture; installation_type=$version.InstallationType; machine_sid=(Get-MoxpackMachineSid)};
-    regional=@{timezone=$timezoneValue; keyboard=$tips; system_locale=(Get-WinSystemLocale).Name; culture=(Get-Culture).Name};
+    regional=@{timezone=$timezoneValue; keyboard=$tips; system_locale=$regional.system_locale; culture=$regional.culture};
     licensing=$licenses; installed_kbs=$kbs; enabled_features=$features; pending_reboot=$pendingReboot; provisioned_apps=$provisionedApps; inbox_app_versions=$inboxAppVersions;
     client_policy=$clientPolicy;
     windows_update=@{scan_succeeded=$searchSucceeded; missing=$missing; excluded=$excluded; cutoff=$manifest.windows_update_cutoff};
@@ -107,6 +135,7 @@ $audit = @{
     package_manifest_sha256=(Get-FileHash $ManifestPath -Algorithm SHA256).Hash.ToLowerInvariant();
     guest_agent=@{status=[string]$agent.Status; start_type=[string]$agent.StartType}
 }
+if ($ProfileId -eq 'server2008r2') { $audit.legacy_runtime = $legacyRuntime; $audit.legacy_components = $legacyComponents }
 Write-MoxpackJson $audit (Join-Path $MoxpackRoot 'audit.json')
 if ($failures.Count -ne 0) { throw ('Image verification failed: ' + ($failures -join '; ')) }
 Write-Output ('Verified {0}: {1}, {2}, {3}' -f $ProfileId,$edition,$actualBuild,$timezoneValue)

@@ -104,7 +104,7 @@ source "proxmox-iso" "windows" {
   winrm_use_ssl  = true
   winrm_insecure = true # Initial guest certificate is generated at first boot.
   winrm_port     = 5986
-  winrm_timeout  = "90m"
+  winrm_timeout  = var.profile_id == "server2008r2" ? "180m" : "90m"
 
 }
 
@@ -169,8 +169,58 @@ build {
       "${local.catalog_service_command} --stage final --output '${replace("${var.artifact_dir}/qga-catalog-final-before-wu.json", "'", "'\\''")}'"
     ]
   }
+  # Install legacy browser prerequisites and IE11 before applying the final
+  # public rollup, then verify the actual component after each normal reboot.
   provisioner "powershell" {
-    except            = var.profile_id == "server2012r2" ? [] : ["proxmox-iso.windows"]
+    except            = var.profile_id == "server2008r2" ? [] : ["proxmox-iso.windows"]
+    elevated_user     = "Administrator"
+    elevated_password = var.vm_password
+    valid_exit_codes  = [0, 3010]
+    inline = [
+      "& 'C:\\ProgramData\\Moxpack\\scripts\\Install-CatalogUpdates.ps1' -ManifestPath 'C:\\ProgramData\\Moxpack\\patches\\bundle.json' -Stage components-prerequisites"
+    ]
+  }
+  provisioner "windows-restart" {
+    except          = var.profile_id == "server2008r2" ? [] : ["proxmox-iso.windows"]
+    restart_command = "shutdown.exe /r /t 0"
+    restart_timeout = "30m"
+    check_registry  = true
+  }
+  provisioner "powershell" {
+    except            = var.profile_id == "server2008r2" ? [] : ["proxmox-iso.windows"]
+    elevated_user     = "Administrator"
+    elevated_password = var.vm_password
+    valid_exit_codes  = [0, 3010]
+    inline = [
+      "& 'C:\\ProgramData\\Moxpack\\scripts\\Install-CatalogUpdates.ps1' -ManifestPath 'C:\\ProgramData\\Moxpack\\patches\\bundle.json' -Stage components-prerequisites -VerifyOnly"
+    ]
+  }
+  provisioner "powershell" {
+    except            = var.profile_id == "server2008r2" ? [] : ["proxmox-iso.windows"]
+    elevated_user     = "Administrator"
+    elevated_password = var.vm_password
+    valid_exit_codes  = [0, 3010]
+    inline = [
+      "& 'C:\\ProgramData\\Moxpack\\scripts\\Install-CatalogUpdates.ps1' -ManifestPath 'C:\\ProgramData\\Moxpack\\patches\\bundle.json' -Stage components"
+    ]
+  }
+  provisioner "windows-restart" {
+    except          = var.profile_id == "server2008r2" ? [] : ["proxmox-iso.windows"]
+    restart_command = "shutdown.exe /r /t 0"
+    restart_timeout = "30m"
+    check_registry  = true
+  }
+  provisioner "powershell" {
+    except            = var.profile_id == "server2008r2" ? [] : ["proxmox-iso.windows"]
+    elevated_user     = "Administrator"
+    elevated_password = var.vm_password
+    valid_exit_codes  = [0, 3010]
+    inline = [
+      "& 'C:\\ProgramData\\Moxpack\\scripts\\Install-CatalogUpdates.ps1' -ManifestPath 'C:\\ProgramData\\Moxpack\\patches\\bundle.json' -Stage components -VerifyOnly"
+    ]
+  }
+  provisioner "powershell" {
+    except            = contains(["server2008r2", "server2012r2"], var.profile_id) ? [] : ["proxmox-iso.windows"]
     elevated_user     = "Administrator"
     elevated_password = var.vm_password
     valid_exit_codes  = [0, 3010]
@@ -179,9 +229,59 @@ build {
     ]
   }
   provisioner "windows-restart" {
-    except          = var.profile_id == "server2012r2" ? [] : ["proxmox-iso.windows"]
+    except          = contains(["server2008r2", "server2012r2"], var.profile_id) ? [] : ["proxmox-iso.windows"]
     restart_timeout = "45m"
     check_registry  = true
+  }
+  # Original Server 2016 Defender needs its supported intermediate platform
+  # before current security intelligence can be installed successfully.
+  provisioner "powershell" {
+    except            = var.profile_id == "server2016" ? [] : ["proxmox-iso.windows"]
+    elevated_user     = "Administrator"
+    elevated_password = var.vm_password
+    valid_exit_codes  = [0, 3010]
+    inline = [
+      "& 'C:\\ProgramData\\Moxpack\\scripts\\Install-DefenderPlatform.ps1' -ManifestPath 'C:\\ProgramData\\Moxpack\\patches\\bundle.json' -Stage defender-bootstrap"
+    ]
+  }
+  provisioner "windows-restart" {
+    except          = var.profile_id == "server2016" ? [] : ["proxmox-iso.windows"]
+    restart_command = "shutdown.exe /r /t 0"
+    restart_timeout = "30m"
+    check_registry  = true
+  }
+  provisioner "powershell" {
+    except            = var.profile_id == "server2016" ? [] : ["proxmox-iso.windows"]
+    elevated_user     = "Administrator"
+    elevated_password = var.vm_password
+    valid_exit_codes  = [0, 3010]
+    inline = [
+      "& 'C:\\ProgramData\\Moxpack\\scripts\\Install-DefenderPlatform.ps1' -ManifestPath 'C:\\ProgramData\\Moxpack\\patches\\bundle.json' -Stage defender-bootstrap -VerifyOnly"
+    ]
+  }
+  provisioner "powershell" {
+    except            = var.profile_id == "server2016" ? [] : ["proxmox-iso.windows"]
+    elevated_user     = "Administrator"
+    elevated_password = var.vm_password
+    valid_exit_codes  = [0, 3010]
+    inline = [
+      "& 'C:\\ProgramData\\Moxpack\\scripts\\Install-DefenderPlatform.ps1' -ManifestPath 'C:\\ProgramData\\Moxpack\\patches\\bundle.json' -Stage defender-platform"
+    ]
+  }
+  provisioner "windows-restart" {
+    except          = var.profile_id == "server2016" ? [] : ["proxmox-iso.windows"]
+    restart_command = "shutdown.exe /r /t 0"
+    restart_timeout = "30m"
+    check_registry  = true
+  }
+  provisioner "powershell" {
+    except            = var.profile_id == "server2016" ? [] : ["proxmox-iso.windows"]
+    elevated_user     = "Administrator"
+    elevated_password = var.vm_password
+    valid_exit_codes  = [0, 3010]
+    inline = [
+      "& 'C:\\ProgramData\\Moxpack\\scripts\\Install-DefenderPlatform.ps1' -ManifestPath 'C:\\ProgramData\\Moxpack\\patches\\bundle.json' -Stage defender-platform -VerifyOnly"
+    ]
   }
   provisioner "windows-update" {
     search_criteria = "IsInstalled=0 and IsHidden=0 and Type='Software'"

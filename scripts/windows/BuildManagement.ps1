@@ -33,10 +33,16 @@ function Remove-MoxpackBuildWinRM([string]$BootstrapPath, [string]$ProfileId) {
         $owned += $listener
     }
     if ($owned.Count -ne 1) { throw 'Expected exactly one owned build HTTPS listener' }
-    $firewall = @(Get-NetFirewallRule -Name 'Moxpack-WinRM-HTTPS' -ErrorAction Stop)
-    if ($firewall.Count -ne 1 -or $firewall[0].DisplayName -ne 'Moxpack WinRM HTTPS' -or [string]$firewall[0].Direction -ne 'Inbound' -or [string]$firewall[0].Action -ne 'Allow') { throw 'Build WinRM firewall rule identity differs' }
-    $ports = @($firewall[0] | Get-NetFirewallPortFilter)
-    if ($ports.Count -ne 1 -or [string]$ports[0].Protocol -notin @('TCP','6') -or @($ports[0].LocalPort).Count -ne 1 -or [string]$ports[0].LocalPort -ne '5986') { throw 'Build WinRM firewall port differs' }
+    if ($ProfileId -eq 'server2008r2') {
+        Assert-MoxpackServer2008R2 $ProfileId
+        $legacyFirewall = Get-MoxpackLegacyFirewallPolicy
+        Assert-MoxpackLegacyBuildFirewallRule @(Get-MoxpackLegacyBuildFirewallRule $legacyFirewall)
+    } else {
+        $firewall = @(Get-NetFirewallRule -Name 'Moxpack-WinRM-HTTPS' -ErrorAction Stop)
+        if ($firewall.Count -ne 1 -or $firewall[0].DisplayName -ne 'Moxpack WinRM HTTPS' -or [string]$firewall[0].Direction -ne 'Inbound' -or [string]$firewall[0].Action -ne 'Allow') { throw 'Build WinRM firewall rule identity differs' }
+        $ports = @($firewall[0] | Get-NetFirewallPortFilter)
+        if ($ports.Count -ne 1 -or [string]$ports[0].Protocol -notin @('TCP','6') -or @($ports[0].LocalPort).Count -ne 1 -or [string]$ports[0].LocalPort -ne '5986') { throw 'Build WinRM firewall port differs' }
+    }
     # Validate every owned resource before changing any state. The asynchronous
     # SYSTEM task continues after this deliberately disconnects build transport.
     if ($ProfileId -eq 'windows11-insider') {
@@ -47,7 +53,8 @@ function Remove-MoxpackBuildWinRM([string]$BootstrapPath, [string]$ProfileId) {
         Set-Item 'WSMan:\Localhost\Service\Auth\Basic' -Value $false
     }
     Remove-Item -Path $owned[0].PSPath -Recurse -Force
-    Remove-NetFirewallRule -Name 'Moxpack-WinRM-HTTPS'
+    if ($ProfileId -eq 'server2008r2') { $legacyFirewall.Rules.Remove('Moxpack-WinRM-HTTPS') }
+    else { Remove-NetFirewallRule -Name 'Moxpack-WinRM-HTTPS' }
     # DeleteKey is supported by the Certificate provider since PowerShell 3.0.
     Remove-Item -Path $certificatePath -DeleteKey -Force
     if (Test-Path -Path $certificatePath) { throw 'Build WinRM certificate remains after private-key deletion' }

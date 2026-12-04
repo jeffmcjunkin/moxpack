@@ -19,6 +19,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+import zipfile
 
 CATALOG = "https://www.catalog.update.microsoft.com/"
 RELEASES = "https://learn.microsoft.com/en-us/windows/release-health/windows-server-release-info"
@@ -169,13 +170,85 @@ def cache_file(metadata, destination):
                 temporary.unlink()
 
 
+def pinned_archive_package(package, output, metadata_only=False):
+    """Extract one hash-pinned Microsoft payload, never archive paths or code."""
+    asset = package['archive']
+    filename, member = asset['filename'], asset['member']
+    for name in (filename, member):
+        if not re.fullmatch(r'[A-Za-z0-9_.-]+', name) or name in ('.', '..'):
+            raise ValueError('Invalid pinned archive filename')
+    if not filename.lower().endswith('.zip') or not member.lower().endswith('.msu'):
+        raise ValueError('Pinned archive must contain one explicit MSU member')
+    if not microsoft_download_url(asset['url']):
+        raise ValueError('Pinned archive is outside Microsoft HTTPS hosts')
+    for key in ('sha256', 'member_sha256'):
+        if not re.fullmatch(r'[0-9a-f]{64}', asset[key]):
+            raise ValueError('Invalid pinned archive SHA-256')
+    for key in ('bytes', 'member_bytes'):
+        if type(asset[key]) is not int or not 0 < asset[key] <= 1024 ** 3:
+            raise ValueError('Invalid pinned archive size')
+    entry = {'kb': package['kb'], 'path': 'packages/' + member,
+             'source_url': asset['url'], 'archive_sha256': asset['sha256'],
+             'archive_member': member, 'sha256': asset['member_sha256'],
+             'bytes': asset['member_bytes'], 'minimum_build': None,
+             'stage': package['stage'], 'bootstrap_id': package['bootstrap_id'],
+             'kind': 'msu', 'reboot_after': package['reboot_after']}
+    if metadata_only:
+        return entry
+    # Cache the ZIP beside profile bundles, so it is never copied into a seed.
+    archive = output.parent / '_archives' / filename
+    metadata = {'filename': filename, 'url': asset['url'],
+                'sha256': base64.b64encode(bytes.fromhex(asset['sha256'])).decode('ascii')}
+    _, size = cache_file(metadata, archive)
+    if size != asset['bytes']:
+        raise ValueError('Pinned archive size differs')
+    destination = output / entry['path']
+    if destination.exists() or destination.is_symlink():
+        if (destination.is_symlink() or destination.stat().st_size != asset['member_bytes'] or
+                hashlib.sha256(destination.read_bytes()).hexdigest() != asset['member_sha256']):
+            raise ValueError('Existing extracted archive member differs')
+        return entry
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_suffix('.partial')
+    created = False
+    try:
+        with zipfile.ZipFile(archive) as source:
+            matches = [info for info in source.infolist() if info.filename == member]
+            if len(matches) != 1 or matches[0].file_size != asset['member_bytes']:
+                raise ValueError('Pinned archive member is missing, duplicated, or has the wrong size')
+            digest, copied = hashlib.sha256(), 0
+            with source.open(matches[0]) as stream, temporary.open('xb') as target:
+                created = True
+                for block in iter(lambda: stream.read(4 * 1024 * 1024), b''):
+                    copied += len(block)
+                    if copied > asset['member_bytes']:
+                        raise ValueError('Pinned archive member exceeded its size')
+                    digest.update(block)
+                    target.write(block)
+            if copied != asset['member_bytes'] or digest.hexdigest() != asset['member_sha256']:
+                raise ValueError('Pinned archive member SHA-256 differs')
+        os.replace(temporary, destination)
+    finally:
+        if created and temporary.is_file() and not temporary.is_symlink():
+            temporary.unlink()
+    return entry
+
+
 def resolve(profile_id, output, refresh=False, metadata_only=False):
     source = json.loads(PROFILE_FILE.read_text(encoding="utf-8"))
     profile = source["profiles"][profile_id]
     if refresh and profile_id in {"server2016", "server2019", "server2022", "server2025"}:
         latest = latest_release(fetch_text(RELEASES), profile_id[6:])
+        targets = [item for item in profile['packages']
+                   if item.get('stage', 'final') == 'final' and
+                   item.get('minimum_build', profile['minimum_build']) and
+                   not item.get('installation_kind') and not item.get('platform_version')]
+        if len(targets) != 1:
+            raise ValueError('Refresh requires exactly one final OS cumulative-update target')
         profile["minimum_build"] = latest["minimum_build"]
-        profile["packages"][-1]["kb"] = latest["kb"]
+        targets[0]["kb"] = latest["kb"]
+        if 'minimum_build' in targets[0]:
+            targets[0]['minimum_build'] = latest['minimum_build']
         profile["release"] = latest
     bundle = {
         "schema_version": 1,
@@ -195,12 +268,21 @@ def resolve(profile_id, output, refresh=False, metadata_only=False):
             raise ValueError("Invalid Catalog stage for " + package["kb"])
         if package.get("minimum_build") is not None and not re.fullmatch(r"\d+\.\d+", str(package["minimum_build"])):
             raise ValueError("Invalid package minimum build for " + package["kb"])
-        matches = catalog_matches(fetch_text(CATALOG + "Search.aspx?" + urllib.parse.urlencode({"q": package["kb"]})), package["title_pattern"])
+        if 'archive' in package:
+            bundle['packages'].append(pinned_archive_package(package, output, metadata_only))
+            continue
+        matches = catalog_matches(fetch_text(CATALOG + "Search.aspx?" + urllib.parse.urlencode({"q": package.get('query', package["kb"])})), package["title_pattern"])
+        if package.get('catalog_update_id'):
+            matches = [item for item in matches if item['update_id'] == package['catalog_update_id']]
         if len(matches) != 1:
             raise ValueError("Expected exactly one Catalog match for {0}; found {1}: {2}".format(package["kb"], len(matches), matches))
         match = matches[0]
         body = urllib.parse.urlencode({"updateIDs": json.dumps([{"size": 0, "languages": "", "uidInfo": match["update_id"], "updateID": match["update_id"]}])}).encode("ascii")
         downloads = download_metadata(fetch_text(CATALOG + "DownloadDialog.aspx", body))
+        if package.get('download_pattern'):
+            downloads = [item for item in downloads if re.fullmatch(package['download_pattern'], item['filename'], re.I)]
+            if len(downloads) != 1:
+                raise ValueError('Pinned Catalog file selection must match exactly one download')
         # Catalog may include prerequisites/checkpoints alongside the requested CU.
         # Put the requested CU last, preserving the remaining Catalog order.
         downloads.sort(key=lambda item: bool(re.search(r"\b" + package["kb"] + r"-", item["filename"], re.I)))
@@ -224,6 +306,21 @@ def resolve(profile_id, output, refresh=False, metadata_only=False):
                 "minimum_build": package_minimum,
                 "stage": stage,
             }
+            if stage == 'bootstrap':
+                if len(downloads) != 1:
+                    raise ValueError('Bootstrap packages must resolve to exactly one installer')
+                entry.update(bootstrap_id=package.get('bootstrap_id', kb),
+                             kind=package.get('kind', 'msu'),
+                             reboot_after=package.get('reboot_after', True))
+            if package.get('platform_version'):
+                if not re.fullmatch(r'\d+\.\d+\.\d+\.\d+', package['platform_version']):
+                    raise ValueError('Invalid Defender platform version')
+                entry['platform_version'] = package['platform_version']
+                entry['kind'] = 'defender-platform'
+            if package.get('installation_kind'):
+                if profile_id != 'server2008r2' or package['installation_kind'] not in ('dotnet-update', 'ie11'):
+                    raise ValueError('Unsupported legacy component installation kind')
+                entry['installation_kind'] = package['installation_kind']
             if not metadata_only:
                 entry["sha256"], entry["bytes"] = cache_file(download, output / entry["path"])
             bundle["packages"].append(entry)

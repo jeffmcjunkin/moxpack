@@ -6,11 +6,22 @@
   "profiles": {
     "server2012r2": {
       "minimum_build": null,
-      "required_kbs": ["KB2919355", "KB5031419"],
+      "required_kbs": [
+        "KB2919355",
+        "KB5031419"
+      ],
       "windows_update_cutoff": "2023-10-11T00:00:00Z",
       "packages": [
-        {"kb": "KB5030329", "title_pattern": "Windows Server 2012 R2.*x64", "purpose": "Servicing-stack prerequisite for the final ordinary public rollup"},
-        {"kb": "KB5031419", "title_pattern": "Windows Server 2012 R2.*x64", "purpose": "October 2023 monthly rollup"}
+        {
+          "kb": "KB5030329",
+          "title_pattern": "Windows Server 2012 R2.*x64",
+          "purpose": "Servicing-stack prerequisite for the final ordinary public rollup"
+        },
+        {
+          "kb": "KB5031419",
+          "title_pattern": "Windows Server 2012 R2.*x64",
+          "purpose": "October 2023 monthly rollup"
+        }
       ]
     },
     "server2016": {
@@ -18,30 +29,94 @@
       "required_kbs": [],
       "windows_update_cutoff": null,
       "packages": [
-        {"kb": "KB4132216", "title_pattern": "Windows Server 2016.*x64", "purpose": "Historical servicing-stack prerequisite for original installation media", "stage": "preconversion", "minimum_build": null},
-        {"kb": "KB5131083", "title_pattern": "Windows Server 2016.*x64", "purpose": "Current servicing stack required before cumulative updates", "stage": "preconversion", "minimum_build": null},
-        {"kb": "KB5062560", "title_pattern": "Windows Server 2016.*x64", "purpose": "July 2025 baseline before edition conversion and current cumulative updates", "stage": "preconversion", "minimum_build": "14393.8246"},
-        {"kb": "KB5131291", "title_pattern": "Windows Server 2016.*x64", "purpose": "Current public cumulative update"}
+        {
+          "kb": "KB4132216",
+          "title_pattern": "Windows Server 2016.*x64",
+          "purpose": "Historical servicing-stack prerequisite for original installation media",
+          "stage": "preconversion",
+          "minimum_build": null
+        },
+        {
+          "kb": "KB5131083",
+          "title_pattern": "Windows Server 2016.*x64",
+          "purpose": "Current servicing stack required before cumulative updates",
+          "stage": "preconversion",
+          "minimum_build": null
+        },
+        {
+          "kb": "KB5062560",
+          "title_pattern": "Windows Server 2016.*x64",
+          "purpose": "July 2025 baseline before edition conversion and current cumulative updates",
+          "stage": "preconversion",
+          "minimum_build": "14393.8246"
+        },
+        {
+          "kb": "KB4052623",
+          "query": "KB4052623 4.18.2001.10",
+          "title_pattern": "Defender.*4\\.18\\.2001\\.10",
+          "catalog_update_id": "62afbd9b-097b-4300-9e4d-275c9a35be2c",
+          "download_pattern": "updateplatform_0456e6719c3ee098af03b785230ac020643fa1ac\\.exe",
+          "stage": "defender-bootstrap",
+          "platform_version": "4.18.2001.10",
+          "minimum_build": null,
+          "purpose": "Required Defender platform transition before current security intelligence updates"
+        },
+        {
+          "kb": "KB4052623",
+          "query": "KB4052623 4.18.26100.4",
+          "title_pattern": "Defender.*4\\.18\\.26100\\.4",
+          "catalog_update_id": "384c1ff3-d753-4745-9bae-0a94011ce5a5",
+          "download_pattern": "updateplatform\\.amd64fre_52a51a30b2dacabcc93c72774d83fefe22b35a87\\.exe",
+          "stage": "defender-platform",
+          "platform_version": "4.18.26100.4",
+          "minimum_build": null,
+          "purpose": "Required Defender platform transition before current security intelligence updates"
+        },
+        {
+          "kb": "KB5131291",
+          "title_pattern": "Windows Server 2016.*x64",
+          "purpose": "Current public cumulative update"
+        }
       ]
     },
     "server2019": {
       "minimum_build": "17763.9488",
       "required_kbs": [],
       "windows_update_cutoff": null,
-      "packages": [{"kb": "KB5136490", "title_pattern": "Windows Server 2019.*x64", "purpose": "Public out-of-band cumulative update"}]
+      "packages": [
+        {
+          "kb": "KB5136490",
+          "title_pattern": "Windows Server 2019.*x64",
+          "purpose": "Public out-of-band cumulative update"
+        }
+      ]
     },
     "server2022": {
       "minimum_build": "20348.5873",
       "required_kbs": [],
       "windows_update_cutoff": null,
-      "packages": [{"kb": "KB5136487", "title_pattern": "(server operating system version 21H2|Windows Server 2022).*x64", "purpose": "Public out-of-band cumulative update"}]
+      "packages": [
+        {
+          "kb": "KB5136487",
+          "title_pattern": "(server operating system version 21H2|Windows Server 2022).*x64",
+          "purpose": "Public out-of-band cumulative update"
+        }
+      ]
     },
     "server2025": {
       "minimum_build": "26100.33828",
       "required_kbs": [],
       "windows_update_cutoff": null,
-      "checkpoint_builds": {"KB5043080": "26100.1742"},
-      "packages": [{"kb": "KB5136489", "title_pattern": "(server operating system version 24H2|Windows Server 2025).*x64", "purpose": "Public out-of-band cumulative update"}]
+      "checkpoint_builds": {
+        "KB5043080": "26100.1742"
+      },
+      "packages": [
+        {
+          "kb": "KB5136489",
+          "title_pattern": "(server operating system version 24H2|Windows Server 2025).*x64",
+          "purpose": "Public out-of-band cumulative update"
+        }
+      ]
     },
     "windows11-insider": {
       "minimum_build": null,
@@ -49,6 +124,166 @@
       "windows_update_cutoff": null,
       "packages": [],
       "note": "Merge the selected UUP build's post-install-updates.json; the build-specific MSU and expected build come from UUP metadata."
+    },
+    "server2008r2": {
+      "minimum_build": "7601.24545",
+      "required_kbs": [
+        "KB4474419",
+        "KB4536952",
+        "KB2670838",
+        "KB2729094",
+        "KB4532941",
+        "KB4532945"
+      ],
+      "windows_update_cutoff": "2020-01-15T00:00:00Z",
+      "public_exception_kbs": [
+        "KB4539601"
+      ],
+      "packages": [
+        {
+          "kb": "KB3020369",
+          "title_pattern": "Windows Server 2008 R2.*x64",
+          "purpose": "Servicing stack required by the convenience rollup",
+          "minimum_build": null,
+          "stage": "bootstrap",
+          "kind": "msu",
+          "reboot_after": true,
+          "query": "KB3020369 Windows Server 2008 R2"
+        },
+        {
+          "kb": "KB3125574",
+          "title_pattern": "Windows Server 2008 R2.*x64",
+          "purpose": "SP1 convenience rollup through April 2016",
+          "minimum_build": null,
+          "stage": "bootstrap",
+          "kind": "msu",
+          "reboot_after": true,
+          "query": "KB3125574 Windows Server 2008 R2"
+        },
+        {
+          "kb": "KB4490628",
+          "title_pattern": "Windows Server 2008 R2.*x64",
+          "purpose": "Servicing stack prerequisite for SHA-2 signed updates",
+          "minimum_build": null,
+          "stage": "bootstrap",
+          "kind": "msu",
+          "reboot_after": true,
+          "query": "KB4490628 Windows Server 2008 R2"
+        },
+        {
+          "kb": "KB4474419",
+          "title_pattern": "2019-09.*Windows Server 2008 R2.*x64",
+          "purpose": "September 2019 SHA-2 support; reboot before later packages",
+          "minimum_build": null,
+          "stage": "bootstrap",
+          "kind": "msu",
+          "reboot_after": true,
+          "query": "KB4474419 Windows Server 2008 R2"
+        },
+        {
+          "kb": "KB4536952",
+          "title_pattern": "Windows Server 2008 R2.*x64",
+          "purpose": "January 2020 servicing stack",
+          "minimum_build": null,
+          "stage": "bootstrap",
+          "kind": "msu",
+          "reboot_after": true,
+          "query": "KB4536952 Windows Server 2008 R2"
+        },
+        {
+          "kb": "KB4019990",
+          "title_pattern": "Windows Server 2008 R2.*x64",
+          "purpose": "D3DCompiler prerequisite for .NET 4.8",
+          "minimum_build": null,
+          "stage": "bootstrap",
+          "kind": "msu",
+          "reboot_after": true,
+          "query": "KB4019990 Windows Server 2008 R2"
+        },
+        {
+          "kb": "KB4503548",
+          "title_pattern": "^Microsoft \\.NET Framework 4\\.8 for Windows Server 2008 R2 for x64",
+          "purpose": "PowerShell 5.1 runtime prerequisite",
+          "minimum_build": null,
+          "stage": "bootstrap",
+          "bootstrap_id": "dotnet48",
+          "kind": "exe",
+          "reboot_after": true,
+          "download_pattern": "ndp48-x86-x64-enu_[0-9a-f]+\\.exe",
+          "query": "KB4503548 Windows Server 2008 R2"
+        },
+        {
+          "kb": "KB3191566",
+          "purpose": "Official WMF 5.1 offline package",
+          "stage": "bootstrap",
+          "bootstrap_id": "wmf51",
+          "kind": "msu",
+          "reboot_after": true,
+          "minimum_build": null,
+          "archive": {
+            "filename": "Win7AndW2K8R2-KB3191566-x64.zip",
+            "url": "https://download.microsoft.com/download/6/f/5/6f5ff66c-6775-42b0-86c4-47d41f2da187/Win7AndW2K8R2-KB3191566-x64.zip",
+            "sha256": "f383c34aa65332662a17d95409a2ddedadceda74427e35d05024cd0a6a2fa647",
+            "bytes": 68076477,
+            "member": "Win7AndW2K8R2-KB3191566-x64.msu",
+            "member_sha256": "c51abfc65dff5f6858c0b9f6420caa0c166df7a6d8b484f8a3c68ea99f0032b0",
+            "member_bytes": 68054745
+          }
+        },
+        {
+          "kb": "KB2729094",
+          "query": "KB2729094 Windows Server 2008 R2",
+          "title_pattern": "Windows Server 2008 R2.*x64",
+          "catalog_update_id": "1de2daad-8386-40c4-975a-e991f690f328",
+          "stage": "components-prerequisites",
+          "minimum_build": null,
+          "purpose": "Public prerequisite for Internet Explorer 11"
+        },
+        {
+          "kb": "KB2670838",
+          "query": "KB2670838 Windows Server 2008 R2",
+          "title_pattern": "Windows Server 2008 R2.*x64",
+          "catalog_update_id": "90070531-8e98-40aa-a1bf-f16c1ee3d192",
+          "stage": "components-prerequisites",
+          "minimum_build": null,
+          "purpose": "Public prerequisite for Internet Explorer 11"
+        },
+        {
+          "kb": "KB2841134",
+          "query": "KB2841134 Windows Server 2008 R2",
+          "title_pattern": "Internet Explorer 11.*Windows Server 2008 R2.*x64",
+          "catalog_update_id": "a445f9b8-19d1-471e-a7ea-b4b60c102056",
+          "download_pattern": "ie11-windows6\\.1-x64-en-us_[0-9a-f]+\\.exe",
+          "stage": "components",
+          "installation_kind": "ie11",
+          "minimum_build": null,
+          "purpose": "English Internet Explorer 11 base before final OS rollup"
+        },
+        {
+          "kb": "KB4539601",
+          "title_pattern": "Windows Server 2008 R2.*x64",
+          "purpose": "Public January 31 2020 rollup including the final ordinary security baseline",
+          "minimum_build": "7601.24545",
+          "query": "KB4539601 Windows Server 2008 R2"
+        },
+        {
+          "kb": "KB4532941",
+          "query": "KB4532941 Windows Server 2008 R2",
+          "title_pattern": "2020-01.*4\\.8.*(?:Windows )?Server 2008 R2.*x64",
+          "catalog_update_id": "6f48865e-423b-47e4-a460-9af5c0b13208",
+          "minimum_build": null,
+          "purpose": "January 2020 public .NET security and quality rollup",
+          "installation_kind": "dotnet-update"
+        },
+        {
+          "kb": "KB4532945",
+          "query": "KB4532945 Windows Server 2008 R2",
+          "title_pattern": "2020-01.*3\\.5\\.1.*(?:Windows )?Server 2008 R2.*x64",
+          "catalog_update_id": "6835288a-68d3-49f1-97ed-6e7d426b4b32",
+          "minimum_build": null,
+          "purpose": "January 2020 public .NET security and quality rollup"
+        }
+      ]
     }
   }
 }

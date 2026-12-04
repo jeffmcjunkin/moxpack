@@ -1,0 +1,14 @@
+{
+  "id": "server2008r2",
+  "description": "Windows Server 2008 R2 SP1 Standard (Full Installation)",
+  "image_name": "Windows Server 2008 R2 SERVERSTANDARD",
+  "product_key": "YC6KT-GKW9T-YTKYR-T4X34-R7VHC",
+  "os": "win7",
+  "driver_os": "2k8R2",
+  "offset": 12,
+  "bios": "seabios",
+  "virtio_family": "legacy2008",
+  "secure_boot": false,
+  "tpm": false,
+  "expected_build": "7601.24545"
+}

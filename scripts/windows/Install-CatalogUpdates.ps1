@@ -5,6 +5,7 @@ param(
     [switch]$VerifyOnly
 )
 . (Join-Path $PSScriptRoot 'Common.ps1')
+. (Join-Path $PSScriptRoot 'LegacyCatalogComponents.ps1')
 function Get-MoxpackCatalogStagePackages($Manifest, [string]$Stage) {
     if ($Stage -cnotmatch '^[a-z][a-z0-9_-]*$') { throw ('Invalid requested Catalog stage: ' + $Stage) }
     foreach ($package in @($Manifest.packages)) {
@@ -26,6 +27,10 @@ function Assert-MoxpackCatalogStage($Manifest, [string]$Stage, [string[]]$Instal
     if (-not $packages.Count) { throw ('No Catalog packages are defined for verification stage ' + $Stage) }
     if ($PendingReboot.Count) { throw ('Catalog stage ' + $Stage + ' still requires servicing/reboot: ' + ($PendingReboot -join ', ')) }
     foreach ($package in $packages) {
+        if (Get-MoxpackLegacyCatalogKind $package $Manifest) {
+            Confirm-MoxpackLegacyCatalogComponent $package $Manifest $Stage $InstalledKbs
+            continue
+        }
         $minimum = Get-MoxpackCatalogMinimumBuild $package $Manifest $Stage
         $buildSatisfied = Test-MoxpackMinimumBuild $minimum
         # WUSA can return 3010 before a later boot rolls back its transaction.
@@ -41,6 +46,9 @@ function Assert-MoxpackCatalogStage($Manifest, [string]$Stage, [string[]]$Instal
 $manifest = Read-MoxpackManifest $ManifestPath
 $bundleRoot = (Resolve-Path (Split-Path -Parent $ManifestPath)).Path.TrimEnd('\') + '\'
 $selectedPackages = @(Get-MoxpackCatalogStagePackages $manifest $Stage)
+foreach ($package in $selectedPackages) {
+    if ((Get-MoxpackLegacyCatalogKind $package $manifest) -eq 'ie11' -and $selectedPackages.Count -ne 1) { throw 'IE11 requires a separate Catalog stage followed by a normal reboot and verification' }
+}
 $installedKbs = if ($selectedPackages.Count) { @(Get-MoxpackInstalledKbs) } else { @() }
 if ($VerifyOnly) {
     $pending = @(Get-MoxpackPendingReboot)
@@ -57,6 +65,12 @@ try {
         if (-not $candidate.StartsWith($bundleRoot, [StringComparison]::OrdinalIgnoreCase)) { throw 'Package path escapes its bundle' }
         if ($package.sha256 -notmatch '^[a-fA-F0-9]{64}$') { throw ('Missing SHA256 for ' + $package.kb) }
         if ((Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash -ne $package.sha256) { throw ('Package hash mismatch: ' + $package.path) }
+        if (Get-MoxpackLegacyCatalogKind $package $manifest) {
+            $component = Install-MoxpackLegacyCatalogComponent $package $manifest $Stage $candidate $installedKbs
+            $receipts += $component
+            if ($component.restart_required) { $needsReboot = $true }
+            continue
+        }
         $minimum = Get-MoxpackCatalogMinimumBuild $package $manifest $Stage
         if ($package.kb -in $installedKbs -or (Test-MoxpackMinimumBuild $minimum)) {
             $receipts += @{kb=$package.kb; path=$package.path; sha256=$package.sha256; result='already_satisfied'; build=(Get-MoxpackBuild)}

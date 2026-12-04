@@ -12,6 +12,11 @@ if ($answer.SelectSingleNode("//*[local-name()='AutoLogon']/*[local-name()='Enab
 if ($Schedule) {
     if ($UnattendPath.Contains('"')) { throw 'Invalid unattended answer path' }
     $argument = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" -UnattendPath "' + $UnattendPath + '"'
+    if ($audit.profile_id -eq 'server2008r2') {
+        Register-MoxpackLegacySystemTask -Name 'Moxpack-Seal' -Arguments $argument
+        Write-Output 'Verified image sealing is scheduled.'
+        exit 0
+    }
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $argument
     $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddSeconds(15)
     $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
@@ -20,7 +25,8 @@ if ($Schedule) {
     Write-Output 'Verified image sealing is scheduled.'
     exit 0
 }
-Unregister-ScheduledTask -TaskName 'Moxpack-Seal' -Confirm:$false -ErrorAction SilentlyContinue
+if ($audit.profile_id -eq 'server2008r2') { Unregister-MoxpackLegacySystemTask -Name 'Moxpack-Seal' }
+else { Unregister-ScheduledTask -TaskName 'Moxpack-Seal' -Confirm:$false -ErrorAction SilentlyContinue }
 $winlogon = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
 Set-ItemProperty $winlogon -Name AutoAdminLogon -Value '0'
 foreach ($name in @('DefaultPassword','AutoLogonCount','DefaultUserName','DefaultDomainName')) {
@@ -32,7 +38,7 @@ foreach ($path in @('C:\Windows\Panther\unattend.xml','C:\Windows\Panther\Unatte
     if ([IO.Path]::GetFullPath($path) -ne [IO.Path]::GetFullPath($UnattendPath)) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
 }
 $sealPath = Join-Path $MoxpackRoot 'seal.json'
-$seal = @{schema_version=1; passed=$false; started_at=[DateTime]::UtcNow.ToString('o'); audited_build=$audit.os.build; preseal_machine_sid=(Get-MoxpackMachineSid); audit_sha256=(Get-FileHash $auditPath -Algorithm SHA256).Hash.ToLowerInvariant()}
+$seal = @{schema_version=1; profile_id=$audit.profile_id; passed=$false; started_at=[DateTime]::UtcNow.ToString('o'); audited_build=$audit.os.build; preseal_machine_sid=(Get-MoxpackMachineSid); audit_sha256=(Get-FileHash $auditPath -Algorithm SHA256).Hash.ToLowerInvariant()}
 Write-MoxpackJson $seal $sealPath
 try {
     if ($audit.profile_id -eq 'windows11-insider') {
@@ -47,10 +53,15 @@ try {
     # The task waits for OOBE completion before deleting cached answer-file secrets.
     $firstBoot = Join-Path $PSScriptRoot 'Complete-FirstBoot.ps1'
     if (-not (Test-Path -LiteralPath $firstBoot)) { throw 'First-boot cleanup script is missing' }
-    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $firstBoot + '"')
-    $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 45) -StartWhenAvailable
-    Register-ScheduledTask -TaskName 'Moxpack-CompleteFirstBoot' -Action $action -Trigger (New-ScheduledTaskTrigger -AtStartup) -Principal $principal -Settings $settings -Force | Out-Null
+    $firstBootArguments = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $firstBoot + '"'
+    if ($audit.profile_id -eq 'server2008r2') {
+        Register-MoxpackLegacySystemTask -Name 'Moxpack-CompleteFirstBoot' -Arguments $firstBootArguments -AtStartup
+    } else {
+        $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $firstBootArguments
+        $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+        $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 45) -StartWhenAvailable
+        Register-ScheduledTask -TaskName 'Moxpack-CompleteFirstBoot' -Action $action -Trigger (New-ScheduledTaskTrigger -AtStartup) -Principal $principal -Settings $settings -Force | Out-Null
+    }
 
     # /quit lets us require Sysprep's successful completion before shutting down.
     # A stopped VM alone is not proof that generalization succeeded.

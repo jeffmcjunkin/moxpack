@@ -13,6 +13,7 @@ WCM = 'http://schemas.microsoft.com/WMIConfig/2002/State'
 ET.register_namespace('', NS)
 ET.register_namespace('wcm', WCM)
 PROFILE_DRIVERS = {
+    'server2008r2': '2k8R2',
     'server2012r2': '2k12R2', 'server2016': '2k16',
     'server2019': '2k19', 'server2022': '2k22',
     'server2025': '2k25', 'windows11-insider': 'w11',
@@ -57,7 +58,7 @@ def password_element(parent, name, password):
     element(obj, 'PlainText', 'true')
 
 
-def shell_settings(settings, password, *, computer_name=None, initial=False, temporary_account=False):
+def shell_settings(settings, password, *, computer_name=None, initial=False, temporary_account=False, legacy2008=False):
     obj = component(settings, 'Microsoft-Windows-Shell-Setup')
     if computer_name is not None:
         element(obj, 'ComputerName', computer_name)
@@ -65,9 +66,13 @@ def shell_settings(settings, password, *, computer_name=None, initial=False, tem
     if settings.attrib['pass'] != 'oobeSystem':
         return obj
     oobe = element(obj, 'OOBE')
-    for key in ('HideEULAPage', 'HideLocalAccountScreen', 'HideOEMRegistrationScreen',
-                'HideOnlineAccountScreens', 'HideWirelessSetupInOOBE'):
+    keys = ('HideEULAPage', 'HideLocalAccountScreen', 'HideWirelessSetupInOOBE')
+    if not legacy2008:
+        keys += ('HideOEMRegistrationScreen', 'HideOnlineAccountScreens')
+    for key in keys:
         element(oobe, key, 'true')
+    if legacy2008:
+        element(oobe, 'NetworkLocation', 'Work')
     element(oobe, 'ProtectYourPC', '1')
     accounts = element(obj, 'UserAccounts')
     password_element(accounts, 'AdministratorPassword', password)
@@ -214,7 +219,7 @@ def render_unattend(profile, image_name, product_key, password, seed_dir):
     deployment(specialize)
     oobe = element(initial, 'settings', **{'pass': 'oobeSystem'})
     international(oobe)
-    shell_settings(oobe, password, initial=True)
+    shell_settings(oobe, password, initial=True, legacy2008=profile_id == 'server2008r2')
 
     final = ET.Element('{%s}unattend' % NS)
     specialize = element(final, 'settings', **{'pass': 'specialize'})
@@ -224,7 +229,7 @@ def render_unattend(profile, image_name, product_key, password, seed_dir):
         prevent_device_encryption(specialize)
     oobe = element(final, 'settings', **{'pass': 'oobeSystem'})
     international(oobe)
-    shell_settings(oobe, password, temporary_account=profile_id == 'windows11-insider')
+    shell_settings(oobe, password, temporary_account=profile_id == 'windows11-insider', legacy2008=profile_id == 'server2008r2')
     initial_path = seed_dir / 'Autounattend.xml'
     final_path = seed_dir / 'final-unattend.xml'
     write_xml(initial, initial_path)

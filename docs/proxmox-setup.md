@@ -20,7 +20,7 @@ Add `--dry-run` to inspect the exact permission plan without changes. For a clus
 
 TLS certificate verification stays enabled. Install the cluster CA in the runner's trust store or use a trusted certificate. `--insecure` explicitly opts out of API certificate verification for a private setup. It does not change SSH host-key verification.
 
-The helper verifies that the node is online, the selected storages support their intended content, and the bridge is active. By default it chooses seven consecutive unused cluster VMIDs starting at 10000: six templates beginning at `vmid_base`, plus the disposable verification clone at `smoke_vmid = vmid_base + 6`. Set `--vmid-base` and optionally `--smoke-vmid` for explicit IDs; the smoke ID must be outside all six template IDs. Keep these seven IDs dedicated to Moxpack. Proxmox does not reserve an unused ID merely because an ACL exists, so both build and verification commands recheck for collisions before creating guests. Run clone verification sequentially when sharing one smoke ID.
+The helper verifies that the node is online, the selected storages support their intended content, and the bridge is active. By default it searches from base 10000 for the unused IDs defined by the profile offsets, plus the disposable verification clone at `smoke_vmid = vmid_base + 6`. Original profiles keep offsets 0–5; Server 2008 R2 uses offset 12. The unused gaps are not reserved. Set `--vmid-base` and optionally `--smoke-vmid` for explicit IDs; the smoke ID must be outside every template ID. Keep the selected IDs dedicated to Moxpack. Proxmox does not reserve an unused ID merely because an ACL exists, so both build and verification commands recheck for collisions before creating guests. Run clone verification sequentially when sharing one smoke ID.
 
 ## Permissions
 
@@ -30,14 +30,14 @@ The same scopes are granted to the dedicated user and its privilege-separated to
 |---|---|---|
 | `/` | `PVEAuditor` | Discover nodes, storage and VM state. |
 | `/pool/moxpack` | `PVEVMAdmin`, `PVEPoolAdmin` | Build, inspect, stop and manage VMs inside the dedicated pool. |
-| Each of the six `/vms/<template-id>` paths and `/vms/<smoke-id>` | `PVEVMAdmin` | Authorize VM creation before pool membership exists, then verify and remove only the disposable clone. |
+| Each selected `/vms/<template-id>` path and `/vms/<smoke-id>` | `PVEVMAdmin` | Authorize VM creation before pool membership exists, then verify and remove only the disposable clone. |
 | `/storage/<iso-storage>` | `PVEDatastoreAdmin` | Upload and manage installer/seed ISOs in the selected storage. |
 | `/storage/<disk-storage>` | `PVEDatastoreUser` | Allocate VM disks in the selected storage. |
 | `/sdn/zones/localnetwork` | `PVESDNUser` | Attach VM network interfaces to local bridges. |
 
 The helper does not grant `Administrator`, `PVEAdmin`, or a role on the whole `/vms` subtree. Storage management permissions apply to the chosen storage, so choose an ISO storage appropriate for this build account. Custom scopes can be provisioned manually instead; the rest of Moxpack only needs a compatible private configuration.
 
-Proxmox checks configuration privileges such as `VM.Config.Options` during VM creation, before the new ID has pool membership. Its [permission-check implementation](https://github.com/proxmox/pve-access-control/blob/master/src/PVE/RPCEnvironment.pm) can authorize an explicitly supplied pool or fall back to the exact VMID path. The seven explicit grants make this initial permission check independent of pool handling and also cover the reserved verification clone. Both the user and its privilege-separated token need these scopes. Changing either VMID setting later requires corresponding ACL changes; choosing another unused ID alone is insufficient.
+Proxmox checks configuration privileges such as `VM.Config.Options` during VM creation, before the new ID has pool membership. Its [permission-check implementation](https://github.com/proxmox/pve-access-control/blob/master/src/PVE/RPCEnvironment.pm) can authorize an explicitly supplied pool or fall back to the exact VMID path. The explicit per-ID grants make this initial permission check independent of pool handling and also cover the reserved verification clone. Both the user and its privilege-separated token need these scopes. Changing either VMID setting later requires corresponding ACL changes; choosing another unused ID alone is insufficient.
 
 Deleting a VM also removes its exact `/vms/<id>` ACLs. The disposable verification clone remains reusable because Proxmox's clone API accepts `VM.Allocate` on the explicitly supplied pool; preflight checks that fallback after the first clone is deleted. If you delete a template or failed build to rebuild the same ID, restore its exact grants first, using your configured account, token identifier and template ID:
 

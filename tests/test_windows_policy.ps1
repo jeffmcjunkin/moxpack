@@ -5,6 +5,7 @@ Set-StrictMode -Version Latest
 $root = Split-Path -Parent $PSScriptRoot
 $scripts = @(Get-ChildItem -LiteralPath (Join-Path $root 'scripts/windows') -Filter '*.ps1')
 $scripts += Get-Item -LiteralPath (Join-Path $root 'windows/seed/Bootstrap.ps1')
+$scripts += Get-Item -LiteralPath (Join-Path $root 'windows/seed/Bootstrap-Server2008R2.ps1')
 foreach ($script in $scripts) {
     $tokens = $null
     $errors = $null
@@ -40,6 +41,18 @@ Expect-Action $ambiguous 'server2012r2' 'include' $allowlisted
 $failedClosed = $false
 try { Test-MoxpackUpdateIncluded $ambiguous 'server2012r2' '' | Out-Null } catch { $failedClosed = $true }
 if (-not $failedClosed) { throw 'Unknown public/ESU eligibility must stop provisioning for review' }
+Expect-Action (Update '2020-01 Security Monthly Quality Rollup') 'server2008r2' 'include'
+Expect-Action (Update '2020-02 Security Monthly Quality Rollup') 'server2008r2' 'exclude'
+Expect-Action (Update 'Extended Security Updates Licensing Preparation') 'server2008r2' 'exclude'
+Expect-Action (Update '2026-11 Windows Malicious Software Removal Tool x64') 'server2008r2' 'include'
+$oldPublic = Update 'Undated legacy security update'
+$oldPublic.LastDeploymentChangeTime = [DateTime]'2020-01-14T23:59:59Z'
+Expect-Action $oldPublic 'server2008r2' 'include'
+$oldPublic.LastDeploymentChangeTime = [DateTime]'2020-01-15T00:00:00Z'
+Expect-Action $oldPublic 'server2008r2' 'review'
+$legacyExceptions = [pscustomobject]@{required_kbs=@();public_exception_kbs=@('KB4539601');packages=@()}
+Expect-Action (Update '2020-02 Update for Windows Server 2008 R2' @('4539601')) 'server2008r2' 'include' $legacyExceptions
+Expect-Action $ambiguous 'server2008r2' 'review'
 # Exercise log redaction without importing the administrator-only conversion
 # script or invoking DISM. The function handles both UTF-16 and UTF-8 logs.
 $conversionTokens = $null
@@ -59,4 +72,4 @@ try {
         if ($contents -match [regex]::Escape($fixtureKey) -or $contents -notmatch '\[REDACTED\]') { throw 'Conversion diagnostics retained the supplied product key' }
     }
 } finally { Remove-Item -LiteralPath $scratch -Recurse -Force }
-Write-Output ('Parsed {0} guest scripts, passed 12 update-policy cases, and verified conversion-log redaction.' -f $scripts.Count)
+Write-Output ('Parsed {0} guest scripts, passed public-update policy cases for current and legacy releases, and verified conversion-log redaction.' -f $scripts.Count)

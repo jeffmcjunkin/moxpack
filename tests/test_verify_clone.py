@@ -78,6 +78,23 @@ def insider_winrm_startup(state='Stopped'):
     return guest
 
 
+def good_server2008r2_guest():
+    guest = good_guest()
+    guest.update(profile_id='server2008r2', edition='ServerStandard', preseal_edition='ServerStandard',
+                 build='7601.24545', preseal_build='7601.24545')
+    guest['seal']['audited_build'] = '7601.24545'
+    runtime = {'powershell_version': '5.1.14409.1018', 'dotnet_release': 528049}
+    guest['legacy_runtime'] = copy.deepcopy(runtime)
+    guest['preseal_legacy_runtime'] = copy.deepcopy(runtime)
+    ie11 = {'registry_version': '11.0.9600.19597', 'file_version': '11.0.9600.19596', 'present': True}
+    guest['legacy_ie11'] = copy.deepcopy(ie11)
+    guest['preseal_legacy_components'] = [
+        {'kb': 'KB2841134', 'installation_kind': 'ie11', 'installed': True, 'ie11': copy.deepcopy(ie11)},
+        {'kb': 'KB4532941', 'installation_kind': 'dotnet-update', 'installed': True},
+    ]
+    return guest
+
+
 class FakeAPI:
     def __init__(self, snapshots=None, identity_change=None, lost_clone_response=False, smoke_vmid=100, occupied=False, master=None):
         self.master = master or {'template': 1, 'name': 'moxpack-server2025'}
@@ -170,6 +187,80 @@ class CloneVerificationTests(unittest.TestCase):
         self.assertEqual(report['profile_id'], 'windows11-insider')
         self.assertEqual(report['client_hardware'], {'source_tpm_present': False, 'clone_tpm_present': False})
         self.assertEqual(len([p for _, p, _ in remote.calls if p == '/nodes/pve/qemu/9200/config']), 2)
+
+    def test_server2008r2_clone_requires_source_and_live_runtime_proof(self):
+        remote = FakeAPI([good_server2008r2_guest()], master={'template': 1, 'name': 'moxpack-server2008r2'})
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.run_verify(remote, Path(tmp) / 'audit.json')
+        self.assertTrue(result['passed'])
+        self.assertTrue(result['clone_removed'])
+        self.assertEqual(result['profile_id'], 'server2008r2')
+        self.assertEqual(result['guest']['build'], '7601.24545')
+        self.assertEqual(result['guest']['legacy_runtime'], result['guest']['preseal_legacy_runtime'])
+
+    def test_server2008r2_missing_old_malformed_and_changed_runtime_fail(self):
+        invalid = [None, {}, {'powershell_version': '5.0.10586.0', 'dotnet_release': 528049},
+                   {'powershell_version': '5.1.14409.1018', 'dotnet_release': 461814},
+                   {'powershell_version': '5.1-preview', 'dotnet_release': 528049},
+                   {'powershell_version': '5.1.14409.1018', 'dotnet_release': '528049'},
+                   {'powershell_version': '5.1.14409.1018', 'dotnet_release': True},
+                   {'powershell_version': '5.1.14409.9999', 'dotnet_release': 528049},
+                   {'powershell_version': '5.1.14409.1018', 'dotnet_release': 528040}]
+        for key in ('preseal_legacy_runtime', 'legacy_runtime'):
+            for runtime in invalid:
+                guest = good_server2008r2_guest()
+                guest[key] = runtime
+                with self.subTest(key=key, runtime=runtime), self.assertRaises(RuntimeError):
+                    clone.validate_guest(guest, expected_profile='server2008r2')
+            guest = good_server2008r2_guest()
+            del guest[key]
+            with self.subTest(missing=key), self.assertRaisesRegex(RuntimeError, 'missing Server 2008 R2 runtime'):
+                clone.validate_guest(guest, expected_profile='server2008r2')
+
+    def test_server2008r2_runtime_never_replaces_cleanup_identity_or_seal_gates(self):
+        changes = [('preseal_audit_passed', False), ('machine_sid', 'S-1-5-21-1-2-3'),
+                   ('edition', 'ServerStandardEval'), ('build', '7601.1'), ('pending_reboot', ['RebootRequired']),
+                   ('administrator_enabled', False), ('secret_files_present', ['C:\\Windows\\Panther\\unattend.xml'])]
+        for key, value in changes:
+            guest = good_server2008r2_guest()
+            guest[key] = value
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                clone.validate_guest(guest, expected_profile='server2008r2')
+        for field in ('certificate_present', 'https_listener_present', 'firewall_rule_present', 'basic_authentication'):
+            guest = good_server2008r2_guest()
+            guest['build_management'][field] = True
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                clone.validate_guest(guest, expected_profile='server2008r2')
+        guest = good_server2008r2_guest()
+        guest['seal']['passed'] = False
+        with self.assertRaises(RuntimeError):
+            clone.validate_guest(guest, expected_profile='server2008r2')
+
+    def test_server2008r2_ie11_requires_actual_matching_source_and_clone_versions(self):
+        for key, value in [('present', False), ('registry_version', '8.0.7601.1'),
+                           ('file_version', '11.0.9600.1'), ('registry_version', None),
+                           ('file_version', '11.x')]:
+            for source in (False, True):
+                guest = good_server2008r2_guest()
+                evidence = guest['preseal_legacy_components'][0]['ie11'] if source else guest['legacy_ie11']
+                evidence[key] = value
+                with self.subTest(source=source, key=key, value=value), self.assertRaises(RuntimeError):
+                    clone.validate_guest(guest, expected_profile='server2008r2')
+        for field in ('legacy_ie11', 'preseal_legacy_components'):
+            guest = good_server2008r2_guest()
+            del guest[field]
+            with self.subTest(missing=field), self.assertRaises(RuntimeError):
+                clone.validate_guest(guest, expected_profile='server2008r2')
+
+    def test_server2008r2_ie11_requires_one_exact_installed_source_component(self):
+        original = good_server2008r2_guest()['preseal_legacy_components'][0]
+        wrong_kb = dict(original, kb='KB0000000')
+        absent = dict(original, installed=False)
+        for rows in ([], [original, original], [wrong_kb], [absent], ['invalid']):
+            guest = good_server2008r2_guest()
+            guest['preseal_legacy_components'] = rows
+            with self.subTest(rows=rows), self.assertRaises(RuntimeError):
+                clone.validate_guest(guest, expected_profile='server2008r2')
 
     def test_delayed_winrm_startup_preserves_wait_and_running_transition(self):
         remote = FakeAPI([insider_winrm_startup(), insider_winrm_startup('Start Pending'),

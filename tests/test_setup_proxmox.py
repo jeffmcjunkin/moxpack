@@ -71,7 +71,7 @@ class ProxmoxSetupTests(unittest.TestCase):
             state = Path(tmp) / 'state'
             remote = FakeRemote(used=[10000, 10002])
             result = setup.setup(self.options(state), remote)
-            self.assertEqual(result['vmid_range'], [10003, 10008])
+            self.assertEqual(result['vmid_range'], [10003, 10015])
             self.assertEqual(result['smoke_vmid'], 10009)
             self.assertNotIn(SECRET, json.dumps(result))
             config = json.loads((state / 'config.json').read_text())
@@ -86,10 +86,10 @@ class ProxmoxSetupTests(unittest.TestCase):
             for file in state.iterdir():
                 self.assertEqual(stat.S_IMODE(file.stat().st_mode), 0o600)
             acl = [call for call in remote.calls if call[:3] == ['pveum', 'acl', 'modify']]
-            self.assertEqual(len(acl), 24)
+            self.assertEqual(len(acl), 26)
             vm_acl = [call for call in acl if call[3].startswith('/vms/')]
-            self.assertEqual({call[3] for call in vm_acl}, {'/vms/' + str(vmid) for vmid in range(10003, 10010)})
-            self.assertEqual(len(vm_acl), 14)
+            self.assertEqual({call[3] for call in vm_acl}, {'/vms/' + str(vmid) for vmid in [*range(10003, 10010), 10015]})
+            self.assertEqual(len(vm_acl), 16)
             for call in acl:
                 self.assertNotEqual(call[3], '/vms')
                 self.assertNotIn('Administrator', call)
@@ -140,7 +140,7 @@ class ProxmoxSetupTests(unittest.TestCase):
             args = self.options(Path(tmp) / 'state', '--vmid-base', '12000', '--smoke-vmid', '15000')
             remote = FakeRemote(used=[12006])
             result = setup.setup(args, remote)
-            self.assertEqual(result['vmid_range'], [12000, 12005])
+            self.assertEqual(result['vmid_range'], [12000, 12012])
             self.assertEqual(result['smoke_vmid'], 15000)
             acl = [call for call in remote.calls if call[:4] == ['pveum', 'acl', 'modify', '/vms/15000']]
             self.assertEqual(len(acl), 2)

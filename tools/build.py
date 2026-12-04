@@ -19,6 +19,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / '.state'
@@ -331,6 +332,44 @@ def prepare_seed_payloads(seed_dir):
     return manifest
 
 
+def prepare_legacy_bootstrap(seed_dir, bundle, transport):
+    """Give PS2 the exact verified payload paths without requiring JSON support."""
+    if bundle.get('profile_id') != 'server2008r2':
+        raise ValueError('Legacy bootstrap requires the Server 2008 R2 bundle')
+    aliases = {item['path']: item['alias'] for item in transport['files']}
+    root = ET.Element('moxpackLegacyBootstrap', schema_version='1', profile_id='server2008r2')
+    seen = set()
+    selected = [item for item in bundle['packages'] if item.get('stage') == 'bootstrap']
+    for item in selected:
+        identity = item.get('bootstrap_id', item.get('kb'))
+        if not isinstance(identity, str) or not re.fullmatch(r'KB\d+|dotnet48|wmf51', identity) or identity in seen:
+            raise ValueError('Invalid or duplicate legacy bootstrap package identity')
+        seen.add(identity)
+        kind = item.get('kind')
+        if kind not in ('msu', 'exe') or (kind == 'exe') != (identity == 'dotnet48'):
+            raise ValueError('Only the .NET bootstrap package may be executable')
+        if type(item.get('reboot_after')) is not bool or not re.fullmatch(r'[a-f0-9]{64}', item.get('sha256', '')):
+            raise ValueError('Invalid legacy bootstrap hash or reboot policy')
+        relative = Path(item['path'])
+        if relative.is_absolute() or '..' in relative.parts or '\\' in str(relative):
+            raise ValueError('Legacy bootstrap package escapes its bundle')
+        path = aliases.get(relative.as_posix(), 'patches/' + relative.as_posix())
+        payload = seed_dir / path
+        if payload.is_symlink() or not payload.is_file():
+            raise ValueError('Legacy bootstrap payload is not a regular file')
+        if hashlib.sha256(payload.read_bytes()).hexdigest() != item['sha256']:
+            raise ValueError('Legacy bootstrap payload hash differs')
+        ET.SubElement(root, 'package', id=identity, path=path.replace('/', '\\'),
+                      sha256=item['sha256'], kind=kind, reboot_after=str(item['reboot_after']).lower())
+    if (not {'dotnet48', 'wmf51'} <= seen or not selected or
+            selected[-1].get('bootstrap_id') != 'wmf51' or not selected[-1]['reboot_after']):
+        raise ValueError('Legacy bootstrap requires .NET 4.8 and a final WMF 5.1 reboot')
+    target = seed_dir / 'legacy-bootstrap.xml'
+    ET.ElementTree(root).write(target, encoding='utf-8', xml_declaration=True)
+    target.chmod(0o600)
+    shutil.copy2(ROOT / 'windows/seed/Bootstrap-Server2008R2.ps1', seed_dir)
+
+
 def prepare(profile_id, config, run_dir, password=None):
     profile = profiles()[profile_id]
     masters, _ = reserved_vmids(config)
@@ -392,7 +431,9 @@ def prepare(profile_id, config, run_dir, password=None):
         bootstrap = json.loads(bootstrap_path.read_text())
         bootstrap['conversion'] = {'target_edition': target, 'accept_eula': True}
         private_json(bootstrap_path, bootstrap)
-    prepare_seed_payloads(seed_dir)
+    transport = prepare_seed_payloads(seed_dir)
+    if profile_id == 'server2008r2':
+        prepare_legacy_bootstrap(seed_dir, bundle, transport)
     keys = ['proxmox_api_url', 'proxmox_api_token_id', 'proxmox_node', 'proxmox_storage_pool', 'proxmox_iso_storage_pool', 'network_bridge']
     values = {key: config[key] for key in keys}
     values.update({

@@ -3,11 +3,18 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $MoxpackRoot = 'C:\ProgramData\Moxpack'
 New-Item -ItemType Directory -Path $MoxpackRoot -Force | Out-Null
+. (Join-Path $PSScriptRoot 'LegacyServer2008R2.ps1')
 
 function Get-MoxpackBuild {
     $version = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
     $revision = 0
     if ($null -ne $version.UBR) { $revision = [int]$version.UBR }
+    if ([string]$version.CurrentBuildNumber -eq '7601') {
+        Assert-MoxpackServer2008R2 'server2008r2'
+        $kernel = (Get-Item "$env:SystemRoot\System32\ntoskrnl.exe").VersionInfo
+        if ($kernel.FileMajorPart -ne 6 -or $kernel.FileMinorPart -ne 1 -or $kernel.FileBuildPart -ne 7601) { throw 'Legacy kernel version does not match the installed OS' }
+        $revision = [int]$kernel.FilePrivatePart
+    }
     return ('{0}.{1}' -f $version.CurrentBuildNumber, $revision)
 }
 
@@ -48,7 +55,12 @@ function Get-MoxpackPendingReboot {
 function Get-MoxpackInstalledKbs {
     $items = @{}
     foreach ($hotfix in @(Get-HotFix)) { $items[$hotfix.HotFixID.ToUpperInvariant()] = $true }
-    foreach ($package in @(Get-WindowsPackage -Online)) {
+    $version = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+    if ([string]$version.CurrentBuildNumber -eq '7601') {
+        $packages = @(Get-MoxpackServer2008R2Packages)
+        foreach ($kb in @(Get-MoxpackServer2008R2DotNetKbs)) { $items[$kb] = $true }
+    } else { $packages = @(Get-WindowsPackage -Online) }
+    foreach ($package in $packages) {
         if ($package.PackageState -in @('Installed', 'Superseded') -and $package.PackageName -match 'KB\d+') {
             $items[$Matches[0].ToUpperInvariant()] = $true
         }

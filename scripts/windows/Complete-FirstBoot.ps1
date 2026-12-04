@@ -50,7 +50,8 @@ try {
     $result.passed = $true
     $result.completed_at = [DateTime]::UtcNow.ToString('o')
     Write-MoxpackJson $result $resultPath
-    Unregister-ScheduledTask -TaskName 'Moxpack-CompleteFirstBoot' -Confirm:$false
+    if ($seal.profile_id -eq 'server2008r2') { Unregister-MoxpackLegacySystemTask -Name 'Moxpack-CompleteFirstBoot' }
+    else { Unregister-ScheduledTask -TaskName 'Moxpack-CompleteFirstBoot' -Confirm:$false }
 } catch {
     $result.passed = $false
     $result.error = $_.Exception.Message

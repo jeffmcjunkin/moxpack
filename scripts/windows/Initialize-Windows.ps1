@@ -28,15 +28,19 @@ try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     & tzutil.exe /s $TimeZone
     if ($LASTEXITCODE -ne 0) { throw 'Failed to configure Windows timezone' }
-    Set-Culture -CultureInfo 'en-US'
-    Set-WinSystemLocale -SystemLocale 'en-US'
-    Set-WinHomeLocation -GeoId 244
-    $language = New-WinUserLanguageList -Language 'en-US'
-    $language[0].InputMethodTips.Clear()
-    $language[0].InputMethodTips.Add($Keyboard)
-    Set-WinUserLanguageList -LanguageList $language -Force
-    Set-WinUILanguageOverride -Language 'en-US'
-    Set-WinDefaultInputMethodOverride -InputTip $Keyboard
+    if ($ProfileId -eq 'server2008r2') {
+        Set-MoxpackServer2008R2Locale -ProfileId $ProfileId -Keyboard $Keyboard
+    } else {
+        Set-Culture -CultureInfo 'en-US'
+        Set-WinSystemLocale -SystemLocale 'en-US'
+        Set-WinHomeLocation -GeoId 244
+        $language = New-WinUserLanguageList -Language 'en-US'
+        $language[0].InputMethodTips.Clear()
+        $language[0].InputMethodTips.Add($Keyboard)
+        Set-WinUserLanguageList -LanguageList $language -Force
+        Set-WinUILanguageOverride -Language 'en-US'
+        Set-WinDefaultInputMethodOverride -InputTip $Keyboard
+    }
     # The default profile and logon desktop also need the US keyboard.
     New-Item 'Registry::HKEY_USERS\.DEFAULT\Keyboard Layout\Preload' -Force | Out-Null
     $preload = 'Registry::HKEY_USERS\.DEFAULT\Keyboard Layout\Preload'
