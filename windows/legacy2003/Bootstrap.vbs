@@ -715,7 +715,7 @@ Sub PatchNext()
     prefix = "patch" & index & "."
     path = root & "\" & config(prefix & "path")
     kind = config(prefix & "kind")
-    If kind <> "legacy-update" And InstalledKb(config(prefix & "id")) Then
+    If index >= CLng(config("build.pre_wu_patch_count")) And kind <> "legacy-update" And InstalledKb(config(prefix & "id")) Then
         state("state.patch_index") = index+1
         state("state.wu_complete") = "0"
         state("state.wu_clean_scan_boot") = ""
@@ -808,6 +808,11 @@ Sub Readiness()
     WScript.StdOut.WriteLine "{""schema_version"":1,""profile_id"":""server2003r2"",""action"":""status"",""stage"":" & Json(Value(state,"state.stage","")) & ",""manifest_sha256"":" & Json(Hash(root & "\bootstrap.ini")) & ",""boot_time"":" & Json(BootTime()) & ",""system_setup"":" & NumberJson(Reg("HKLM\SYSTEM\Setup\SystemSetupInProgress",Null)) & ",""mini_setup"":" & NumberJson(Reg("HKLM\SYSTEM\Setup\MiniSetupInProgress",0)) & ",""first_boot_receipt_present"":" & WuBool(fso.FileExists(root & "\first-boot.json")) & ",""operation_lock_present"":" & WuBool(fso.FileExists(lockPath)) & "}"
 End Sub
 
+Function WindowsInstallerJson()
+    WindowsInstallerJson = "{""native_version"":" & Json(fso.GetFileVersion("C:\WINDOWS\System32\msi.dll")) & _
+        ",""wow64_version"":" & Json(fso.GetFileVersion("C:\WINDOWS\SysWOW64\msi.dll")) & "}"
+End Function
+
 Sub Inventory()
     Dim os, row, fixes, separator, text, service, signedDrivers, activation, count, qga, info, kernel, regional, pending, wu, r2, driverSetup, driverVerification, r2Payload
     r2Payload = R2PayloadEvidenceJson()
@@ -841,7 +846,7 @@ Sub Inventory()
     kernel = "{""file_version"":" & Json(fso.GetFileVersion(kernel)) & ",""sha256"":" & Json(Hash(kernel)) & "}"
     wu = "{""pass"":" & CLng(Value(state,"state.wu_pass","0")) & ",""complete"":" & WuBool(Value(state,"state.wu_complete","0")="1") & ",""clean_scan_boot"":" & Json(Value(state,"state.wu_clean_scan_boot","")) & ",""receipt_sha256"":" & Json(Value(state,"state.wu_receipt_sha256","")) & "}"
     For Each os In wmi.ExecQuery("SELECT Caption,Version,ServicePackMajorVersion,ProductType,LastBootUpTime FROM Win32_OperatingSystem")
-        text = "{""schema_version"":1,""profile_id"":""server2003r2"",""acceptance"":false,""stage"":" & Json(Value(state,"state.stage","")) & ",""architecture"":" & Json(shell.ExpandEnvironmentStrings("%PROCESSOR_ARCHITECTURE%")) & ",""caption"":" & Json(os.Caption) & ",""version"":" & Json(os.Version) & ",""service_pack"":" & os.ServicePackMajorVersion & ",""product_type"":" & os.ProductType & ",""boot_time"":" & Json(os.LastBootUpTime) & ",""machine_sid"":" & Json(MachineSid()) & ",""manifest_sha256"":" & Json(Hash(root & "\bootstrap.ini")) & ",""patch_index"":" & CLng(Value(state,"state.patch_index","0")) & ",""patch_count"":" & CLng(config("build.patch_count")) & ",""hotfix_ids"":" & fixes & ",""r2"":" & r2 & ",""driver_setup"":" & driverSetup & ",""r2_payload"":" & r2Payload & ",""driver_verification"":" & driverVerification & ",""kernel"":" & kernel & ",""activation"":" & activation & ",""regional"":" & regional & ",""pending_reboot"":" & pending & ",""qga"":" & qga & ",""signed_vioserial"":" & signedDrivers & ",""windows_update"":" & wu & ",""cleanup"":" & CleanupJson() & "}"
+        text = "{""schema_version"":1,""profile_id"":""server2003r2"",""acceptance"":false,""stage"":" & Json(Value(state,"state.stage","")) & ",""architecture"":" & Json(shell.ExpandEnvironmentStrings("%PROCESSOR_ARCHITECTURE%")) & ",""caption"":" & Json(os.Caption) & ",""version"":" & Json(os.Version) & ",""service_pack"":" & os.ServicePackMajorVersion & ",""product_type"":" & os.ProductType & ",""boot_time"":" & Json(os.LastBootUpTime) & ",""machine_sid"":" & Json(MachineSid()) & ",""manifest_sha256"":" & Json(Hash(root & "\bootstrap.ini")) & ",""patch_index"":" & CLng(Value(state,"state.patch_index","0")) & ",""patch_count"":" & CLng(config("build.patch_count")) & ",""hotfix_ids"":" & fixes & ",""windows_installer"":" & WindowsInstallerJson() & ",""r2"":" & r2 & ",""driver_setup"":" & driverSetup & ",""r2_payload"":" & r2Payload & ",""driver_verification"":" & driverVerification & ",""kernel"":" & kernel & ",""activation"":" & activation & ",""regional"":" & regional & ",""pending_reboot"":" & pending & ",""qga"":" & qga & ",""signed_vioserial"":" & signedDrivers & ",""windows_update"":" & wu & ",""cleanup"":" & CleanupJson() & "}"
         WriteText root & "\inventory.json", text
         WScript.StdOut.WriteLine text
         Exit Sub

@@ -19,7 +19,7 @@ from build import api_request as request, private_json
 from verify_clone import GuestAuditError, transient_guest_agent_error
 
 from build_nt5_driver import CERTIFICATES, HARDWARE_ID
-from render_nt5 import R2_ARCHIVE, validate_cd2_archive
+from render_nt5 import R2_ARCHIVE, validate_cd2_archive, update_policy, PRE_WU_PACKAGES
 
 PROFILE = 'server2003r2'
 ROOT = r'C:\Moxpack'
@@ -29,6 +29,8 @@ SID = re.compile(r'S-1-5-21-\d+-\d+-\d+')
 EXCLUSIONS = {'operating_system_upgrade_not_current_release_patch',
               'extended_security_update_entitlement',
               'release_month_after_ordinary_public_support'}
+DEFAULT_SERVICING_SECONDS = 24 * 60 * 60
+MSI_VERSIONS = {'KB942288-v4': '4.5.6001.22159', 'KB3072630': '4.5.6002.23731'}
 
 
 def digest(content):
@@ -70,20 +72,20 @@ def load_plan(manifest_path, bootstrap_path):
     require(patches[0].get('id') == 'LegacyUpdate-1.14.1' and
             patches[0].get('kind') == 'legacy-update', 'LegacyUpdate must be the first pinned NT5 stage')
     ids = [item.get('id') for item in patches]
-    require(len(set(ids)) == len(ids) and all(isinstance(kb, str) and re.fullmatch(r'KB\d{6,8}', kb)
+    require(len(set(ids)) == len(ids) and all(isinstance(kb, str) and (kb == 'KB942288-v4' or re.fullmatch(r'KB\d{6,8}', kb))
             for kb in ids[1:]), 'Invalid explicit NT5 patch identifiers')
+    pre_wu, exceptions, pass_timeout = update_policy(manifest)
     required = manifest.get('required_kbs', [])
     require(isinstance(required, list) and all(isinstance(kb, str) and re.fullmatch(r'KB\d{6,8}', kb)
             for kb in required), 'Invalid NT5 required KB list')
-    exceptions = manifest.get('public_update_exceptions', [])
-    require(isinstance(exceptions, list) and exceptions and set(exceptions).issubset(ids[1:]),
-            'Public post-support exceptions must be explicit pinned packages')
     raw = Path(bootstrap_path).read_bytes()
     ini = configparser.ConfigParser(interpolation=None, strict=True)
     ini.read_string(raw.decode('ascii'))
     for key, expected in [('schema_version', '1'), ('profile_id', PROFILE), ('architecture', 'amd64'),
                           ('edition', manifest['edition']), ('channel', manifest['channel']),
-                          ('patch_ceiling', '2015-07-15'), ('patch_count', str(len(patches)))]:
+                          ('patch_ceiling', '2015-07-15'), ('patch_count', str(len(patches))),
+                          ('pre_wu_packages', ','.join(pre_wu)), ('pre_wu_patch_count', str(len(pre_wu))),
+                          ('wu_pass_timeout_seconds', str(pass_timeout))]:
         require(ini.get('build', key) == expected, 'Bootstrap manifest differs from the input plan: ' + key)
     for index, patch in enumerate(patches):
         require(set(patch) == {'id', 'kind', 'path', 'reboot_after'}, 'Patch metadata cannot supply arbitrary commands')
@@ -154,8 +156,7 @@ def load_plan(manifest_path, bootstrap_path):
     for patch in patches:
         require(patch['path'] in files, 'NT5 patch lacks an immutable payload hash')
     max_passes = ini.getint('build', 'wu_max_passes')
-    pass_timeout = ini.getint('build', 'wu_pass_timeout_seconds')
-    require(1 <= max_passes <= 20 and 60 <= pass_timeout <= 7200, 'Unbounded NT5 Windows Update policy')
+    require(1 <= max_passes <= 20, 'Unbounded NT5 Windows Update policy')
     driver = next((row for row in manifest.get('files', []) if row.get('destination') == 'drivers/vioserial/vioser.inf'), None)
     require(driver is not None, 'Missing pinned NT5 serial driver')
     driver_bytes = (Path(bootstrap_path).parent / driver['destination']).read_bytes()
@@ -174,7 +175,8 @@ def load_plan(manifest_path, bootstrap_path):
     return {'profile_id': PROFILE, 'manifest_sha256': digest(raw),
             'input_manifest_sha256': digest(json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode()),
             'minimum_kernel_version': manifest['minimum_kernel_version'], 'edition': manifest['edition'],
-            'channel': manifest['channel'], 'patches': patches, 'required_kbs': sorted(set(required + ids[1:])),
+            'channel': manifest['channel'], 'patches': patches, 'pre_wu_packages': pre_wu,
+            'required_kbs': sorted(set(required + ids[1:])),
             'r2_build_number': 3959, 'r2_probe_sha256': probe['sha256'],
             'r2_archive': r2_archive,
             'r2_installer_sha256': installer['sha256'],
@@ -487,6 +489,15 @@ def validate_activation(activation, channel):
     return activation
 
 
+def validate_windows_installer(inventory):
+    value = inventory.get('windows_installer', {})
+    require(isinstance(value, dict), 'NT5 Windows Installer version evidence is missing')
+    native, wow64 = value.get('native_version'), value.get('wow64_version')
+    require(version(native) == version(wow64) and version(native) >= version(MSI_VERSIONS['KB3072630']),
+            'NT5 Windows Installer prerequisite binaries are incomplete or inconsistent')
+    return value
+
+
 def validate_runtime(inventory, plan):
     """Validate actual runtime facts shared by the source and a fresh clone."""
     require(inventory.get('version') == '5.2.3790' and inventory.get('service_pack') == 2 and
@@ -544,6 +555,7 @@ def validate_runtime(inventory, plan):
             'r2': r2, 'r2_payload': r2_payload, 'driver_setup': driver_setup, 'driver_verification': driver_verification,
             'activation': activation, 'regional': regional, 'pending_reboot': pending,
             'qga': qga, 'signed_vioserial': drivers, 'installed_kbs': sorted(set(kbs)),
+            'windows_installer': validate_windows_installer(inventory),
             'required_kbs': plan['required_kbs'], 'public_update_exceptions': plan['public_update_exceptions']}
 
 
@@ -568,7 +580,7 @@ def validate_audit(inventory, plan, source_sid, wu_receipt, wu_hash, inventory_h
 class Session:
     """One immutable build attempt, with durable intent recorded before mutation."""
 
-    def __init__(self, config, vmid, name, plan, output, *, timeout=21600):
+    def __init__(self, config, vmid, name, plan, output, *, timeout=DEFAULT_SERVICING_SECONDS):
         node = config['proxmox_node']
         require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', node) is not None and
                 re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', name) is not None and
@@ -727,11 +739,21 @@ class Session:
             require(receipt.get('exit_code') in (0, 3010), 'NT5 explicit package did not succeed')
         require(type(receipt.get('reboot_required')) is bool and
                 receipt['reboot_required'] == summary['reboot_required'], 'NT5 patch reboot evidence differs')
+        if index < len(self.plan['pre_wu_packages']):
+            require(receipt.get('skipped_installed') is not True and summary['reboot_required'] is True,
+                    'NT5 pre-WUA prerequisites require installation and a normal reboot')
         after = self.ready(before['boot_time'] if summary['reboot_required'] else None)
         require(after['patch_index'] == index + 1, 'NT5 patch progress changed unexpectedly')
+        if expected in MSI_VERSIONS:
+            require(expected in after.get('hotfix_ids', []) and after.get('windows_installer') ==
+                    {'native_version': MSI_VERSIONS[expected], 'wow64_version': MSI_VERSIONS[expected]},
+                    'NT5 prerequisite reboot did not establish its actual Windows Installer binaries')
         return after
 
     def converge(self, before):
+        require(before['patch_index'] >= len(self.plan['pre_wu_packages']),
+                'NT5 Windows Update cannot start before its pinned prerequisite prefix')
+        validate_windows_installer(before)
         repeated = {}
         while before.get('windows_update', {}).get('pass', 0) < self.plan['wu_max_passes']:
             previous_pass = before.get('windows_update', {}).get('pass', 0)
@@ -801,7 +823,10 @@ class Session:
             self.journal['bootstrap_boot'] = first['boot_time']
             self.save()
             print('NT5 unattended R2 bootstrap and QGA ready', flush=True)
-            current = self.converge(self.patch(first))
+            current = first
+            while current['patch_index'] < len(self.plan['pre_wu_packages']):
+                current = self.patch(current)
+            current = self.converge(current)
             while current['patch_index'] < current['patch_count']:
                 current = self.patch(current)
             self.converge(current)
@@ -858,7 +883,7 @@ def main(argv=None):
     parser.add_argument('--bootstrap-manifest', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--insecure', action='store_true')
-    parser.add_argument('--timeout', type=int, default=21600)
+    parser.add_argument('--timeout', type=int, default=DEFAULT_SERVICING_SECONDS)
     args = parser.parse_args(argv)
     plan = load_plan(args.manifest, args.bootstrap_manifest)
     config = {'proxmox_api_url': args.api_url, 'proxmox_api_token_id': args.token_id,

@@ -40,7 +40,7 @@ class Nt5RendererTests(unittest.TestCase):
                 content = certificates[Path(destination).stem].read_bytes()
             self.write(source, content)
             files.append(dict(self.pin(source), destination=destination))
-        for destination in ['patches/legacyupdate.exe','patches/KB4500331.exe']:
+        for destination in ['patches/legacyupdate.exe','patches/KB942288-v4.exe','patches/KB3072630.exe','patches/KB4500331.exe']:
             source = self.base/'inputs'/Path(destination).name
             self.write(source,b'fixture package')
             files.append(dict(self.pin(source),destination=destination))
@@ -48,7 +48,7 @@ class Nt5RendererTests(unittest.TestCase):
         for disc, tree in [('cd1',self.cd1),('cd2',self.cd2)]:
             source = self.base/(disc+'.iso'); self.write(source,b'fixture ISO')
             media[disc] = dict(self.pin(source),tree_files=self.inventory(tree))
-        self.manifest = dict(driver_trust=[dict(name=name,**row) for name,row in render.CERTIFICATES.items()],schema_version=1,profile_id='server2003r2',architecture='amd64',edition='Enterprise',channel='retail',computer_name='MOXPACK-NT5',patch_ceiling='2015-07-15',media=media,files=files,public_update_exceptions=['KB4500331'],patches=[dict(id='LegacyUpdate-1.14.1',kind='legacy-update',path='patches/legacyupdate.exe',reboot_after=True),dict(id='KB4500331',kind='update-exe',path='patches/KB4500331.exe',reboot_after=True)])
+        self.manifest = dict(driver_trust=[dict(name=name,**row) for name,row in render.CERTIFICATES.items()],schema_version=1,profile_id='server2003r2',architecture='amd64',edition='Enterprise',channel='retail',computer_name='MOXPACK-NT5',patch_ceiling='2015-07-15',media=media,files=files,pre_wu_packages=list(render.PRE_WU_PACKAGES),wu_pass_timeout_seconds=28800,public_update_exceptions=['KB4500331'],patches=[dict(id='LegacyUpdate-1.14.1',kind='legacy-update',path='patches/legacyupdate.exe',reboot_after=True),dict(id='KB942288-v4',kind='update-exe',path='patches/KB942288-v4.exe',reboot_after=True),dict(id='KB3072630',kind='update-exe',path='patches/KB3072630.exe',reboot_after=True),dict(id='KB4500331',kind='update-exe',path='patches/KB4500331.exe',reboot_after=True)])
         self.key = 'AAAAA-BBBBB-CCCCC-DDDDD-EEEEE'
         self.password = 'FixturePassword123!'
 
@@ -240,6 +240,32 @@ class Nt5RendererTests(unittest.TestCase):
         for value in [['KB9999999'],['KB4500331','KB4500331'],['LegacyUpdate-1.14.1'],'KB4500331']:
             self.manifest['public_update_exceptions']=value
             with self.subTest(value=value),self.assertRaisesRegex(ValueError,'exceptions'): self.prepare()
+
+    def test_msi_prerequisites_cannot_be_reordered_skipped_or_moved_after_scan(self):
+        mutations = [lambda m: m['patches'].__setitem__(slice(1,3), m['patches'][1:3][::-1]),
+                     lambda m: m['patches'][1].update(reboot_after=False),
+                     lambda m: m['patches'][2].update(kind='msi'),
+                     lambda m: m.update(pre_wu_packages=['LegacyUpdate-1.14.1']),
+                     lambda m: m['public_update_exceptions'].insert(0, 'KB3072630')]
+        for mutation in mutations:
+            manifest = copy.deepcopy(self.manifest); mutation(manifest)
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                self.prepare(manifest)
+        self.prepare()
+        config = configparser.ConfigParser(interpolation=None)
+        config.read(self.base/'out/overlay/$OEM$/$1/Moxpack/bootstrap.ini')
+        self.assertEqual(config['build']['pre_wu_packages'], ','.join(render.PRE_WU_PACKAGES))
+        self.assertEqual(config.getint('build', 'pre_wu_patch_count'), 3)
+        self.assertEqual(config.getint('build', 'wu_pass_timeout_seconds'), 28800)
+
+    def test_cold_scan_limit_is_finite_and_strictly_typed(self):
+        for value in [None, True, 28800.0, '28800', 59, 28801, -1]:
+            manifest = copy.deepcopy(self.manifest); manifest['wu_pass_timeout_seconds'] = value
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'pass limit'):
+                self.prepare(manifest)
+        for value in [60, 7200, 28800]:
+            manifest = copy.deepcopy(self.manifest); manifest['wu_pass_timeout_seconds'] = value
+            self.assertEqual(render.update_policy(manifest)[2], value)
 
     def test_cutoff_cannot_silently_include_paid_updates(self):
         self.manifest['patch_ceiling']='2020-01-15'

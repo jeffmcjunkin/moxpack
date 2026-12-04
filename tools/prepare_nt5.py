@@ -315,7 +315,8 @@ def prepare(config, run_dir, vmid, password):
     work.mkdir(mode=0o700)
     probe = build_probe(work / 'r2_probe')
     cache = ROOT / '.state/nt5-cache'
-    manifest = {key: lock[key] for key in ('schema_version', 'profile_id', 'patch_ceiling', 'minimum_kernel_version')}
+    manifest = {key: lock[key] for key in ('schema_version', 'profile_id', 'patch_ceiling', 'minimum_kernel_version',
+                                          'pre_wu_packages', 'public_update_exceptions', 'wu_pass_timeout_seconds')}
     manifest.update(architecture='amd64', edition='Enterprise', channel=media['channel'],
                     computer_name='NT5-' + str(vmid), media={}, files=[], patches=[])
     manifest['r2_probe_build'] = {'receipt_path': str(probe['receipt_path']),
@@ -370,7 +371,6 @@ def prepare(config, run_dir, vmid, password):
         relative = 'patches/' + row['id'] + '.exe'
         add(path, relative)
         manifest['patches'].append({'id': row['id'], 'kind': row['kind'], 'path': relative, 'reboot_after': True})
-    manifest['public_update_exceptions'] = [row['id'] for row in lock['patches'] if row['id'].startswith('KB')]
     manifest_path = work / 'manifest.json'
     manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
     manifest_path.chmod(0o600)

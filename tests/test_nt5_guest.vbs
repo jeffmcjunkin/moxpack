@@ -137,6 +137,37 @@ Sub AssertEqual(actual,expected,label)
     tests = tests+1
 End Sub
 
+Dim prerequisiteIds, prerequisiteIndex
+prerequisiteIds = Array("LegacyUpdate-1.14.1","KB942288-v4","KB3072630")
+config("build.pre_wu_packages") = Join(prerequisiteIds,",")
+config("build.pre_wu_patch_count") = "3"
+For prerequisiteIndex = 0 To 2
+    config("patch" & prerequisiteIndex & ".id") = prerequisiteIds(prerequisiteIndex)
+    config("patch" & prerequisiteIndex & ".reboot_after") = "1"
+    config("patch" & prerequisiteIndex & ".kind") = "update-exe"
+Next
+config("patch0.kind") = "legacy-update"
+For prerequisiteIndex = 0 To 2
+    state("state.patch_index") = prerequisiteIndex
+    AssertEqual PreWuPackagesComplete(),False,"incomplete prerequisite prefix"
+Next
+state("state.patch_index") = 3
+AssertEqual PreWuPackagesComplete(),True,"completed prerequisite prefix"
+config("patch1.reboot_after") = "0"
+AssertEqual PreWuPackagesComplete(),False,"prerequisite reboot cannot be omitted"
+config("patch1.reboot_after") = "1"
+config("patch1.id") = "KB3072630"
+AssertEqual PreWuPackagesComplete(),False,"prerequisite order cannot change"
+config("patch1.id") = "KB942288-v4"
+config("build.pre_wu_patch_count") = "1"
+AssertEqual PreWuPackagesComplete(),False,"prerequisite count cannot change"
+config("build.pre_wu_patch_count") = "3"
+AssertEqual VersionAtLeast("3.1.4000.3959","4.5.6002.23731"),False,"original MSI is below public security baseline"
+AssertEqual VersionAtLeast("4.5.6001.22159","4.5.6002.23731"),False,"MSI 4.5 alone is incomplete"
+AssertEqual VersionAtLeast("4.5.6002.23731","4.5.6002.23731"),True,"final public MSI baseline"
+AssertEqual VersionAtLeast("4.5.6002.23732","4.5.6002.23731"),True,"later MSI revision"
+AssertEqual VersionAtLeast("","4.5.6002.23731"),False,"missing MSI version"
+
 Class FakeIdentity
     Public UpdateID, RevisionNumber
 End Class

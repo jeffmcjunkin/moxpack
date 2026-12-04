@@ -130,6 +130,12 @@ class ValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'immutable source'):
             self.validate()
 
+    def test_clone_rechecks_msi_baseline_and_preserves_exact_source_versions(self):
+        self.assertEqual(self.validate()['windows_installer'], self.source['audit']['windows_installer'])
+        for version in ['3.1.4000.3959', '4.5.6001.22159', '4.5.6002.23732']:
+            self.guest['windows_installer'] = dict(native_version=version, wow64_version=version)
+            with self.subTest(version=version), self.assertRaises(ValueError): self.validate()
+
     def test_same_sid_or_boot_is_fatal(self):
         for key,value in [('machine_sid',SID),('boot_time',BOOT),('stage','ready'),('patch_index',1)]:
             old=self.guest[key];self.guest[key]=value

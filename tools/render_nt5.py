@@ -17,6 +17,8 @@ R2_MAX_FILES = 4096
 R2_MAX_MEMBER = 512 * 1024 * 1024
 R2_MAX_TOTAL = 1024 * 1024 * 1024
 KINDS = {'update-exe': (0, 3010), 'msi': (0, 3010), 'legacy-update': (0, 3010)}
+PRE_WU_PACKAGES = ('LegacyUpdate-1.14.1', 'KB942288-v4', 'KB3072630')
+MAX_WU_PASS_SECONDS = 8 * 60 * 60
 REQUIRED = {
     'drivers/vioserial/vioser.inf', 'drivers/vioserial/vioser.cat',
     'drivers/vioserial/vioser.sys', 'drivers/vioserial/WdfCoInstaller01009.dll',
@@ -32,6 +34,28 @@ def digest(path):
         for block in iter(lambda: stream.read(1024 * 1024), b''):
             h.update(block)
     return h.hexdigest()
+
+
+def update_policy(manifest):
+    """Bind the supported prerequisite prefix and cold-scan limit to both manifests."""
+    patches = manifest.get('patches', [])
+    prefix = manifest.get('pre_wu_packages')
+    ids = [row.get('id') for row in patches]
+    if prefix != list(PRE_WU_PACKAGES) or ids[:len(PRE_WU_PACKAGES)] != prefix:
+        raise ValueError('NT5 pre-WUA packages must preserve the documented MSI prerequisite order')
+    for index, row in enumerate(patches[:len(prefix)]):
+        kind = 'legacy-update' if index == 0 else 'update-exe'
+        if row.get('kind') != kind or row.get('reboot_after') is not True:
+            raise ValueError('Every NT5 pre-WUA package requires its fixed installer and a normal reboot')
+    exceptions = manifest.get('public_update_exceptions')
+    if (not isinstance(exceptions, list) or not exceptions or
+            exceptions != ids[len(prefix):] or len(set(exceptions)) != len(exceptions) or
+            any(not isinstance(kb, str) or not re.fullmatch(r'KB\d{6,8}', kb) for kb in exceptions)):
+        raise ValueError('Post-support exceptions must exactly match the pinned post-WUA packages')
+    timeout = manifest.get('wu_pass_timeout_seconds')
+    if type(timeout) is not int or not 60 <= timeout <= MAX_WU_PASS_SECONDS:
+        raise ValueError('NT5 Windows Update pass limit must be between 60 seconds and eight hours')
+    return prefix, exceptions, timeout
 
 
 def relative(value):
@@ -258,7 +282,7 @@ def prepare(manifest, cd1_tree, cd2_tree, key, password, output):
         if set(patch) != {'id', 'kind', 'path', 'reboot_after'}:
             raise ValueError('Patch metadata cannot provide command strings, arguments or exit-code overrides')
         valid_id = (patch['id'] == 'LegacyUpdate-1.14.1' if patch['kind'] == 'legacy-update'
-                    else re.fullmatch(r'KB\d{6,8}', patch['id']))
+                    else patch['id'] == 'KB942288-v4' or re.fullmatch(r'KB\d{6,8}', patch['id']))
         if not valid_id or patch['id'] in ids:
             raise ValueError('Invalid or duplicate patch identifier')
         ids.add(patch['id'])
@@ -272,10 +296,7 @@ def prepare(manifest, cd1_tree, cd2_tree, key, password, output):
         raise ValueError('Exactly one pinned LegacyUpdate bootstrap is required')
     if patches[0]['kind'] != 'legacy-update':
         raise ValueError('LegacyUpdate must be the first bootstrap package')
-    exceptions = manifest.get('public_update_exceptions', [])
-    if (not isinstance(exceptions, list) or any(not isinstance(kb, str) or not re.fullmatch(r'KB\d{6,8}', kb)
-            or kb not in ids for kb in exceptions) or len(set(exceptions)) != len(exceptions)):
-        raise ValueError('Public-update exceptions must be unique KBs already pinned in patches')
+    pre_wu, exceptions, pass_timeout = update_policy(manifest)
     output = Path(output)
     if output.exists() or output.is_symlink():
         raise ValueError('Output must be a new private directory')
@@ -300,6 +321,7 @@ def prepare(manifest, cd1_tree, cd2_tree, key, password, output):
         sections = {'build': {'schema_version': 1, 'profile_id': 'server2003r2', 'architecture': 'amd64',
                     'edition': manifest['edition'], 'channel': manifest['channel'],
                     'patch_ceiling': manifest['patch_ceiling'], 'patch_count': len(patches),
+                    'pre_wu_packages': ','.join(pre_wu), 'pre_wu_patch_count': len(pre_wu),
                     'public_update_exceptions': ','.join(exceptions),
                     'hash_tool_path': r'tools\7za.exe',
                     'hash_tool_sha256': files['tools/7za.exe'][1]['sha256'],
@@ -317,7 +339,7 @@ def prepare(manifest, cd1_tree, cd2_tree, key, password, output):
                     'r2_archive_sha256': r2_archive['sha256'], 'r2_archive_bytes': r2_archive['bytes'],
                     'r2_archive_members': r2_archive['member_count'],
                     'r2_archive_unpacked_bytes': r2_archive['unpacked_bytes'],
-                    'wu_max_passes': 20, 'wu_pass_timeout_seconds': 7200}}
+                    'wu_max_passes': 20, 'wu_pass_timeout_seconds': pass_timeout}}
         inventory = []
         for path in sorted(payload.rglob('*')):
             if path.is_file() and 'private' not in path.relative_to(payload).parts:

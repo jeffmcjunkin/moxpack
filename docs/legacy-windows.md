@@ -163,6 +163,26 @@ older script engine without installing a desktop application.
 service compatibility layer; actual updates remain Microsoft packages. The
 installer version and hash are pinned, and it runs with documented
 [`/S /norestart` flags](https://legacyupdate.net/help/flags). The guest records
+the manifest-bound prerequisite sequence before its first online scan:
+Legacy Update, then Windows Installer 4.5 **KB942288-v4**, then **KB3072630**,
+with a separately observed normal reboot after each installer. Microsoft
+[requires Installer 4.5 before manually installing KB3072630 on Server 2003](https://learn.microsoft.com/en-us/security-updates/securitybulletins/2015/ms15-074),
+and [requires a reboot to finish installing 4.5](https://support.microsoft.com/en-us/kb/942288).
+The packages are pinned to their original Microsoft Catalog bytes. Both native
+and WOW64 `msi.dll` must reach the expected version after each prerequisite;
+the final source and clone audits retain the measured versions and require
+at least `4.5.6002.23731` in both locations. These prerequisites do not replace
+the complete Windows Update scan and installation loop.
+
+Each Windows Update pass has an eight-hour limit, and the host servicing
+session has a 24-hour default limit. These are maximum bounds, not expected
+durations or a guarantee of convergence. Actions never extend the original
+session deadline. Legacy Update [describes slow initial Server 2003 scans](https://legacyupdate.net/help/performance),
+and its maintainer has [reported scans exceeding three hours](https://github.com/LegacyUpdate/LegacyUpdate/issues/226).
+The prerequisite chain addresses the documented Installer dependency; a fresh
+build must establish its actual scan time and full patch result.
+
+The guest records
 update identities, results and excluded offers, reboots normally, and repeats
 scans to convergence. The ordinary cutoff is July 14, 2015, supplemented by the
 explicit public fixes in Microsoft's [June 2017 older-platform guidance](https://support.microsoft.com/help/4025687)

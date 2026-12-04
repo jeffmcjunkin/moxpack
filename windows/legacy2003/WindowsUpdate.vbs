@@ -128,7 +128,11 @@ End Function
 Sub WindowsUpdate()
     Dim number, description
     If Value(state,"state.stage","") <> "ready" Then Fail "Guest is not ready for Windows Update"
-    If CLng(Value(state,"state.patch_index","0")) < 1 Then Fail "LegacyUpdate bootstrap has not completed"
+    If Not PreWuPackagesComplete() Then Fail "The pinned pre-WUA prerequisite chain has not completed"
+    If Not VersionAtLeast(fso.GetFileVersion("C:\WINDOWS\System32\msi.dll"),"4.5.6002.23731") Or _
+       Not VersionAtLeast(fso.GetFileVersion("C:\WINDOWS\SysWOW64\msi.dll"),"4.5.6002.23731") Then
+        Fail "Windows Installer prerequisite binaries have not reached the required version"
+    End If
     VerifyPayload
     On Error Resume Next
     RunWindowsUpdatePass
@@ -140,6 +144,34 @@ Sub WindowsUpdate()
         Fail "Windows Update failed; evidence was retained and the operation will not be replayed"
     End If
 End Sub
+
+Function PreWuPackagesComplete()
+    Dim ids, i, kind
+    PreWuPackagesComplete = False
+    If Value(config,"build.pre_wu_packages","") <> "LegacyUpdate-1.14.1,KB942288-v4,KB3072630" Then Exit Function
+    ids = Split(config("build.pre_wu_packages"),",")
+    If Value(config,"build.pre_wu_patch_count","") <> CStr(UBound(ids)+1) Then Exit Function
+    For i = 0 To UBound(ids)
+        kind = "update-exe"
+        If i = 0 Then kind = "legacy-update"
+        If Value(config,"patch" & i & ".id","") <> ids(i) Or _
+           Value(config,"patch" & i & ".kind","") <> kind Or _
+           Value(config,"patch" & i & ".reboot_after","") <> "1" Then Exit Function
+    Next
+    PreWuPackagesComplete = (CLng(Value(state,"state.patch_index","0")) >= UBound(ids)+1)
+End Function
+
+Function VersionAtLeast(actual, minimum)
+    Dim actualParts, minimumParts, i
+    VersionAtLeast = False
+    If Not WuMatches("^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$",actual) Then Exit Function
+    actualParts = Split(actual,".") : minimumParts = Split(minimum,".")
+    For i = 0 To 3
+        If CLng(actualParts(i)) < CLng(minimumParts(i)) Then Exit Function
+        If CLng(actualParts(i)) > CLng(minimumParts(i)) Then VersionAtLeast = True : Exit Function
+    Next
+    VersionAtLeast = True
+End Function
 
 Sub RunWindowsUpdatePass()
     Dim pass, started, session, searcher, callback, progress, job, result, updates, update, decision

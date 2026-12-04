@@ -8,7 +8,10 @@
     "https://support.microsoft.com/help/4500331",
     "https://legacyupdate.net/help/compatibility",
     "https://legacyupdate.net/help/flags",
-    "https://www.7-zip.org/download.html"
+    "https://www.7-zip.org/download.html",
+    "https://learn.microsoft.com/en-us/security-updates/securitybulletins/2015/ms15-074",
+    "https://support.microsoft.com/en-us/kb/942288",
+    "https://support.microsoft.com/en-us/kb/3072630"
   ],
   "media": {
     "retail": {
@@ -80,6 +83,26 @@
       "url": "https://github.com/LegacyUpdate/LegacyUpdate/releases/download/v1.14.1.0/LegacyUpdate-1.14.1.exe",
       "bytes": 599176,
       "sha256": "b88576cdb8bbfa379893d1d442f96e225be7069ecce2b78df18771c90e8800b0"
+    },
+    {
+      "id": "KB942288-v4",
+      "kind": "update-exe",
+      "filename": "windowsserver2003.windowsxp-kb942288-v4-x64-enu_2eb9e1d4f69a49ead2ae4b723d3115af3f65c8eb.exe",
+      "url": "https://catalog.s.download.windowsupdate.com/d/msdownload/update/software/secu/2014/04/windowsserver2003.windowsxp-kb942288-v4-x64-enu_2eb9e1d4f69a49ead2ae4b723d3115af3f65c8eb.exe",
+      "bytes": 3980064,
+      "sha256": "024465b3671764a1e493ec7fd316763aec9630e749583efe0d94b3073069dd47",
+      "catalog_update_id": "c1df7a70-1a70-47f7-880a-e465995f1225",
+      "catalog_sha1": "2eb9e1d4f69a49ead2ae4b723d3115af3f65c8eb"
+    },
+    {
+      "id": "KB3072630",
+      "kind": "update-exe",
+      "filename": "windowsserver2003-kb3072630-x64-enu_e4e5d7c372ddb9474fba3947d45a62cad7051a35.exe",
+      "url": "https://catalog.s.download.windowsupdate.com/d/msdownload/update/software/secu/2015/06/windowsserver2003-kb3072630-x64-enu_e4e5d7c372ddb9474fba3947d45a62cad7051a35.exe",
+      "bytes": 4082424,
+      "sha256": "e3541840e1ae46b0a14bbebf4e7e116ef324134bfe73127bb4b41448ce9f061b",
+      "catalog_update_id": "366b1a97-adcd-4ddc-8a19-3886ec92888b",
+      "catalog_sha1": "e4e5d7c372ddb9474fba3947d45a62cad7051a35"
     },
     {
       "id": "KB4012598",
@@ -208,5 +231,23 @@
       "source_sha256": "5df7bb352a45d230c39b303b12440e84f5f81a4ed7ac1607ec23e591f63e154b",
       "source_bytes": 9286
     }
-  }
+  },
+  "pre_wu_packages": [
+    "LegacyUpdate-1.14.1",
+    "KB942288-v4",
+    "KB3072630"
+  ],
+  "public_update_exceptions": [
+    "KB4012598",
+    "KB4012583",
+    "KB4022747",
+    "KB4018466",
+    "KB3197835",
+    "KB4024323",
+    "KB4025218",
+    "KB4024402",
+    "KB4019204",
+    "KB4500331"
+  ],
+  "wu_pass_timeout_seconds": 28800
 }

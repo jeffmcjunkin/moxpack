@@ -75,16 +75,17 @@ def fixture():
                               'vioser.sys': {'sha256': '5'*64, 'bytes': 200}},
                 r2_archive=copy.deepcopy(R2_ARCHIVE),
                 driver_trust_sha256=TRUST_HASH, driver_certificates=copy.deepcopy(CERTIFICATES), r2_build_number=3959, r2_probe_sha256='1'*64,
-                r2_installer_sha256='2'*64, wu_max_passes=20, wu_pass_timeout_seconds=7200,
-                patches=[dict(id='LegacyUpdate-1.14.1'), dict(id='KB4500331')],
-                required_kbs=['KB4500331'], public_update_exceptions=['KB4500331'])
+                r2_installer_sha256='2'*64, wu_max_passes=20, wu_pass_timeout_seconds=28800,
+                pre_wu_packages=list(nt5.PRE_WU_PACKAGES),
+                patches=[dict(id=name) for name in (*nt5.PRE_WU_PACKAGES, 'KB4500331')],
+                required_kbs=['KB942288-v4', 'KB3072630', 'KB4500331'], public_update_exceptions=['KB4500331'])
     wu = dict(schema_version=1, profile_id='server2003r2', action='windows-update', stage='windows-update-pass-2',
               manifest_sha256=HASH, boot_time=BOOT, passed=True, search_result=2, **{'pass': 2},
               source=dict(online=True, server_selection=0, service_id='', wu_server='http://legacyupdate.net/v6'),
               offers=[], selected=[], selected_count=0, download_results=[], install_results=[], history=[],
               complete=True, reboot_required=False, clean_scan_boot=BOOT)
     inventory = dict(schema_version=1, profile_id='server2003r2', acceptance=False, stage='ready',
-                     manifest_sha256=HASH, machine_sid=SID, boot_time=BOOT, patch_index=2, patch_count=2,
+                     manifest_sha256=HASH, machine_sid=SID, boot_time=BOOT, patch_index=4, patch_count=4,
                      version='5.2.3790', service_pack=2, product_type=3, architecture='AMD64',
                      r2=dict(installed_marker=0, installed_marker_type='REG_DWORD', build_number=3959,
                              build_number_type='REG_DWORD', sm_serverr2=3959, probe_sha256='1'*64,
@@ -110,7 +111,8 @@ def fixture():
                                             inf_name='oem0.inf',
                                             installed_inf=dict(path=r'C:\WINDOWS\INF\oem0.inf', sha256='4'*64, bytes=100),
                                             installed_sys=dict(path=r'C:\WINDOWS\System32\drivers\vioser.sys', sha256='5'*64, bytes=200))],
-                     hotfix_ids=['KB4500331'],
+                     hotfix_ids=['KB942288-v4', 'KB3072630', 'KB4500331'],
+                     windows_installer=dict(native_version='4.5.6002.23731', wow64_version='4.5.6002.23731'),
                      cleanup=dict(answer_files=['C:\\Moxpack\\private\\Sysprep.inf'], default_password_present=False,
                                   auto_admin_logon='0', resume_task_present=True),
                      windows_update=dict(complete=True, clean_scan_boot=BOOT, receipt_sha256='d'*64, **{'pass': 2}))
@@ -187,7 +189,16 @@ class AuditTests(unittest.TestCase):
         audit = self.audit()
         self.assertTrue(audit['passed'])
         self.assertEqual(audit['os']['machine_sid'], SID)
-        self.assertEqual(audit['required_kbs'], ['KB4500331'])
+        self.assertEqual(audit['required_kbs'], self.plan['required_kbs'])
+
+    def test_final_audit_requires_native_and_wow64_public_msi_security_baseline(self):
+        self.assertEqual(self.audit()['windows_installer'], self.inv['windows_installer'])
+        for value in [None, {}, {'native_version':'4.5.6002.23731'},
+                      dict(native_version='3.1.4000.3959', wow64_version='3.1.4000.3959'),
+                      dict(native_version='4.5.6001.22159', wow64_version='4.5.6001.22159'),
+                      dict(native_version='4.5.6002.23731', wow64_version='4.5.6001.22159')]:
+            self.inv['windows_installer'] = value
+            with self.subTest(value=value), self.assertRaises(ValueError): self.audit()
 
     def test_volume_sentinel_passes_full_source_audit_without_changing_raw_evidence(self):
         self.plan['channel'] = 'volume'
@@ -438,6 +449,64 @@ class SessionTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 nt5.Session({'proxmox_node': 'node'}, 9209, 'nt5-build', self.plan, self.tmp.name)
 
+    def test_prerequisite_patch_requires_install_success_new_boot_and_exact_msi_versions(self):
+        for index, expected in [(1, '4.5.6001.22159'), (2, '4.5.6002.23731')]:
+            before = dict(self.inv, patch_index=index)
+            after = dict(self.inv, patch_index=index+1, boot_time='20261203190000.000000-480',
+                         windows_installer=dict(native_version=expected, wow64_version=expected))
+            summary = dict(patch_index=index+1, reboot_required=True)
+            receipt = dict(passed=True, kb=self.plan['patches'][index]['id'], exit_code=0,
+                           patch_index_before=index, patch_index_after=index+1, reboot_required=True)
+            with patch.object(self.session, 'mutate', return_value=(summary, receipt, b'')), \
+                    patch.object(self.session, 'ready', return_value=after) as ready:
+                self.assertEqual(self.session.patch(before), after)
+                ready.assert_called_once_with(BOOT)
+            for changed in [dict(after, windows_installer=dict(native_version=expected, wow64_version='3.1.4000.3959')),
+                            dict(after, hotfix_ids=[]), dict(after, patch_index=index)]:
+                with patch.object(self.session, 'mutate', return_value=(summary, receipt, b'')), \
+                        patch.object(self.session, 'ready', return_value=changed), self.assertRaises(ValueError):
+                    self.session.patch(before)
+            for change in [dict(skipped_installed=True, evidence='Win32_QuickFixEngineering'),
+                           dict(reboot_required=False), dict(exit_code=1603)]:
+                changed = dict(receipt, **change)
+                changed_summary = dict(summary, reboot_required=changed['reboot_required'])
+                with patch.object(self.session, 'mutate', return_value=(changed_summary, changed, b'')), \
+                        patch.object(self.session, 'ready') as ready, self.assertRaises(ValueError):
+                    self.session.patch(before)
+                ready.assert_not_called()
+
+    def test_first_scan_is_blocked_until_entire_prerequisite_prefix_and_actual_binaries(self):
+        for before in [dict(self.inv, patch_index=i) for i in range(3)] + [
+                dict(self.inv, windows_installer=dict(native_version='3.1.4000.3959', wow64_version='3.1.4000.3959'))]:
+            with patch.object(self.session, 'mutate') as mutate, self.assertRaises(ValueError):
+                self.session.converge(before)
+            mutate.assert_not_called()
+
+    def test_prefix_precedes_first_scan_and_public_extras_follow_it(self):
+        first = copy.deepcopy(self.inv); first['patch_index'] = 0; first['windows_update']['pass'] = 0
+        events = []
+        def installed(before):
+            events.append(('patch', before['patch_index']))
+            return dict(before, patch_index=before['patch_index']+1)
+        def scan(before):
+            events.append(('scan', before['patch_index']))
+            return before
+        with patch.object(self.session, 'ready', return_value=first), \
+                patch.object(self.session, 'patch', side_effect=installed), \
+                patch.object(self.session, 'converge', side_effect=scan), \
+                patch.object(self.session, 'audit', side_effect=RuntimeError('stop after ordering proof')):
+            with self.assertRaisesRegex(RuntimeError, 'ordering proof'): self.session.run()
+        self.assertEqual(events, [('patch',0),('patch',1),('patch',2),('scan',3),('patch',3),('scan',4)])
+
+    def test_eight_hour_action_never_extends_original_whole_build_deadline(self):
+        self.assertEqual(nt5.DEFAULT_SERVICING_SECONDS, 86400)
+        self.session.deadline = 500
+        with patch.object(self.session, 'check_identity'), patch.object(nt5.time, 'monotonic', return_value=100), \
+                patch.object(nt5, 'guest_action', side_effect=TimeoutError('bounded fixture')) as guest:
+            with self.assertRaises(TimeoutError):
+                self.session.mutate('windows-update', self.inv, timeout=28860)
+        self.assertEqual(guest.call_args.args[3], 500)
+
     def test_identity_drift_blocks_before_any_mutation(self):
         with patch.object(nt5, 'identity', return_value={'name': 'replacement'}), patch.object(nt5, 'guest_action') as guest:
             with self.assertRaisesRegex(ValueError, 'identity changed'): self.session.mutate('patch', self.inv)
@@ -524,7 +593,7 @@ class PlanTests(unittest.TestCase):
                       sha256=nt5.digest(driver.read_bytes()), bytes=driver.stat().st_size)]
         files.append(dict(destination='drivers/vioserial/vioser.sys', source='/removed/original', sha256='5'*64, bytes=200))
         files += [dict(destination='patches/'+name+'.exe', source='/removed/original', sha256=HASH, bytes=10)
-                  for name in ('legacy', 'KB4500331')]
+                  for name in ('legacy', 'KB942288-v4', 'KB3072630', 'KB4500331')]
         files.append(dict(destination='tools/7za.exe', source='/removed/original', sha256='e'*64, bytes=20))
         files.append(dict(destination='tools/r2probe.exe', source='/removed/original', sha256='1'*64, bytes=30))
         files.append(dict(destination='tools/driverinstall.exe', source='/removed/original', sha256='3'*64, bytes=50))
@@ -538,10 +607,13 @@ class PlanTests(unittest.TestCase):
         self.manifest = dict(driver_trust=copy.deepcopy(TRUST), schema_version=1, profile_id='server2003r2', architecture='amd64', edition='Enterprise',
                              channel='retail', media={'cd2': {'tree_files': [r2_row]}},
                              minimum_kernel_version='5.2.3790.5583', patch_ceiling='2015-07-15', files=files,
+                             pre_wu_packages=list(nt5.PRE_WU_PACKAGES), wu_pass_timeout_seconds=28800,
                              public_update_exceptions=['KB4500331'], patches=[
                                  dict(id='LegacyUpdate-1.14.1', kind='legacy-update', path='patches/legacy.exe', reboot_after=True),
+                                 dict(id='KB942288-v4', kind='update-exe', path='patches/KB942288-v4.exe', reboot_after=True),
+                                 dict(id='KB3072630', kind='update-exe', path='patches/KB3072630.exe', reboot_after=True),
                                  dict(id='KB4500331', kind='update-exe', path='patches/KB4500331.exe', reboot_after=True)])
-        ini = '[build]\nschema_version=1\nprofile_id=server2003r2\narchitecture=amd64\nedition=Enterprise\nchannel=retail\npatch_ceiling=2015-07-15\npatch_count=2\npublic_update_exceptions=KB4500331\nwu_max_passes=20\nwu_pass_timeout_seconds=7200\nfile_count=12\n'
+        ini = '[build]\nschema_version=1\nprofile_id=server2003r2\narchitecture=amd64\nedition=Enterprise\nchannel=retail\npatch_ceiling=2015-07-15\npatch_count=4\npre_wu_packages=LegacyUpdate-1.14.1,KB942288-v4,KB3072630\npre_wu_patch_count=3\npublic_update_exceptions=KB4500331\nwu_max_passes=20\nwu_pass_timeout_seconds=28800\nfile_count=14\n'
         ini += 'hash_tool_path=tools\\7za.exe\nhash_tool_sha256=' + 'e'*64 + '\nhash_tool_bytes=20\n'
         ini += 'r2_probe_path=tools\\r2probe.exe\nr2_probe_sha256=' + '1'*64 + '\nr2_probe_bytes=30\nr2_build_number=3959\nr2_installer_sha256=' + r2_row['sha256'] + '\n'
         ini += 'driver_helper_path=tools\\driverinstall.exe\ndriver_helper_sha256=' + '3'*64 + '\ndriver_helper_bytes=50\n'
@@ -565,8 +637,18 @@ class PlanTests(unittest.TestCase):
     def test_retained_overlay_survives_deleted_original_sources(self):
         result = self.load()
         self.assertEqual(result['driver_version'], '52.73.104.12600')
-        self.assertEqual(result['required_kbs'], ['KB4500331'])
+        self.assertEqual(result['required_kbs'], ['KB3072630', 'KB4500331', 'KB942288-v4'])
         self.assertEqual(result['driver_files']['vioser.sys'], {'sha256': '5'*64, 'bytes': 200})
+
+    def test_bootstrap_prefix_and_timeout_must_match_immutable_plan(self):
+        original = self.bootstrap.read_text()
+        for before, after in [('pre_wu_patch_count=3', 'pre_wu_patch_count=1'),
+                              ('pre_wu_packages=LegacyUpdate-1.14.1,KB942288-v4,KB3072630',
+                               'pre_wu_packages=LegacyUpdate-1.14.1,KB3072630,KB942288-v4'),
+                              ('wu_pass_timeout_seconds=28800', 'wu_pass_timeout_seconds=7200')]:
+            self.bootstrap.write_text(original.replace(before, after))
+            with self.subTest(field=before), self.assertRaisesRegex(ValueError, 'differs'):
+                self.load()
 
     def test_installed_sys_pin_must_belong_to_the_original_input_manifest(self):
         self.manifest['files'] = [row for row in self.manifest['files']

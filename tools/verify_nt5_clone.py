@@ -126,7 +126,8 @@ def validate_clone(inventory, first_boot, plan, source):
     require(inventory.get('kernel') == audit['os']['kernel'] and inventory.get('caption') == audit['os']['caption'] and
             runtime['installed_kbs'] == audit['installed_kbs'] and inventory.get('regional') == audit['regional'] and
             inventory.get('r2') == audit['r2'] and inventory.get('r2_payload') == audit['r2_payload'] and
-            inventory.get('driver_setup') == audit['driver_setup'],
+            inventory.get('driver_setup') == audit['driver_setup'] and
+            runtime['windows_installer'] == audit['windows_installer'],
             'NT5 audited OS, installed updates, or regional settings changed after sealing')
     require(inventory.get('windows_update') == audit['windows_update'],
             'NT5 clone no longer preserves the source clean-scan receipt')
