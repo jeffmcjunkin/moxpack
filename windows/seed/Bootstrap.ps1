@@ -3,7 +3,7 @@
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-function Get-MoxpackVerifiedDriverSigner($Signature) {
+function Get-MoxpackVerifiedDriverSigner($Signature, [string]$ProfileId = '', [string]$CatalogSha256 = '') {
     # Windows Authenticode verification uses the native trust provider, including
     # the existing certificate chain and timestamp. Do not accept a merely
     # present certificate, ignore a failed chain, or trust a new root authority.
@@ -12,7 +12,14 @@ function Get-MoxpackVerifiedDriverSigner($Signature) {
     }
     $certificate = $Signature.SignerCertificate
     $publisher = $certificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
-    if ($publisher -notin @('Red Hat, Inc.', 'Microsoft Windows Hardware Compatibility Publisher')) {
+    # The pinned VirtIO 0.1.173-4 Server 2008 R2 catalogs spell the verified
+    # publisher without a final period. Limit that alias to those exact files;
+    # native signature/chain/timestamp and leaf-only checks still apply.
+    $legacyRedHat = $ProfileId -eq 'server2008r2' -and $publisher -eq 'Red Hat, Inc' -and $CatalogSha256 -in @(
+        '54058724f2843bb6e25b25e045e435e854465f4e3d3272d012b8325e1f3da3da', # NetKVM/2k8R2/amd64/netkvm.cat
+        '784a9358a49af5517668d94d056daf5f7bb3a8a0889dca8864740e7314ab9db0'  # vioserial/2k8R2/amd64/vioser.cat
+    )
+    if (-not $legacyRedHat -and $publisher -notin @('Red Hat, Inc.', 'Microsoft Windows Hardware Compatibility Publisher')) {
         throw ('Unexpected VirtIO catalog publisher: ' + $publisher)
     }
     foreach ($extension in $certificate.Extensions) {
@@ -20,7 +27,7 @@ function Get-MoxpackVerifiedDriverSigner($Signature) {
             throw 'Refusing to trust a certificate authority as a driver publisher'
         }
     }
-    return @{certificate=$certificate; publisher=$publisher; requires_explicit_trust=($publisher -eq 'Red Hat, Inc.')}
+    return @{certificate=$certificate; publisher=$publisher; requires_explicit_trust=($publisher -eq 'Red Hat, Inc.' -or $legacyRedHat)}
 }
 
 $destination = 'C:\ProgramData\Moxpack'
@@ -71,8 +78,9 @@ try {
         $catalogs = @(Get-ChildItem -LiteralPath $directory -Filter '*.cat')
         if ($catalogs.Count -eq 0) { throw ('Driver catalog missing: ' + $directory) }
         foreach ($catalog in $catalogs) {
+            $catalogSha256 = (Get-FileHash -LiteralPath $catalog.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             $signature = Get-AuthenticodeSignature -LiteralPath $catalog.FullName
-            $signer = Get-MoxpackVerifiedDriverSigner $signature
+            $signer = Get-MoxpackVerifiedDriverSigner $signature -ProfileId $configuration.profile_id -CatalogSha256 $catalogSha256
             $added = $false
             if ($signer.requires_explicit_trust) {
                 # Only the verified leaf from the hash-pinned ISO is admitted.
@@ -87,7 +95,7 @@ try {
             $catalogReceipts += @{
                 driver=$driver; catalog=$catalog.Name; publisher=$signer.publisher;
                 signer_thumbprint=$signer.certificate.Thumbprint; signature_status=[string]$signature.Status;
-                sha256=(Get-FileHash -LiteralPath $catalog.FullName -Algorithm SHA256).Hash.ToLowerInvariant();
+                sha256=$catalogSha256;
                 trusted_publisher_added=$added
             }
         }

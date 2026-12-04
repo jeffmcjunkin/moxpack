@@ -1,0 +1,23 @@
+{
+  "source_url": "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.173-4/virtio-win-0.1.173.iso",
+  "iso_sha256": "1df4bd30a145af448688f9a52763dfe412355834250e89cd2b2460f05643e2ad",
+  "description": "Hashes and embedded signer names extracted from the pinned original ISO. Windows must independently validate each catalog signature, chain and timestamp before allowing the legacy publisher spelling.",
+  "catalogs": [
+    {
+      "path": "NetKVM/2k8R2/amd64/netkvm.cat",
+      "sha256": "54058724f2843bb6e25b25e045e435e854465f4e3d3272d012b8325e1f3da3da",
+      "bytes": 10174,
+      "publisher": "Red Hat, Inc",
+      "signer_subject": "C=US, ST=nc, L=Raleigh, O=Red Hat, Inc, CN=Red Hat, Inc",
+      "signer_issuer": "C=US, O=DigiCert Inc, OU=www.digicert.com, CN=DigiCert Assured ID Code Signing CA-1"
+    },
+    {
+      "path": "vioserial/2k8R2/amd64/vioser.cat",
+      "sha256": "784a9358a49af5517668d94d056daf5f7bb3a8a0889dca8864740e7314ab9db0",
+      "bytes": 10599,
+      "publisher": "Red Hat, Inc",
+      "signer_subject": "C=US, ST=nc, L=Raleigh, O=Red Hat, Inc, CN=Red Hat, Inc",
+      "signer_issuer": "C=US, O=DigiCert Inc, OU=www.digicert.com, CN=DigiCert Assured ID Code Signing CA-1"
+    }
+  ]
+}
