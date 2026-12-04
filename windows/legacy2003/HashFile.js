@@ -51,13 +51,39 @@ Sha256.prototype.digest = function () {
     for(i=0;i<8;i++) { hex=(this.h[i]>>>0).toString(16);out+=('00000000'+hex).slice(-8); }
     return out;
 };
-if(typeof module!=='undefined' && module.exports) module.exports=Sha256;
+function bytesFromHex(text, count) {
+    if(typeof text !== 'string' || typeof count !== 'number' || count < 0 ||
+       count !== Math.floor(count) || count > 1048576) throw new Error('Invalid binary chunk length');
+    text = text.replace(/[ \t\r\n]/g, '');
+    if(text.length !== count * 2 || /[^0-9a-f]/i.test(text)) throw new Error('Invalid binary chunk encoding');
+    var bytes = [], i;
+    for(i = 0; i < text.length; i += 2) bytes.push(parseInt(text.substr(i, 2), 16));
+    return bytes;
+}
+if(typeof module!=='undefined' && module.exports) {
+    module.exports=Sha256;
+    module.exports.bytesFromHex=bytesFromHex;
+}
 if(typeof WScript!=='undefined') {
     try {
         if(WScript.Arguments.length!==1) throw new Error('Exactly one file path is required');
         var stream=new ActiveXObject('ADODB.Stream'),hash=new Sha256();
+        var document=new ActiveXObject('Msxml2.DOMDocument.3.0');
+        var chunk=document.createElement('bytes'),position,count,size;
+        chunk.dataType='bin.hex';
         stream.Type=1;stream.Open();stream.LoadFromFile(WScript.Arguments(0));
-        while(!stream.EOS) hash.update(new VBArray(stream.Read(1048576)).toArray());
+        size=Number(stream.Size);
+        while(!stream.EOS) {
+            position=Number(stream.Position);
+            // Classic NT5 JScript cannot wrap ADODB's SAFEARRAY(UI1) in
+            // VBArray. MSXML 3 converts that COM value without interpreting
+            // bytes as text; validate the exact resulting chunk length.
+            chunk.nodeTypedValue=stream.Read(1048576);
+            count=Number(stream.Position)-position;
+            if(count <= 0) throw new Error('Binary stream made no progress');
+            hash.update(bytesFromHex(String(chunk.text),count));
+        }
+        if(hash.bytes !== size) throw new Error('Binary stream length changed while hashing');
         stream.Close();WScript.StdOut.WriteLine(hash.digest());
     } catch(error) {
         var errorNumber = typeof error.number === 'number' ? error.number : 'unknown';

@@ -151,6 +151,20 @@ class Nt5RendererTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'new private'): self.prepare()
         self.assertEqual(before,self.inventory(self.base/'out'))
 
+    def test_binary_hex_decoder_preserves_every_byte_and_rejects_bad_chunks(self):
+        script="""const Sha=require(process.argv[1]);
+const bytes=Array.from({length:256},(_,i)=>i);
+const hex=bytes.map(i=>i.toString(16).padStart(2,'0')).join('');
+for(const text of [hex,hex.toUpperCase(),hex.slice(0,64)+'\\r\\n'+hex.slice(64)]) {
+ if(JSON.stringify(Sha.bytesFromHex(text,256))!==JSON.stringify(bytes))throw Error('byte loss');
+}
+for(const pair of [['0',1],['gg',1],['0000',1],['',-1],['',0.5],['',1048577]]) {
+ let failed=false;try{Sha.bytesFromHex(pair[0],pair[1]);}catch(e){failed=true;}
+ if(!failed)throw Error('bad chunk accepted');
+}
+"""
+        subprocess.run(['node','-e',script,str(ROOT/'windows/legacy2003/HashFile.js')],check=True)
+
     def test_hash_engine_matches_sha256_across_chunk_and_padding_boundaries(self):
         script="""const Sha=require(process.argv[1]); const crypto=require('crypto');
 for(const size of [0,1,55,56,63,64,65,1024,1048577]) {

@@ -18,6 +18,7 @@ jobs:
           $fixture = Join-Path $env:RUNNER_TEMP 'moxpack-nt5-guest-tests'
           New-Item -ItemType Directory -Path $fixture | Out-Null
           Copy-Item windows/legacy2003/* $fixture
+          ./tests/test_nt5_hash.ps1
           & cscript.exe //B //NoLogo tests/test_nt5_guest.vbs $fixture
           if ($LASTEXITCODE -ne 0) { throw 'Native NT5 guest helper tests failed' }
           $out = Join-Path $env:RUNNER_TEMP 'nt5-timeout.stdout'
