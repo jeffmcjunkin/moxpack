@@ -171,7 +171,7 @@ Function Hash(path)
     If Not fso.FileExists(path) Then Hash = ScriptHash(path) : Exit Function
     EnsureNativeHashTool
     expectedSize = CDbl(fso.GetFile(path).Size)
-    Set process = shell.Exec(Quote(root & "\tools\7za.exe") & " h -scrcSHA256 -ba -- " & Quote(path))
+    Set process = shell.Exec(Quote(root & "\tools\7za.exe") & " h -scrcSHA256 -ba -spf -- " & Quote(path))
     output = process.StdOut.ReadAll : errors = process.StdErr.ReadAll
     Do While process.Status = 0 : WScript.Sleep 20 : Loop
     If process.ExitCode <> 0 Then
