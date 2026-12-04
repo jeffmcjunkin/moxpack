@@ -14,12 +14,23 @@ import service_nt5 as nt5
 BOOT = '20261203180000.000000-480'
 SID = 'S-1-5-21-111-222-333'
 HASH = 'a' * 64
+SETUP_BOOT = '20261203170000.000000-480'
+
+
+def r2_receipt():
+    return dict(schema_version=1, profile_id='server2003r2', action='bootstrap', stage='r2-install',
+                manifest_sha256=HASH, boot_time=SETUP_BOOT, passed=True, exit_code=0, installer_sha256='2'*64)
+
+
+def r2_bytes():
+    return json.dumps(r2_receipt(), sort_keys=True, separators=(',', ':')).encode()
 
 
 def fixture():
     plan = dict(profile_id='server2003r2', manifest_sha256=HASH, input_manifest_sha256='b'*64,
                 minimum_kernel_version='5.2.3790.5583', edition='Enterprise', channel='retail',
-                driver_version='52.73.104.12600', wu_max_passes=20, wu_pass_timeout_seconds=7200,
+                driver_version='52.73.104.12600', r2_build_number=3959, r2_probe_sha256='1'*64,
+                r2_installer_sha256='2'*64, wu_max_passes=20, wu_pass_timeout_seconds=7200,
                 patches=[dict(id='LegacyUpdate-1.14.1'), dict(id='KB4500331')],
                 required_kbs=['KB4500331'], public_update_exceptions=['KB4500331'])
     wu = dict(schema_version=1, profile_id='server2003r2', action='windows-update', stage='windows-update-pass-2',
@@ -29,7 +40,11 @@ def fixture():
               complete=True, reboot_required=False, clean_scan_boot=BOOT)
     inventory = dict(schema_version=1, profile_id='server2003r2', acceptance=False, stage='ready',
                      manifest_sha256=HASH, machine_sid=SID, boot_time=BOOT, patch_index=2, patch_count=2,
-                     version='5.2.3790', service_pack=2, product_type=3, architecture='AMD64', r2_installed=1,
+                     version='5.2.3790', service_pack=2, product_type=3, architecture='AMD64',
+                     r2=dict(installed_marker=0, installed_marker_type='REG_DWORD', build_number=3959,
+                             build_number_type='REG_DWORD', sm_serverr2=3959, probe_sha256='1'*64,
+                             setup_receipt_sha256=nt5.digest(r2_bytes()), setup_boot_time=SETUP_BOOT,
+                             setup_exit_code=0, setup_manifest_sha256=HASH),
                      caption='Microsoft Windows Server 2003 R2 Enterprise x64 Edition',
                      kernel=dict(file_version='5.2.3790.5583', sha256='c'*64),
                      activation=dict(instances=1, remaining_evaluation_period=4294967295, activation_required=0),
@@ -59,11 +74,46 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(audit['os']['machine_sid'], SID)
         self.assertEqual(audit['required_kbs'], ['KB4500331'])
 
+    def test_r2_zero_marker_requires_type_native_metric_and_bound_reboot(self):
+        nt5.validate_r2_receipt(r2_receipt(), self.inv, self.plan, nt5.digest(r2_bytes()))
+        for key, value in [('installed_marker', None), ('installed_marker', False), ('installed_marker', 1),
+                           ('installed_marker_type', 'REG_SZ'), ('build_number', 3790),
+                           ('build_number_type', 'REG_SZ'), ('sm_serverr2', 0), ('sm_serverr2', True),
+                           ('sm_serverr2', -1), ('probe_sha256', 'f'*64), ('setup_exit_code', 1),
+                           ('setup_exit_code', False), ('setup_manifest_sha256', 'f'*64),
+                           ('setup_receipt_sha256', ''), ('setup_boot_time', BOOT),
+                           ('setup_boot_time', '20261204180000.000000-480')]:
+            with self.subTest(field=key, value=value):
+                changed = copy.deepcopy(self.inv)
+                changed['r2'][key] = value
+                with self.assertRaises(ValueError):
+                    nt5.validate_runtime(changed, self.plan)
+
+    def test_r2_receipt_must_prove_actual_success_for_this_installer_and_boot(self):
+        for key, value in [('schema_version', 2), ('action', 'inventory'), ('stage', 'ready'),
+                           ('passed', False), ('exit_code', 3010), ('exit_code', True),
+                           ('installer_sha256', 'f'*64), ('manifest_sha256', 'f'*64),
+                           ('boot_time', BOOT), ('profile_id', 'server2022')]:
+            with self.subTest(field=key):
+                receipt = r2_receipt()
+                receipt[key] = value
+                with self.assertRaisesRegex(ValueError, 'installer receipt'):
+                    nt5.validate_r2_receipt(receipt, self.inv, self.plan, nt5.digest(r2_bytes()))
+        with self.assertRaisesRegex(ValueError, 'installer receipt'):
+            nt5.validate_r2_receipt(r2_receipt(), self.inv, self.plan, 'f'*64)
+        receipt = r2_receipt()
+        receipt['exit_code'] = 3010
+        changed = copy.deepcopy(self.inv)
+        changed['r2']['setup_exit_code'] = 3010
+        content = json.dumps(receipt).encode()
+        changed['r2']['setup_receipt_sha256'] = nt5.digest(content)
+        nt5.validate_r2_receipt(receipt, changed, self.plan, nt5.digest(content))
+
     def test_material_audit_failures_cannot_be_downgraded(self):
         failures = [('acceptance', True), ('stage', 'patch-installing'), ('manifest_sha256', 'f'*64),
                     ('machine_sid', SID+'-1'), ('boot_time', 'unknown'), ('patch_index', 1),
                     ('version', '5.2.3800'), ('service_pack', 1), ('product_type', 2),
-                    ('architecture', 'x86'), ('r2_installed', 0), ('caption', 'Standard'), ('hotfix_ids', [])]
+                    ('architecture', 'x86'), ('r2', {}), ('caption', 'Standard'), ('hotfix_ids', [])]
         for key, value in failures:
             with self.subTest(key=key):
                 old = self.inv[key]; self.inv[key] = value
@@ -271,14 +321,18 @@ class PlanTests(unittest.TestCase):
         files += [dict(destination='patches/'+name+'.exe', source='/removed/original', sha256=HASH, bytes=10)
                   for name in ('legacy', 'KB4500331')]
         files.append(dict(destination='tools/7za.exe', source='/removed/original', sha256='e'*64, bytes=20))
+        files.append(dict(destination='tools/r2probe.exe', source='/removed/original', sha256='1'*64, bytes=30))
         self.manifest = dict(schema_version=1, profile_id='server2003r2', architecture='amd64', edition='Enterprise',
-                             channel='retail', minimum_kernel_version='5.2.3790.5583', patch_ceiling='2015-07-15', files=files,
+                             channel='retail', media={'cd2': {'tree_files': [dict(path='CMPNENTS/R2/SETUP2.EXE', sha256='2'*64, bytes=40)]}},
+                             minimum_kernel_version='5.2.3790.5583', patch_ceiling='2015-07-15', files=files,
                              public_update_exceptions=['KB4500331'], patches=[
                                  dict(id='LegacyUpdate-1.14.1', kind='legacy-update', path='patches/legacy.exe', reboot_after=True),
                                  dict(id='KB4500331', kind='update-exe', path='patches/KB4500331.exe', reboot_after=True)])
-        ini = '[build]\nschema_version=1\nprofile_id=server2003r2\narchitecture=amd64\nedition=Enterprise\nchannel=retail\npatch_ceiling=2015-07-15\npatch_count=2\npublic_update_exceptions=KB4500331\nwu_max_passes=20\nwu_pass_timeout_seconds=7200\nfile_count=4\n'
+        ini = '[build]\nschema_version=1\nprofile_id=server2003r2\narchitecture=amd64\nedition=Enterprise\nchannel=retail\npatch_ceiling=2015-07-15\npatch_count=2\npublic_update_exceptions=KB4500331\nwu_max_passes=20\nwu_pass_timeout_seconds=7200\nfile_count=6\n'
         ini += 'hash_tool_path=tools\\7za.exe\nhash_tool_sha256=' + 'e'*64 + '\nhash_tool_bytes=20\n'
-        for index, row in enumerate(files):
+        ini += 'r2_probe_path=tools\\r2probe.exe\nr2_probe_sha256=' + '1'*64 + '\nr2_probe_bytes=30\nr2_build_number=3959\nr2_installer_sha256=' + '2'*64 + '\n'
+        packaged = files + [dict(destination='R2/CMPNENTS/R2/SETUP2.EXE', sha256='2'*64, bytes=40)]
+        for index, row in enumerate(packaged):
             ini += '\n[file%d]\npath=%s\nsha256=%s\nbytes=%s\n' % (index, row['destination'].replace('/', '\\'), row['sha256'], row['bytes'])
         for index, row in enumerate(self.manifest['patches']):
             ini += '\n[patch%d]\n' % index
@@ -315,6 +369,21 @@ class PlanTests(unittest.TestCase):
         self.bootstrap.write_text(original)
         self.manifest['files'] = [row for row in self.manifest['files'] if row['destination'] != 'tools/7za.exe']
         with self.assertRaisesRegex(ValueError, 'hashing tool'):
+            self.load()
+
+    def test_r2_probe_and_original_installer_bindings_cannot_drift(self):
+        original = self.bootstrap.read_text()
+        for before, after in [('r2_probe_path=tools\\r2probe.exe', 'r2_probe_path=other.exe'),
+                              ('r2_probe_sha256=' + '1'*64, 'r2_probe_sha256=' + 'f'*64),
+                              ('r2_probe_bytes=30', 'r2_probe_bytes=31'),
+                              ('r2_build_number=3959', 'r2_build_number=3790'),
+                              ('r2_installer_sha256=' + '2'*64, 'r2_installer_sha256=' + 'f'*64)]:
+            self.bootstrap.write_text(original.replace(before, after))
+            with self.subTest(field=before.split('=')[0]), self.assertRaisesRegex(ValueError, 'R2'):
+                self.load()
+        self.bootstrap.write_text(original)
+        self.manifest['media']['cd2']['tree_files'][0]['sha256'] = 'f'*64
+        with self.assertRaisesRegex(ValueError, 'original CD2'):
             self.load()
 
 

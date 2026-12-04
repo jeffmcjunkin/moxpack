@@ -13,6 +13,7 @@ import tempfile
 import urllib.parse
 import urllib.request
 from render_nt5 import prepare as render, read_private
+from build_nt5_probe import build_probe
 
 ROOT = Path(__file__).resolve().parents[1]
 BOOT_IMAGE = 'MOXBOOT.BIN'
@@ -35,6 +36,18 @@ def checked(path, row):
             or path.stat().st_size != row['bytes'] or digest(path) != row['sha256']):
         raise ValueError('NT5 input differs from its pinned bytes: ' + path.name)
     return path
+
+
+def select_media(media, lock):
+    channel = media.get('channel')
+    if media.get('edition') != 'Enterprise' or channel not in ('retail', 'volume'):
+        raise ValueError('NT5 requires Enterprise x64 SP2 media with an explicit retail or volume channel')
+    rows = lock['media'][channel]
+    if any(rows[disc].get('edition') != 'Enterprise' or rows[disc].get('channel') != channel
+           for disc in ('cd1', 'cd2')):
+        raise ValueError('NT5 media pins do not match the selected edition and channel')
+    original = {disc: checked(media[disc + '_path'], rows[disc]) for disc in ('cd1', 'cd2')}
+    return rows, original
 
 
 def allowed_download(url):
@@ -242,20 +255,22 @@ def prepare(config, run_dir, vmid, password):
         raise ValueError('NT5 preparation requires 7zz or 7z on the build runner')
     lock = json.loads((ROOT / 'patches/nt5.json').read_text())
     media = config.get('media', {}).get('server2003r2', {})
-    if media.get('edition') != 'Enterprise' or media.get('channel') != 'retail':
-        raise ValueError('The tested NT5 profile requires Enterprise x64 SP2 retail/MSDN media')
+    media_rows, original = select_media(media, lock)
     key = read_private(media['product_key_file'], 'Server 2003 R2 installation key')
-    original = {disc: checked(media[disc + '_path'], lock['media'][disc]) for disc in ('cd1', 'cd2')}
     work = Path(run_dir) / 'nt5'
     work.mkdir(mode=0o700)
+    probe = build_probe(work / 'r2_probe')
     cache = ROOT / '.state/nt5-cache'
     manifest = {key: lock[key] for key in ('schema_version', 'profile_id', 'patch_ceiling', 'minimum_kernel_version')}
-    manifest.update(architecture='amd64', edition='Enterprise', channel='retail',
+    manifest.update(architecture='amd64', edition='Enterprise', channel=media['channel'],
                     computer_name='NT5-' + str(vmid), media={}, files=[], patches=[])
+    manifest['r2_probe_build'] = {'receipt_path': str(probe['receipt_path']),
+                                  'receipt_sha256': digest(probe['receipt_path']),
+                                  'sha256': probe['sha256'], 'bytes': probe['bytes']}
     for disc, iso in original.items():
         tree = work / disc
         extract_iso(iso, tree, work / 'extract.log')
-        manifest['media'][disc] = dict(lock['media'][disc], source=str(iso), tree_files=tree_manifest(tree))
+        manifest['media'][disc] = dict(media_rows[disc], source=str(iso), tree_files=tree_manifest(tree))
     assets = {name: fetch(row, cache) for name, row in lock['assets'].items()}
     for name in ('virtio_nt5', 'qga_iso'):
         extract_iso(assets[name], work / name, work / 'extract.log')
@@ -272,6 +287,7 @@ def prepare(config, run_dir, vmid, password):
         manifest['files'].append({'source': str(source), 'destination': destination,
                                   'bytes': source.stat().st_size, 'sha256': digest(source)})
 
+    add(probe['path'], 'tools/r2probe.exe')
     executable = find_file(hash_tool, 'x64/7za.exe')
     license_file = find_file(hash_tool, 'License.txt')
     checked(executable, lock['assets']['hash_tool']['executable'])

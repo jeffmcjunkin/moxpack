@@ -47,17 +47,26 @@ architecture, and retail/volume/OEM media channel. Newer Windows Server generic
 KMS setup keys do not apply. The key and generated installation media remain in
 private ignored storage, and are redacted from ordinary build output.
 
-The initial automated profile targets **Enterprise x64 SP2 retail/MSDN**. Its
-two original-media SHA-256 pins are in `patches/nt5.json`; other editions and
-channels need a separately reviewed media profile. On the Linux runner, install
-`xorriso` and `7z`/`7zz`, then configure these private entries:
+The automated profile targets **Enterprise x64 SP2**, with separate original
+media pins for **retail/MSDN** and **Volume License** in `patches/nt5.json`.
+Select `retail` or `volume` to match the key's type in Visual Studio. The x64
+product entry is separate from the entry without `x64` in its name. Setup must
+receive a key matching the actual media; renaming an ISO does not change its
+channel. Microsoft documents these [media and key matching requirements](https://learn.microsoft.com/en-us/troubleshoot/windows-server/licensing-and-activation/change-volume-licensing-product-key).
+
+The volume CD1 is `en_win_srv_2003_r2_enterprise_x64_with_sp2_vl_cd1_x13-48614.iso`;
+the retail CD1 is `en_win_srv_2003_r2_enterprise_x64_with_sp2_cd1_x13-06188.iso`.
+Their matching SP2 CD2 images contain identical bytes, checked against the same
+hash. Other editions and channels need a separately reviewed media profile.
+On the Linux runner, install `xorriso`, `7z`/`7zz`, Clang and LLD (`clang` and
+`lld-link` on `PATH`), then configure these private entries for volume media:
 
 ```json
 "server2003r2": {
   "edition": "Enterprise",
-  "channel": "retail",
-  "cd1_path": "/private/en_win_srv_2003_r2_enterprise_x64_with_sp2_cd1_x13-06188.iso",
-  "cd2_path": "/private/en_win_srv_2003_r2_enterprise_x64_with_sp2_cd2_x13-68588.iso",
+  "channel": "volume",
+  "cd1_path": "/private/en_win_srv_2003_r2_enterprise_x64_with_sp2_vl_cd1_x13-48614.iso",
+  "cd2_path": "/private/en_win_srv_2003_r2_enterprise_x64_with_sp2_vl_cd2_x13-68588.iso",
   "product_key_file": "/private/server2003r2-key.txt"
 }
 ```
@@ -72,6 +81,12 @@ storage and an inbox Intel e1000 driver. No console setup steps are expected.
 
 The separate NT5 provisioner uses the QEMU guest agent and Windows Script Host;
 it does not require installing PowerShell or enabling WinRM on Server 2003.
+Clang and LLD run only on the build host to compile the small R2 detection helper
+from repository source. The build retains its source, toolchain and executable
+hashes and checks its NT5-compatible imports. R2 completion requires a successful
+original Disc 2 installer receipt, a later boot, the expected setup registry
+values, and Microsoft's native R2 system metric. The source audit and fresh clone
+both retain and verify that evidence.
 Payload hashing uses the pinned x64 console executable from the official
 [7-Zip Extra release](https://www.7-zip.org/download.html). Its archive and
 executable are checked against SHA-256 pins during media preparation; the guest

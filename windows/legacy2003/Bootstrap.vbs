@@ -215,6 +215,64 @@ Function MachineSid()
     If matches <> 1 Then Fail "Exactly one built-in Administrator SID is required"
 End Function
 
+Function RequiredDword(registry, key, name)
+    Dim names, types, code, i, found, result
+    code = registry.EnumValues(&H80000002,key,names,types)
+    If code <> 0 Or IsNull(names) Then Err.Raise vbObjectError+220, , "R2 registry key is absent or unreadable"
+    found = False
+    For i = 0 To UBound(names)
+        If LCase(names(i)) = LCase(name) Then
+            If types(i) <> 4 Then Err.Raise vbObjectError+221, , "R2 registry evidence must be REG_DWORD"
+            found = True
+        End If
+    Next
+    If Not found Then Err.Raise vbObjectError+222, , "R2 registry value is absent"
+    code = registry.GetDWORDValue(&H80000002,key,name,result)
+    If code <> 0 Or IsNull(result) Or IsEmpty(result) Then Err.Raise vbObjectError+223, , "R2 registry value could not be measured"
+    RequiredDword = result
+End Function
+
+Function ParseR2Metric(text)
+    Dim expression, matches, metric
+    Set expression = New RegExp
+    expression.Pattern = "^\{""schema_version"":1,""sm_serverr2"":([0-9]{1,10})\}$"
+    Set matches = expression.Execute(text)
+    If matches.Count <> 1 Then Err.Raise vbObjectError+224, , "R2 probe returned invalid evidence"
+    metric = CDbl(matches(0).SubMatches(0))
+    If metric <= 0 Or metric > 2147483647 Then Err.Raise vbObjectError+225, , "Native system metric does not identify Server 2003 R2"
+    ParseR2Metric = CLng(metric)
+End Function
+
+Function R2EvidenceJson()
+    Dim registry, key, marker, build, process, output, errors, path, metric
+    If Value(state,"state.r2_setup_manifest_sha256","") <> Hash(root & "\bootstrap.ini") Then Fail "R2 installer receipt belongs to another manifest"
+    If Value(state,"state.r2_setup_exit_code","") <> "0" And Value(state,"state.r2_setup_exit_code","") <> "3010" Then Fail "R2 installer did not succeed"
+    If Not WuMatches("^[0-9]{14}\.[0-9]{6}[+-][0-9]{3}$",Value(state,"state.r2_setup_boot","")) Then Fail "R2 installer boot evidence is absent"
+    If BootTime() = state("state.r2_setup_boot") Then Fail "R2 completion requires a new normal boot"
+    If Not WuMatches("^[a-f0-9]{64}$",Value(state,"state.r2_setup_receipt_sha256","")) Then Fail "R2 installer receipt binding is absent"
+    If Hash(root & "\r2-install.json") <> state("state.r2_setup_receipt_sha256") Then Fail "R2 installer receipt changed"
+    Set registry = GetObject("winmgmts:{impersonationLevel=impersonate}!\\.\root\default:StdRegProv")
+    key = "SOFTWARE\Microsoft\Windows\CurrentVersion\R2Setup"
+    marker = RequiredDword(registry,key,"Installed")
+    build = RequiredDword(registry,key,"R2BuildNumber")
+    ' Original SP2 SETUP2's final completion stage writes Installed=0, not 1.
+    ' The marker alone is insufficient: bind successful setup, reboot and the
+    ' documented native SM_SERVERR2 measurement as independent requirements.
+    If marker <> 0 Or build <> CLng(config("build.r2_build_number")) Then Fail "R2 completion registry evidence differs"
+    If Value(config,"build.r2_probe_path","") <> "tools\r2probe.exe" Then Fail "Unexpected R2 probe path"
+    path = root & "\tools\r2probe.exe"
+    If Not fso.FileExists(path) Then Fail "Pinned R2 probe is missing"
+    If CDbl(fso.GetFile(path).Size) <> CDbl(config("build.r2_probe_bytes")) Then Fail "R2 probe size differs"
+    If Hash(path) <> config("build.r2_probe_sha256") Then Fail "R2 probe SHA-256 differs"
+    Set process = shell.Exec(Quote(path))
+    output = process.StdOut.ReadAll : errors = process.StdErr.ReadAll
+    Do While process.Status = 0 : WScript.Sleep 20 : Loop
+    If process.ExitCode <> 0 Or Len(errors) <> 0 Then Fail "Native R2 probe failed"
+    If Right(output,2) = vbCrLf Then output = Left(output,Len(output)-2)
+    metric = ParseR2Metric(output)
+    R2EvidenceJson = "{""installed_marker"":" & marker & ",""installed_marker_type"":""REG_DWORD"",""build_number"":" & build & ",""build_number_type"":""REG_DWORD"",""sm_serverr2"":" & metric & ",""probe_sha256"":" & Json(config("build.r2_probe_sha256")) & ",""setup_receipt_sha256"":" & Json(state("state.r2_setup_receipt_sha256")) & ",""setup_boot_time"":" & Json(state("state.r2_setup_boot")) & ",""setup_exit_code"":" & CLng(state("state.r2_setup_exit_code")) & ",""setup_manifest_sha256"":" & Json(state("state.r2_setup_manifest_sha256")) & "}"
+End Function
+
 Sub VerifyPayload()
     Dim i, section, path
     For i = 0 To CLng(config("build.file_count"))-1
@@ -264,8 +322,12 @@ Sub Bootstrap()
     ' Original R2Setup.chm requires cmd /c to wait for setup and documents /sr
     ' to suppress its reboot; only NormalReboot owns the continuation boundary.
     code = shell.Run("cmd.exe /d /s /c " & Quote(Quote(root & "\R2\CMPNENTS\R2\SETUP2.EXE") & " /q /a /sr"), 0, True)
-    Receipt "r2-install", ",""exit_code"":" & CStr(code)
+    Receipt "r2-install", ",""passed"":" & WuBool(code=0 Or code=3010) & ",""exit_code"":" & CStr(code) & ",""installer_sha256"":" & Json(config("build.r2_installer_sha256"))
     If code <> 0 And code <> 3010 Then Fail "R2 component installation failed"
+    state("state.r2_setup_exit_code") = CStr(code)
+    state("state.r2_setup_boot") = BootTime()
+    state("state.r2_setup_receipt_sha256") = Hash(root & "\r2-install.json")
+    state("state.r2_setup_manifest_sha256") = Hash(root & "\bootstrap.ini")
     SaveState "qga-installing"
     code = shell.Run("msiexec.exe /i " & Quote(root & "\packages\qga.msi") & " /qn /norestart /l*v " & Quote(root & "\qga-install.log"), 0, True)
     Receipt "qga-install", ",""exit_code"":" & CStr(code)
@@ -274,13 +336,13 @@ Sub Bootstrap()
 End Sub
 
 Sub ResumeBoot()
-    Dim stage, service, ready, count
+    Dim stage, service, ready, count, r2
     stage = Value(state, "state.stage", "")
     If stage = "sealed" Then FirstBoot : Exit Sub
     If stage <> "bootstrap-reboot" And stage <> "patch-reboot" And stage <> "windows-update-reboot" And stage <> "audit-reboot" Then Fail "No completed operation authorizes resume"
     If BootTime() = Value(state, "state.previous_boot", "") Then Fail "Expected a new boot before resuming"
     If stage = "bootstrap-reboot" Then
-        If Reg("HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\R2Setup\Installed", 0) <> 1 Then Fail "R2 component installation did not persist"
+        r2 = R2EvidenceJson()
         ready = False
         For count = 1 To 36
             For Each service In wmi.ExecQuery("SELECT State,StartMode,ExitCode FROM Win32_Service WHERE Name='QEMU-GA'")
@@ -404,7 +466,8 @@ Sub Readiness()
 End Sub
 
 Sub Inventory()
-    Dim os, row, fixes, separator, text, service, signedDrivers, activation, count, qga, info, kernel, regional, pending, wu
+    Dim os, row, fixes, separator, text, service, signedDrivers, activation, count, qga, info, kernel, regional, pending, wu, r2
+    r2 = R2EvidenceJson()
     fixes = "[" : separator = ""
     For Each row In wmi.ExecQuery("SELECT HotFixID FROM Win32_QuickFixEngineering")
         If Not IsNull(row.HotFixID) Then
@@ -440,7 +503,7 @@ Sub Inventory()
     kernel = "{""file_version"":" & Json(fso.GetFileVersion(kernel)) & ",""sha256"":" & Json(Hash(kernel)) & "}"
     wu = "{""pass"":" & CLng(Value(state,"state.wu_pass","0")) & ",""complete"":" & WuBool(Value(state,"state.wu_complete","0")="1") & ",""clean_scan_boot"":" & Json(Value(state,"state.wu_clean_scan_boot","")) & ",""receipt_sha256"":" & Json(Value(state,"state.wu_receipt_sha256","")) & "}"
     For Each os In wmi.ExecQuery("SELECT Caption,Version,ServicePackMajorVersion,ProductType,LastBootUpTime FROM Win32_OperatingSystem")
-        text = "{""schema_version"":1,""profile_id"":""server2003r2"",""acceptance"":false,""stage"":" & Json(Value(state,"state.stage","")) & ",""architecture"":" & Json(shell.ExpandEnvironmentStrings("%PROCESSOR_ARCHITECTURE%")) & ",""caption"":" & Json(os.Caption) & ",""version"":" & Json(os.Version) & ",""service_pack"":" & os.ServicePackMajorVersion & ",""product_type"":" & os.ProductType & ",""boot_time"":" & Json(os.LastBootUpTime) & ",""machine_sid"":" & Json(MachineSid()) & ",""manifest_sha256"":" & Json(Hash(root & "\bootstrap.ini")) & ",""patch_index"":" & CLng(Value(state,"state.patch_index","0")) & ",""patch_count"":" & CLng(config("build.patch_count")) & ",""hotfix_ids"":" & fixes & ",""r2_installed"":" & NumberJson(Reg("HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\R2Setup\Installed",Null)) & ",""kernel"":" & kernel & ",""activation"":" & activation & ",""regional"":" & regional & ",""pending_reboot"":" & pending & ",""qga"":" & qga & ",""signed_vioserial"":" & signedDrivers & ",""windows_update"":" & wu & ",""cleanup"":" & CleanupJson() & "}"
+        text = "{""schema_version"":1,""profile_id"":""server2003r2"",""acceptance"":false,""stage"":" & Json(Value(state,"state.stage","")) & ",""architecture"":" & Json(shell.ExpandEnvironmentStrings("%PROCESSOR_ARCHITECTURE%")) & ",""caption"":" & Json(os.Caption) & ",""version"":" & Json(os.Version) & ",""service_pack"":" & os.ServicePackMajorVersion & ",""product_type"":" & os.ProductType & ",""boot_time"":" & Json(os.LastBootUpTime) & ",""machine_sid"":" & Json(MachineSid()) & ",""manifest_sha256"":" & Json(Hash(root & "\bootstrap.ini")) & ",""patch_index"":" & CLng(Value(state,"state.patch_index","0")) & ",""patch_count"":" & CLng(config("build.patch_count")) & ",""hotfix_ids"":" & fixes & ",""r2"":" & r2 & ",""kernel"":" & kernel & ",""activation"":" & activation & ",""regional"":" & regional & ",""pending_reboot"":" & pending & ",""qga"":" & qga & ",""signed_vioserial"":" & signedDrivers & ",""windows_update"":" & wu & ",""cleanup"":" & CleanupJson() & "}"
         WriteText root & "\inventory.json", text
         WScript.StdOut.WriteLine text
         Exit Sub

@@ -75,6 +75,12 @@ class Nt5RendererTests(unittest.TestCase):
         self.assertIn('hash_tool_path=tools\\7za.exe', (payload/'bootstrap.ini').read_text())
         self.assertIn('hash_tool_sha256=' + tool['sha256'], (payload/'bootstrap.ini').read_text())
         self.assertIn('hash_tool_bytes=' + str(tool['bytes']), (payload/'bootstrap.ini').read_text())
+        probe = next(row for row in self.manifest['files'] if row['destination'] == 'tools/r2probe.exe')
+        self.assertIn('r2_probe_path=tools\\r2probe.exe', (payload/'bootstrap.ini').read_text())
+        self.assertIn('r2_probe_sha256=' + probe['sha256'], (payload/'bootstrap.ini').read_text())
+        self.assertIn('r2_build_number=3959', (payload/'bootstrap.ini').read_text())
+        self.assertIn('r2_installer_sha256=' + render.digest(self.cd2/'CMPNENTS/R2/SETUP2.EXE'),
+                      (payload/'bootstrap.ini').read_text())
         for row in proof['payload']:
             self.assertEqual(render.digest(payload/row['path']),row['sha256'])
             self.assertNotIn('private/',row['path'])
@@ -100,7 +106,7 @@ class Nt5RendererTests(unittest.TestCase):
         self.assertEqual(self.inventory(self.base/'a'),self.inventory(self.base/'b'))
 
     def test_native_hashing_tool_and_license_are_required(self):
-        for name in ('tools/7za.exe', 'tools/7zip-license.txt'):
+        for name in ('tools/7za.exe', 'tools/7zip-license.txt', 'tools/r2probe.exe'):
             manifest = copy.deepcopy(self.manifest)
             manifest['files'] = [row for row in manifest['files'] if row['destination'] != name]
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'hashing tools'):

@@ -1,5 +1,6 @@
 """Exercise private media integrity and preservation with a real ISO round trip."""
 import hashlib
+import copy
 import json
 from pathlib import Path
 import shutil
@@ -15,6 +16,36 @@ import prepare_nt5 as media
 
 
 class MediaTests(unittest.TestCase):
+    def test_selected_channel_rejects_the_other_channels_cd1(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            lock = {'media': {}}
+            for channel in ('retail', 'volume'):
+                rows = {}
+                for disc, data in [('cd1', channel.encode()), ('cd2', b'shared R2 components')]:
+                    path = root / (channel + '-' + disc + '.iso')
+                    path.write_bytes(data)
+                    rows[disc] = {'edition': 'Enterprise', 'channel': channel,
+                                  'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+                lock['media'][channel] = rows
+            for channel in ('retail', 'volume'):
+                config = {'edition': 'Enterprise', 'channel': channel,
+                          'cd1_path': root / (channel + '-cd1.iso'),
+                          'cd2_path': root / 'retail-cd2.iso'}
+                rows, selected = media.select_media(config, lock)
+                self.assertEqual(rows, lock['media'][channel])
+                self.assertEqual(selected['cd1'], config['cd1_path'])
+                config['cd1_path'] = root / (('volume' if channel == 'retail' else 'retail') + '-cd1.iso')
+                with self.assertRaisesRegex(ValueError, 'pinned bytes'):
+                    media.select_media(config, lock)
+            for change in ({'channel': 'oem'}, {'channel': None}, {'edition': 'Standard'}):
+                with self.assertRaisesRegex(ValueError, 'explicit retail or volume'):
+                    media.select_media(dict(config, **change), lock)
+            wrong_lock = copy.deepcopy(lock)
+            wrong_lock['media']['volume']['cd2']['channel'] = 'retail'
+            with self.assertRaisesRegex(ValueError, 'pins do not match'):
+                media.select_media(config, wrong_lock)
+
     def test_pinned_inputs_reject_corruption_wrong_size_and_links(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / 'original.iso'

@@ -107,6 +107,21 @@ def load_plan(manifest_path, bootstrap_path):
             ini.get('build', 'hash_tool_sha256') == hash_tool['sha256'] and
             ini.getint('build', 'hash_tool_bytes') == hash_tool['bytes'],
             'Native hashing tool differs from the immutable input plan')
+    probe = next((row for row in manifest.get('files', [])
+                  if row.get('destination') == 'tools/r2probe.exe'), None)
+    require(probe is not None and ini.get('build', 'r2_probe_path') == r'tools\r2probe.exe' and
+            ini.get('build', 'r2_probe_sha256') == probe['sha256'] and
+            ini.getint('build', 'r2_probe_bytes') == probe['bytes'] and
+            ini.getint('build', 'r2_build_number') == 3959,
+            'Native R2 probe or expected R2 build differs from the immutable plan')
+    installers = [row for row in manifest.get('media', {}).get('cd2', {}).get('tree_files', [])
+                  if row.get('path', '').casefold() == 'cmpnents/r2/setup2.exe']
+    require(len(installers) == 1, 'Original R2 installer must have one pinned CD2 inventory entry')
+    installer = installers[0]
+    packaged = [value for name, value in files.items() if name.casefold() == 'r2/cmpnents/r2/setup2.exe']
+    require(packaged == [(installer['sha256'], installer['bytes'])] and
+            ini.get('build', 'r2_installer_sha256') == installer['sha256'],
+            'R2 installer differs from the original CD2 inventory')
     for patch in patches:
         require(patch['path'] in files, 'NT5 patch lacks an immutable payload hash')
     max_passes = ini.getint('build', 'wu_max_passes')
@@ -122,6 +137,8 @@ def load_plan(manifest_path, bootstrap_path):
             'input_manifest_sha256': digest(json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode()),
             'minimum_kernel_version': manifest['minimum_kernel_version'], 'edition': manifest['edition'],
             'channel': manifest['channel'], 'patches': patches, 'required_kbs': sorted(set(required + ids[1:])),
+            'r2_build_number': 3959, 'r2_probe_sha256': probe['sha256'],
+            'r2_installer_sha256': installer['sha256'],
             'public_update_exceptions': exceptions, 'driver_version': match.group(1),
             'wu_max_passes': max_passes, 'wu_pass_timeout_seconds': pass_timeout}
 
@@ -183,7 +200,7 @@ def guest_action(config, prefix, action, deadline, *, read_only=False):
 
 
 def read_guest_file(config, prefix, name):
-    require(name in ('inventory.json', 'windows-update.json', 'audit.json', 'first-boot.json', 'private\\seal-approval.ini') or
+    require(name in ('inventory.json', 'windows-update.json', 'audit.json', 'first-boot.json', 'r2-install.json', 'private\\seal-approval.ini') or
             re.fullmatch(r'(?:patch-\d+|reboot-request|seal-request|audit-reboot)\.json', name),
             'Unsupported NT5 evidence filename')
     query = urllib.parse.urlencode({'file': ROOT + '\\' + name, 'decode': 0, 'count': 800000})
@@ -293,11 +310,39 @@ def validate_wu(receipt, inventory, plan, content_hash, *, require_clean=False):
                 'NT5 requires a clean public-update scan on the audited boot')
 
 
+def validate_r2(inventory, plan):
+    r2 = inventory.get('r2', {})
+    require(type(r2.get('installed_marker')) is int and r2['installed_marker'] == 0 and
+            r2.get('installed_marker_type') == 'REG_DWORD' and
+            type(r2.get('build_number')) is int and r2['build_number'] == plan['r2_build_number'] and
+            r2.get('build_number_type') == 'REG_DWORD', 'NT5 R2 completion registry evidence differs')
+    require(type(r2.get('sm_serverr2')) is int and 0 < r2['sm_serverr2'] <= 2147483647 and
+            r2.get('probe_sha256') == plan['r2_probe_sha256'], 'NT5 native metric does not prove R2')
+    require(r2.get('setup_manifest_sha256') == plan['manifest_sha256'] and
+            SHA256.fullmatch(r2.get('setup_receipt_sha256', '')) is not None and
+            type(r2.get('setup_exit_code')) is int and r2['setup_exit_code'] in (0, 3010) and
+            boot_time(r2.get('setup_boot_time')) < boot_time(inventory['boot_time']),
+            'NT5 R2 installation lacks a successful manifest-bound receipt and later boot')
+    return r2
+
+
+def validate_r2_receipt(receipt, inventory, plan, content_hash):
+    r2 = validate_r2(inventory, plan)
+    require(receipt.get('schema_version') == 1 and receipt.get('profile_id') == PROFILE and
+            receipt.get('action') == 'bootstrap' and receipt.get('stage') == 'r2-install' and
+            receipt.get('passed') is True and receipt.get('manifest_sha256') == plan['manifest_sha256'] and
+            receipt.get('installer_sha256') == plan['r2_installer_sha256'] and
+            type(receipt.get('exit_code')) is int and receipt['exit_code'] == r2['setup_exit_code'] and
+            receipt.get('boot_time') == r2['setup_boot_time'] and
+            content_hash == r2['setup_receipt_sha256'], 'NT5 original R2 installer receipt differs')
+
+
 def validate_runtime(inventory, plan):
     """Validate actual runtime facts shared by the source and a fresh clone."""
     require(inventory.get('version') == '5.2.3790' and inventory.get('service_pack') == 2 and
-            inventory.get('product_type') == 3 and inventory.get('architecture', '').lower() == 'amd64' and
-            inventory.get('r2_installed') == 1, 'NT5 guest is not the required Server 2003 R2 x64 SP2 member server')
+            inventory.get('product_type') == 3 and inventory.get('architecture', '').lower() == 'amd64',
+            'NT5 guest is not the required Server 2003 R2 x64 SP2 member server')
+    r2 = validate_r2(inventory, plan)
     caption = inventory.get('caption', '')
     require(plan['edition'].lower() in caption.lower() and 'eval' not in caption.lower(), 'NT5 installed edition differs')
     kernel = inventory.get('kernel', {})
@@ -331,7 +376,7 @@ def validate_runtime(inventory, plan):
     return {'os': {'caption': caption, 'version': inventory['version'], 'architecture': 'amd64',
                    'edition': plan['edition'], 'channel': plan['channel'], 'service_pack': 2,
                    'machine_sid': inventory['machine_sid'], 'boot_time': inventory['boot_time'], 'kernel': kernel},
-            'activation': activation, 'regional': regional, 'pending_reboot': pending,
+            'r2': r2, 'activation': activation, 'regional': regional, 'pending_reboot': pending,
             'qga': qga, 'signed_vioserial': drivers, 'installed_kbs': sorted(set(kbs)),
             'required_kbs': plan['required_kbs'], 'public_update_exceptions': plan['public_update_exceptions']}
 
@@ -407,6 +452,14 @@ class Session:
         validate_inventory_base(value, self.plan, self.source_sid)
         content = self.read('inventory.json', deadline=deadline)
         require(json.loads(content) == value, 'NT5 inventory changed between execution and file evidence')
+        r2_bytes = self.read('r2-install.json', deadline=deadline)
+        validate_r2_receipt(json.loads(r2_bytes), value, self.plan, digest(r2_bytes))
+        retained = self.output / 'r2-install.json'
+        if retained.exists():
+            require(retained.read_bytes() == r2_bytes, 'NT5 original R2 installer receipt changed during servicing')
+        else:
+            retained.write_bytes(r2_bytes)
+            retained.chmod(0o600)
         self.last_inventory_bytes = content
         return value
 
@@ -433,7 +486,7 @@ class Session:
                 value = self.inventory(deadline=deadline)
                 require(value.get('stage') == 'ready' and value.get('boot_time') == status['boot_time'],
                         'NT5 inventory changed after the ready observation')
-                require(value.get('r2_installed') == 1 and value.get('qga', {}).get('state') == 'Running',
+                require(value.get('qga', {}).get('state') == 'Running',
                         'NT5 unattended bootstrap did not establish R2 and QGA')
                 return value
             require(status.get('stage') in ('bootstrap', 'bootstrap-reboot', 'r2-installing', 'r2-reboot', 'qga-installing',

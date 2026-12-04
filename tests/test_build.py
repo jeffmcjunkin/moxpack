@@ -376,6 +376,21 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(build.template_directory('server2003r2').name, 'windows-nt5')
             self.assertEqual(build.template_directory('server2008r2').name, 'windows')
 
+    def test_nt5_input_receipt_uses_the_verified_media_channel(self):
+        config = json.loads((ROOT / 'config.example.json').read_text())
+        for channel in ('retail', 'volume'):
+            with self.subTest(channel=channel), tempfile.TemporaryDirectory() as temporary:
+                run = Path(temporary)
+                manifest = run / 'manifest.json'
+                manifest.write_text(json.dumps({'edition': 'Enterprise', 'channel': channel}))
+                with patch.object(build, 'load_module') as loader:
+                    loader.return_value.prepare.return_value = {'nt5_manifest': str(manifest)}
+                    build.prepare_nt5(config, run, 'fixture-password')
+                receipt = json.loads((run / 'input-manifest.json').read_text())
+                self.assertEqual((receipt['edition'], receipt['channel']), ('Enterprise', channel))
+                self.assertTrue(receipt['private_installation_key'])
+                self.assertNotIn('fixture-password', (run / 'input-manifest.json').read_text())
+
     def test_nt5_private_iso_cannot_overwrite_an_existing_volume(self):
         with tempfile.TemporaryDirectory() as temporary:
             config = {'proxmox_node': 'pve', 'proxmox_iso_storage_pool': 'local'}

@@ -483,10 +483,12 @@ def prepare_nt5(config, run_dir, password=None):
                   vm_disk_size=config.get('nt5_disk_size', '40G'), vm_id=masters['server2003r2'],
                   vm_name='moxpack-server2003r2', artifact_dir=str(run_dir))
     values.update(helper.prepare(config, run_dir, values['vm_id'], password))
+    prepared_manifest = json.loads(Path(values['nt5_manifest']).read_text())
     private_json(run_dir / 'credentials.json', {'username': 'Administrator', 'password': password})
     private_json(run_dir / 'build.pkrvars.json', values)
     private_json(run_dir / 'input-manifest.json', {
-        'profile': profiles()['server2003r2'], 'edition': 'Enterprise', 'channel': 'retail',
+        'profile': profiles()['server2003r2'],
+        'edition': prepared_manifest['edition'], 'channel': prepared_manifest['channel'],
         'private_installation_key': True, 'media_receipt': 'nt5/media-receipt.json'})
     return values, password
 

@@ -98,6 +98,55 @@ End Class
 Class FakeUpdates
     Public Count
 End Class
+Class FakeDwordRegistry
+    Public names, types, value, result
+    Private Sub Class_Initialize
+        names = Array("Installed") : types = Array(4) : value = 0 : result = 0
+    End Sub
+    Public Function EnumValues(hive,key,ByRef foundNames,ByRef foundTypes)
+        foundNames = names : foundTypes = types : EnumValues = result
+    End Function
+    Public Function GetDWORDValue(hive,key,name,ByRef foundValue)
+        foundValue = value : GetDWORDValue = result
+    End Function
+End Class
+
+Dim registry, invalid
+Set registry = New FakeDwordRegistry
+AssertEqual RequiredDword(registry,"fixture","Installed"),0,"explicit DWORD zero is measurable"
+registry.types = Array(1)
+On Error Resume Next
+text = RequiredDword(registry,"fixture","Installed")
+number = Err.Number : Err.Clear
+On Error GoTo 0
+AssertEqual number,vbObjectError+221,"string zero is not DWORD evidence"
+registry.types = Array(4) : registry.names = Array("Other")
+On Error Resume Next
+text = RequiredDword(registry,"fixture","Installed")
+number = Err.Number : Err.Clear
+On Error GoTo 0
+AssertEqual number,vbObjectError+222,"absent marker cannot become zero"
+registry.result = 5
+On Error Resume Next
+text = RequiredDword(registry,"fixture","Installed")
+number = Err.Number : Err.Clear
+On Error GoTo 0
+AssertEqual number,vbObjectError+220,"registry query error stays fatal"
+AssertEqual ParseR2Metric("{""schema_version"":1,""sm_serverr2"":3959}"),3959,"documented R2 metric"
+For Each invalid In Array("{""schema_version"":1,""sm_serverr2"":0}","{""schema_version"":1,""sm_serverr2"":2147483648}")
+    On Error Resume Next
+    text = ParseR2Metric(invalid)
+    number = Err.Number : Err.Clear
+    On Error GoTo 0
+    AssertEqual number,vbObjectError+225,"missing or invalid native R2 metric"
+Next
+For Each invalid In Array("{}","{""schema_version"":1,""sm_serverr2"":true}","{""schema_version"":1,""sm_serverr2"":-1}")
+    On Error Resume Next
+    text = ParseR2Metric(invalid)
+    number = Err.Number : Err.Clear
+    On Error GoTo 0
+    AssertEqual number,vbObjectError+224,"malformed native R2 output"
+Next
 
 Dim update, identity, category, result, perUpdate, collection, number, decision
 Set update = New FakeUpdate

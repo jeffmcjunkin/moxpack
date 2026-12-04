@@ -10,7 +10,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 import service_nt5 as nt5
 import verify_nt5_clone as clone
-from test_service_nt5 import fixture, BOOT, SID
+from test_service_nt5 import fixture, BOOT, SID, r2_bytes
 
 NEW_BOOT = '20261204180000.000000-480'
 NEW_SID = 'S-1-5-21-444-555-666'
@@ -34,7 +34,7 @@ def evidence():
                  operations=[dict(action='seal',submitted=True,completed=True,result=dict(
                      receipt_text=seal_bytes.decode(),receipt_sha256=nt5.digest(seal_bytes)))])
     source=dict(audit=audit,audit_bytes=audit_bytes,audit_sha256=nt5.digest(audit_bytes),
-                inventory=original,inventory_bytes=original_bytes,wu=wu,wu_bytes=wu_bytes,
+                inventory=original,inventory_bytes=original_bytes,wu=wu,wu_bytes=wu_bytes,r2_bytes=r2_bytes(),
                 seal=seal,seal_bytes=seal_bytes,journal=journal,
                 journal_sha256=nt5.digest(json.dumps(journal).encode()))
     guest=copy.deepcopy(original)
@@ -53,7 +53,7 @@ def evidence():
 def write_source(root, source):
     root.mkdir(parents=True, exist_ok=True)
     for name, key in [('audit.json', 'audit_bytes'), ('audit-inventory.json', 'inventory_bytes'),
-                      ('audit-windows-update.json', 'wu_bytes')]:
+                      ('audit-windows-update.json', 'wu_bytes'), ('r2-install.json', 'r2_bytes')]:
         (root / name).write_bytes(source[key])
     # Keep formatting in the journal digest: it binds the original file bytes.
     (root / 'service-nt5.json').write_text(json.dumps(source['journal'], indent=2) + '\n')
@@ -83,6 +83,7 @@ class ValidationTests(unittest.TestCase):
         cases=[('kernel','sha256','f'*64),('kernel','file_version','5.2.3790.5584'),
                ('activation','remaining_evaluation_period',180),('regional','culture','0407'),
                ('pending_reboot','pending_file_rename',True),('qga','state','Stopped'),
+               ('r2','sm_serverr2',0),('r2','setup_receipt_sha256','f'*64),
                ('windows_update','receipt_sha256','f'*64)]
         for section,key,value in cases:
             old=self.guest[section][key];self.guest[section][key]=value
@@ -118,7 +119,7 @@ class ValidationTests(unittest.TestCase):
     def test_source_audit_recomputed_and_normal_reboot_required(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d);s=self.source
-            for name,key in [('audit.json','audit_bytes'),('audit-inventory.json','inventory_bytes'),('audit-windows-update.json','wu_bytes')]:
+            for name,key in [('audit.json','audit_bytes'),('audit-inventory.json','inventory_bytes'),('audit-windows-update.json','wu_bytes'),('r2-install.json','r2_bytes')]:
                 (root/name).write_bytes(s[key])
             (root/'service-nt5.json').write_text(json.dumps(s['journal']))
             before=copy.deepcopy(s['audit']);before['os']['boot_time']='20261202180000.000000-480'
@@ -145,7 +146,7 @@ class WorkflowTests(unittest.TestCase):
         self.master=dict(self.hardware,template=1,name='moxpack-server2003r2',tags='moxpack;server2003r2')
         self.files={'inventory.json':json.dumps(self.guest).encode(),'first-boot.json':json.dumps(self.first).encode(),
                     'audit.json':self.source['audit_bytes'],'windows-update.json':self.source['wu_bytes'],
-                    'seal-request.json':self.source['seal_bytes']}
+                    'seal-request.json':self.source['seal_bytes'],'r2-install.json':self.source['r2_bytes']}
 
     def api(self,config,method,path,data=None):
         self.calls.append((method,path,data))

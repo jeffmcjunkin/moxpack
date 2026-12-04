@@ -11,19 +11,37 @@
     "https://www.7-zip.org/download.html"
   ],
   "media": {
-    "cd1": {
-      "bytes": 654188544,
-      "sha256": "dd2efe904f86ace6a648446842439aa508211839c0f8afafa61055f65765ffc2",
-      "filename": "en_win_srv_2003_r2_enterprise_x64_with_sp2_cd1_x13-06188.iso",
-      "edition": "Enterprise",
-      "channel": "retail"
+    "retail": {
+      "cd1": {
+        "bytes": 654188544,
+        "sha256": "dd2efe904f86ace6a648446842439aa508211839c0f8afafa61055f65765ffc2",
+        "filename": "en_win_srv_2003_r2_enterprise_x64_with_sp2_cd1_x13-06188.iso",
+        "edition": "Enterprise",
+        "channel": "retail"
+      },
+      "cd2": {
+        "bytes": 175149056,
+        "sha256": "2302019e76b2b72afd45462f81383b620468b85be2cf1b4bce7aabb78b97b323",
+        "filename": "en_win_srv_2003_r2_enterprise_x64_with_sp2_cd2_x13-68588.iso",
+        "edition": "Enterprise",
+        "channel": "retail"
+      }
     },
-    "cd2": {
-      "bytes": 175149056,
-      "sha256": "2302019e76b2b72afd45462f81383b620468b85be2cf1b4bce7aabb78b97b323",
-      "filename": "en_win_srv_2003_r2_enterprise_x64_with_sp2_cd2_x13-68588.iso",
-      "edition": "Enterprise",
-      "channel": "retail"
+    "volume": {
+      "cd1": {
+        "bytes": 654055424,
+        "sha256": "c895d3f46d4392c20ad7e8f2073a5a2040826bf8b05d1087befce8466d694b49",
+        "filename": "en_win_srv_2003_r2_enterprise_x64_with_sp2_vl_cd1_x13-48614.iso",
+        "edition": "Enterprise",
+        "channel": "volume"
+      },
+      "cd2": {
+        "bytes": 175149056,
+        "sha256": "2302019e76b2b72afd45462f81383b620468b85be2cf1b4bce7aabb78b97b323",
+        "filename": "en_win_srv_2003_r2_enterprise_x64_with_sp2_vl_cd2_x13-68588.iso",
+        "edition": "Enterprise",
+        "channel": "volume"
+      }
     }
   },
   "assets": {

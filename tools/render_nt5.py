@@ -15,7 +15,7 @@ REQUIRED = {
     'drivers/vioserial/vioser.inf', 'drivers/vioserial/vioser.cat',
     'drivers/vioserial/vioser.sys', 'drivers/vioserial/WdfCoInstaller01009.dll',
     'packages/qga.msi', 'sysprep/sysprep.exe', 'sysprep/setupcl.exe',
-    'tools/7za.exe', 'tools/7zip-license.txt',
+    'tools/7za.exe', 'tools/7zip-license.txt', 'tools/r2probe.exe',
 }
 
 
@@ -211,6 +211,10 @@ def prepare(manifest, cd1_tree, cd2_tree, key, password, output):
                     'hash_tool_path': r'tools\7za.exe',
                     'hash_tool_sha256': files['tools/7za.exe'][1]['sha256'],
                     'hash_tool_bytes': files['tools/7za.exe'][1]['bytes'],
+                    'r2_probe_path': r'tools\r2probe.exe',
+                    'r2_probe_sha256': files['tools/r2probe.exe'][1]['sha256'],
+                    'r2_probe_bytes': files['tools/r2probe.exe'][1]['bytes'],
+                    'r2_build_number': 3959,
                     'wu_max_passes': 20, 'wu_pass_timeout_seconds': 7200}}
         inventory = []
         for path in sorted(payload.rglob('*')):
@@ -218,6 +222,8 @@ def prepare(manifest, cd1_tree, cd2_tree, key, password, output):
                 inventory.append({'path': str(path.relative_to(payload)).replace(os.sep, '/'),
                                   'sha256': digest(path), 'bytes': path.stat().st_size})
         sections['build']['file_count'] = len(inventory)
+        installer = next(row for row in inventory if row['path'].casefold() == 'r2/cmpnents/r2/setup2.exe')
+        sections['build']['r2_installer_sha256'] = installer['sha256']
         for i, row in enumerate(inventory):
             sections['file' + str(i)] = {'path': row['path'].replace('/', '\\'), 'sha256': row['sha256'], 'bytes': row['bytes']}
         for i, patch in enumerate(patches):

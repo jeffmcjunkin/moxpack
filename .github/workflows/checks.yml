@@ -32,6 +32,12 @@ jobs:
           }
           New-Item -ItemType Directory -Path (Join-Path $fixture 'tools') | Out-Null
           Copy-Item -LiteralPath $nativeTool -Destination (Join-Path $fixture 'tools/7za.exe')
+          $probe = Join-Path $env:RUNNER_TEMP 'moxpack-r2-probe'
+          python tools/build_nt5_probe.py --output $probe
+          if ($LASTEXITCODE -ne 0) { throw 'Native R2 probe build failed' }
+          $probeExe = Join-Path $probe 'r2probe.exe'
+          ./tests/test_nt5_probe.ps1 -ProbePath $probeExe
+          Copy-Item -LiteralPath $probeExe -Destination (Join-Path $fixture 'tools/r2probe.exe')
           ./tests/test_nt5_hash.ps1 -NativeFixture $fixture
           & cscript.exe //B //NoLogo tests/test_nt5_guest.vbs $fixture
           if ($LASTEXITCODE -ne 0) { throw 'Native NT5 guest helper tests failed' }
@@ -51,7 +57,7 @@ jobs:
       - name: Test build orchestration and media verification
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y xorriso
+          sudo apt-get install -y xorriso clang lld
           python3 -m unittest discover -s tests -v
           python3 -m unittest discover -s patches -p 'test_*.py' -v
           python3 -m py_compile tools/*.py patches/*.py
