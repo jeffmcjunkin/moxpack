@@ -1,0 +1,4 @@
+LIBRARY wintrust.dll
+EXPORTS
+CryptCATAdminCalcHashFromFileHandle
+WinVerifyTrust

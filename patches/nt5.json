@@ -181,5 +181,32 @@
       "catalog_sha1": "e2fd240c402134839cfa22227b11a5ec80ddafcf",
       "url": "https://catalog.s.download.windowsupdate.com/d/csa/csa/secu/2019/04/windowsserver2003-kb4500331-x64-custom-enu_e2fd240c402134839cfa22227b11a5ec80ddafcf.exe"
     }
-  ]
+  ],
+  "driver_trust": {
+    "verisign_g5": {
+      "bytes": 1239,
+      "sha256": "9acfab7e43c8d880d06b262a94deeee4b4659989c3d0caf19baf6405e41ab7df",
+      "sha1": "4eb6d578499b1ccf5f581ead56be3d9b6744a5e5",
+      "store": "ROOT",
+      "filename": "nt5-verisign-g5.cer",
+      "url": "https://cacerts.digicert.com/pca3-g5.crt"
+    },
+    "thawte_timestamp": {
+      "bytes": 677,
+      "sha256": "6b6c1e01f590f5afc5fcf85cd0b9396884048659fc2c6d1170d68b045216c3fd",
+      "sha1": "be36a4562fb2ee05dbb3d32323adf445084ed656",
+      "store": "ROOT",
+      "filename": "nt5-thawte-timestamp.cer",
+      "url": "http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en/be36a4562fb2ee05dbb3d32323adf445084ed656.crt"
+    },
+    "red_hat_publisher": {
+      "bytes": 1290,
+      "sha256": "b195a25b6b83e3fa5d3bb447d30e399fa4bd52fc15c99dfc7e0512f6a0192453",
+      "sha1": "66ed6843b0f6dc9b636c6814e53a26983ef32b4e",
+      "store": "TrustedPublisher",
+      "source": "drivers/vioserial/vioser.cat",
+      "source_sha256": "5df7bb352a45d230c39b303b12440e84f5f81a4ed7ac1607ec23e591f63e154b",
+      "source_bytes": 9286
+    }
+  }
 }

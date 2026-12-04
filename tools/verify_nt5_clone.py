@@ -11,7 +11,7 @@ from build import api_request as request, load_config, private_json, reserved_vm
 from verify_clone import GuestAuditError, require_identity, transient_guest_agent_error, wait_task
 from service_nt5 import (PROFILE, SHA256, boot_time, digest, guest_action, load_plan,
                          pause, read_guest_file, require, validate_audit,
-                         validate_inventory_base, validate_runtime, validate_r2_receipt)
+                         validate_inventory_base, validate_runtime, validate_r2_receipt, validate_driver_receipt)
 
 
 def source_evidence(run_dir, plan, template, node):
@@ -20,6 +20,8 @@ def source_evidence(run_dir, plan, template, node):
     inventory_bytes = (run_dir / 'audit-inventory.json').read_bytes()
     wu_bytes = (run_dir / 'audit-windows-update.json').read_bytes()
     inventory, wu = json.loads(inventory_bytes), json.loads(wu_bytes)
+    driver_bytes = (run_dir / 'driver-install.json').read_bytes()
+    validate_driver_receipt(json.loads(driver_bytes), inventory, plan, digest(driver_bytes))
     r2_bytes = (run_dir / 'r2-install.json').read_bytes()
     validate_r2_receipt(json.loads(r2_bytes), inventory, plan, digest(r2_bytes))
     journal_bytes = (run_dir / 'service-nt5.json').read_bytes()
@@ -61,7 +63,7 @@ def source_evidence(run_dir, plan, template, node):
             'NT5 seal does not bind the audited source and pending clone proof')
     return {'audit': audit, 'audit_bytes': audit_bytes, 'audit_sha256': audit_hash,
             'inventory': inventory, 'inventory_bytes': inventory_bytes,
-            'wu': wu, 'wu_bytes': wu_bytes, 'r2_bytes': r2_bytes, 'seal': seal, 'seal_bytes': seal_bytes,
+            'wu': wu, 'wu_bytes': wu_bytes, 'r2_bytes': r2_bytes, 'driver_bytes': driver_bytes, 'seal': seal, 'seal_bytes': seal_bytes,
             'journal': journal, 'journal_sha256': digest(journal_bytes)}
 
 
@@ -119,7 +121,7 @@ def validate_clone(inventory, first_boot, plan, source):
             inventory['patch_index'] == inventory['patch_count'], 'NT5 Mini-Setup or patch sequence is incomplete')
     require(inventory.get('kernel') == audit['os']['kernel'] and inventory.get('caption') == audit['os']['caption'] and
             runtime['installed_kbs'] == audit['installed_kbs'] and inventory.get('regional') == audit['regional'] and
-            inventory.get('r2') == audit['r2'],
+            inventory.get('r2') == audit['r2'] and inventory.get('driver_setup') == audit['driver_setup'],
             'NT5 audited OS, installed updates, or regional settings changed after sealing')
     require(inventory.get('windows_update') == audit['windows_update'],
             'NT5 clone no longer preserves the source clean-scan receipt')
@@ -217,7 +219,7 @@ def verify(config, template, output, timeout=2700, *, source_run=None, origin_no
         raw_inventory = read_guest_file(config, prefix, 'inventory.json')
         require(json.loads(raw_inventory) == guest, 'NT5 clone inventory changed while collecting evidence')
         for name_on_guest, expected in [('audit.json', source['audit_bytes']), ('windows-update.json', source['wu_bytes']),
-                                        ('r2-install.json', source['r2_bytes']), ('seal-request.json', source['seal_bytes'])]:
+                                        ('r2-install.json', source['r2_bytes']), ('driver-install.json', source['driver_bytes']), ('seal-request.json', source['seal_bytes'])]:
             content = read_guest_file(config, prefix, name_on_guest)
             require(content == expected, 'NT5 cloned source evidence changed: ' + name_on_guest)
             save_file(name_on_guest, content)

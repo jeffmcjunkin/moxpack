@@ -15,10 +15,14 @@ BOOT = '20261203180000.000000-480'
 SID = 'S-1-5-21-111-222-333'
 HASH = 'a' * 64
 SETUP_BOOT = '20261203170000.000000-480'
+DRIVER_BOOT = '20261203160000.000000-480'
+TRUST = [dict(name=name, **row) for name, row in nt5.CERTIFICATES.items()]
+TRUST_HASH = nt5.digest(json.dumps(TRUST, sort_keys=True, separators=(',', ':')).encode())
+CERTIFICATES = [{key: row[key] for key in ('store', 'sha1', 'sha256')} for row in nt5.CERTIFICATES.values()]
 
 
 def r2_receipt():
-    return dict(schema_version=1, profile_id='server2003r2', action='bootstrap', stage='r2-install',
+    return dict(schema_version=1, profile_id='server2003r2', action='resume', stage='r2-install',
                 manifest_sha256=HASH, boot_time=SETUP_BOOT, passed=True, exit_code=0, installer_sha256='2'*64)
 
 
@@ -26,10 +30,24 @@ def r2_bytes():
     return json.dumps(r2_receipt(), sort_keys=True, separators=(',', ':')).encode()
 
 
+def driver_receipt():
+    return dict(schema_version=1, profile_id='server2003r2', action='bootstrap', stage='driver-install',
+                manifest_sha256=HASH, boot_time=DRIVER_BOOT, passed=True, exit_code=0, helper_sha256='3'*64,
+                helper=dict(schema_version=1, action='driver-install', passed=True, stage='complete', win32_error=0,
+                            install_flags=4, hardware_id=nt5.HARDWARE_ID,
+                            inf_path=r'C:\Moxpack\drivers\vioserial\vioser.inf', signature_result=0xE0000241,
+                            authenticode_trusted=True, reboot_required=False, certificates=copy.deepcopy(CERTIFICATES)))
+
+
+def driver_bytes():
+    return json.dumps(driver_receipt(), sort_keys=True, separators=(',', ':')).encode()
+
+
 def fixture():
     plan = dict(profile_id='server2003r2', manifest_sha256=HASH, input_manifest_sha256='b'*64,
                 minimum_kernel_version='5.2.3790.5583', edition='Enterprise', channel='retail',
-                driver_version='52.73.104.12600', r2_build_number=3959, r2_probe_sha256='1'*64,
+                driver_version='52.73.104.12600', driver_helper_sha256='3'*64, driver_hardware_id=nt5.HARDWARE_ID,
+                driver_trust_sha256=TRUST_HASH, driver_certificates=copy.deepcopy(CERTIFICATES), r2_build_number=3959, r2_probe_sha256='1'*64,
                 r2_installer_sha256='2'*64, wu_max_passes=20, wu_pass_timeout_seconds=7200,
                 patches=[dict(id='LegacyUpdate-1.14.1'), dict(id='KB4500331')],
                 required_kbs=['KB4500331'], public_update_exceptions=['KB4500331'])
@@ -45,6 +63,9 @@ def fixture():
                              build_number_type='REG_DWORD', sm_serverr2=3959, probe_sha256='1'*64,
                              setup_receipt_sha256=nt5.digest(r2_bytes()), setup_boot_time=SETUP_BOOT,
                              setup_exit_code=0, setup_manifest_sha256=HASH),
+                     driver_setup=dict(helper_sha256='3'*64, trust_sha256=TRUST_HASH,
+                                       setup_receipt_sha256=nt5.digest(driver_bytes()), setup_boot_time=DRIVER_BOOT,
+                                       setup_exit_code=0, setup_manifest_sha256=HASH),
                      caption='Microsoft Windows Server 2003 R2 Enterprise x64 Edition',
                      kernel=dict(file_version='5.2.3790.5583', sha256='c'*64),
                      activation=dict(instances=1, remaining_evaluation_period=4294967295, activation_required=0),
@@ -53,7 +74,8 @@ def fixture():
                      pending_reboot=dict(wua=False, pending_file_rename=False, update_exe_volatile=0,
                                          system_setup=0, mini_setup=0),
                      qga=dict(instances=1, state='Running', start_mode='Auto', path='C:\\qemu-ga.exe'),
-                     signed_vioserial=[dict(device_id='PCI\\VEN_1AF4', is_signed=True, driver_version='52.73.104.12600')],
+                     signed_vioserial=[dict(device_id=nt5.HARDWARE_ID+r'\3&123&0&50', is_signed=True,
+                                            driver_version='52.73.104.12600', config_manager_error_code=0)],
                      hotfix_ids=['KB4500331'],
                      cleanup=dict(answer_files=['C:\\Moxpack\\private\\Sysprep.inf'], default_password_present=False,
                                   auto_admin_logon='0', resume_task_present=True),
@@ -73,6 +95,39 @@ class AuditTests(unittest.TestCase):
         self.assertTrue(audit['passed'])
         self.assertEqual(audit['os']['machine_sid'], SID)
         self.assertEqual(audit['required_kbs'], ['KB4500331'])
+
+    def test_driver_install_requires_exact_trust_noninteractive_success_and_separate_boot(self):
+        nt5.validate_driver_receipt(driver_receipt(), self.inv, self.plan, nt5.digest(driver_bytes()))
+        for field, value in [('helper_sha256', 'f'*64), ('trust_sha256', 'f'*64),
+                             ('setup_exit_code', 1), ('setup_exit_code', False),
+                             ('setup_manifest_sha256', 'f'*64), ('setup_receipt_sha256', ''),
+                             ('setup_boot_time', SETUP_BOOT), ('setup_boot_time', BOOT)]:
+            changed = copy.deepcopy(self.inv)
+            changed['driver_setup'][field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                nt5.validate_driver_receipt(driver_receipt(), changed, self.plan, nt5.digest(driver_bytes()))
+        for field, value in [('passed', False), ('stage', 'verify-inf'), ('win32_error', 5),
+                             ('install_flags', 5), ('hardware_id', r'PCI\VEN_1AF4'),
+                             ('inf_path', r'C:\other.inf'), ('signature_result', 0xE0000242),
+                             ('authenticode_trusted', False), ('reboot_required', 1),
+                             ('certificates', CERTIFICATES[:2]),
+                             ('certificates', [dict(CERTIFICATES[2], store='ROOT')])]:
+            receipt = driver_receipt()
+            receipt['helper'][field] = value
+            with self.subTest(helper=field), self.assertRaisesRegex(ValueError, 'trusted noninteractive'):
+                nt5.validate_driver_receipt(receipt, self.inv, self.plan, nt5.digest(driver_bytes()))
+        with self.assertRaisesRegex(ValueError, 'installer receipt'):
+            nt5.validate_driver_receipt(driver_receipt(), self.inv, self.plan, 'f'*64)
+
+    def test_installed_serial_requires_exact_device_and_healthy_configuration_manager_state(self):
+        for field, value in [('device_id', r'PCI\VEN_1AF4&DEV_1001\other'),
+                             ('config_manager_error_code', 28), ('config_manager_error_code', None),
+                             ('config_manager_error_code', False), ('is_signed', False),
+                             ('driver_version', '1.0.0.0')]:
+            changed = copy.deepcopy(self.inv)
+            changed['signed_vioserial'][0][field] = value
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'signed serial'):
+                nt5.validate_runtime(changed, self.plan)
 
     def test_r2_zero_marker_requires_type_native_metric_and_bound_reboot(self):
         nt5.validate_r2_receipt(r2_receipt(), self.inv, self.plan, nt5.digest(r2_bytes()))
@@ -322,15 +377,20 @@ class PlanTests(unittest.TestCase):
                   for name in ('legacy', 'KB4500331')]
         files.append(dict(destination='tools/7za.exe', source='/removed/original', sha256='e'*64, bytes=20))
         files.append(dict(destination='tools/r2probe.exe', source='/removed/original', sha256='1'*64, bytes=30))
-        self.manifest = dict(schema_version=1, profile_id='server2003r2', architecture='amd64', edition='Enterprise',
+        files.append(dict(destination='tools/driverinstall.exe', source='/removed/original', sha256='3'*64, bytes=50))
+        files.extend(dict(destination='trust/'+name+'.cer', source='/removed/original', sha256=row['sha256'], bytes=row['bytes'])
+                     for name,row in nt5.CERTIFICATES.items())
+        self.manifest = dict(driver_trust=copy.deepcopy(TRUST), schema_version=1, profile_id='server2003r2', architecture='amd64', edition='Enterprise',
                              channel='retail', media={'cd2': {'tree_files': [dict(path='CMPNENTS/R2/SETUP2.EXE', sha256='2'*64, bytes=40)]}},
                              minimum_kernel_version='5.2.3790.5583', patch_ceiling='2015-07-15', files=files,
                              public_update_exceptions=['KB4500331'], patches=[
                                  dict(id='LegacyUpdate-1.14.1', kind='legacy-update', path='patches/legacy.exe', reboot_after=True),
                                  dict(id='KB4500331', kind='update-exe', path='patches/KB4500331.exe', reboot_after=True)])
-        ini = '[build]\nschema_version=1\nprofile_id=server2003r2\narchitecture=amd64\nedition=Enterprise\nchannel=retail\npatch_ceiling=2015-07-15\npatch_count=2\npublic_update_exceptions=KB4500331\nwu_max_passes=20\nwu_pass_timeout_seconds=7200\nfile_count=6\n'
+        ini = '[build]\nschema_version=1\nprofile_id=server2003r2\narchitecture=amd64\nedition=Enterprise\nchannel=retail\npatch_ceiling=2015-07-15\npatch_count=2\npublic_update_exceptions=KB4500331\nwu_max_passes=20\nwu_pass_timeout_seconds=7200\nfile_count=10\n'
         ini += 'hash_tool_path=tools\\7za.exe\nhash_tool_sha256=' + 'e'*64 + '\nhash_tool_bytes=20\n'
         ini += 'r2_probe_path=tools\\r2probe.exe\nr2_probe_sha256=' + '1'*64 + '\nr2_probe_bytes=30\nr2_build_number=3959\nr2_installer_sha256=' + '2'*64 + '\n'
+        ini += 'driver_helper_path=tools\\driverinstall.exe\ndriver_helper_sha256=' + '3'*64 + '\ndriver_helper_bytes=50\n'
+        ini += 'driver_hardware_id=' + nt5.HARDWARE_ID + '\ndriver_version=52.73.104.12600\ndriver_trust_sha256=' + TRUST_HASH + '\n'
         packaged = files + [dict(destination='R2/CMPNENTS/R2/SETUP2.EXE', sha256='2'*64, bytes=40)]
         for index, row in enumerate(packaged):
             ini += '\n[file%d]\npath=%s\nsha256=%s\nbytes=%s\n' % (index, row['destination'].replace('/', '\\'), row['sha256'], row['bytes'])
@@ -370,6 +430,20 @@ class PlanTests(unittest.TestCase):
         self.manifest['files'] = [row for row in self.manifest['files'] if row['destination'] != 'tools/7za.exe']
         with self.assertRaisesRegex(ValueError, 'hashing tool'):
             self.load()
+
+    def test_driver_trust_roles_helper_and_hardware_identity_cannot_drift(self):
+        original = self.bootstrap.read_text()
+        for before, after in [('driver_helper_path=tools\\driverinstall.exe', 'driver_helper_path=other.exe'),
+                              ('driver_helper_sha256='+'3'*64, 'driver_helper_sha256='+'f'*64),
+                              ('driver_hardware_id='+nt5.HARDWARE_ID, 'driver_hardware_id=PCI\\VEN_1AF4'),
+                              ('driver_trust_sha256='+TRUST_HASH, 'driver_trust_sha256='+'f'*64),
+                              ('driver_version=52.73.104.12600', 'driver_version=1.0.0.0')]:
+            with self.subTest(field=before):
+                self.bootstrap.write_text(original.replace(before, after))
+                with self.assertRaises(ValueError): self.load()
+        self.bootstrap.write_text(original)
+        self.manifest['driver_trust'][-1]['store'] = 'ROOT'
+        with self.assertRaisesRegex(ValueError, 'store roles'): self.load()
 
     def test_r2_probe_and_original_installer_bindings_cannot_drift(self):
         original = self.bootstrap.read_text()

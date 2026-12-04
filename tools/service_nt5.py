@@ -18,6 +18,8 @@ import urllib.parse
 from build import api_request as request, private_json
 from verify_clone import GuestAuditError, transient_guest_agent_error
 
+from build_nt5_driver import CERTIFICATES, HARDWARE_ID
+
 PROFILE = 'server2003r2'
 ROOT = r'C:\Moxpack'
 ACTIONS = {'inventory', 'status', 'patch', 'windows-update', 'reboot', 'seal'}
@@ -114,6 +116,20 @@ def load_plan(manifest_path, bootstrap_path):
             ini.getint('build', 'r2_probe_bytes') == probe['bytes'] and
             ini.getint('build', 'r2_build_number') == 3959,
             'Native R2 probe or expected R2 build differs from the immutable plan')
+    driver_helper = next((row for row in manifest.get('files', [])
+                          if row.get('destination') == 'tools/driverinstall.exe'), None)
+    trust = [dict(name=name, **row) for name, row in CERTIFICATES.items()]
+    trust_hash = digest(json.dumps(trust, sort_keys=True, separators=(',', ':')).encode())
+    require(manifest.get('driver_trust') == trust, 'NT5 driver certificate identities or store roles differ')
+    for name, row in CERTIFICATES.items():
+        require(files.get('trust/' + name + '.cer') == (row['sha256'], row['bytes']),
+                'NT5 driver trust input differs from its fixed certificate pin')
+    require(driver_helper is not None and ini.get('build', 'driver_helper_path') == r'tools\driverinstall.exe' and
+            ini.get('build', 'driver_helper_sha256') == driver_helper['sha256'] and
+            ini.getint('build', 'driver_helper_bytes') == driver_helper['bytes'] and
+            ini.get('build', 'driver_hardware_id') == HARDWARE_ID and
+            ini.get('build', 'driver_trust_sha256') == trust_hash,
+            'NT5 driver helper, hardware identity or trust binding differs')
     installers = [row for row in manifest.get('media', {}).get('cd2', {}).get('tree_files', [])
                   if row.get('path', '').casefold() == 'cmpnents/r2/setup2.exe']
     require(len(installers) == 1, 'Original R2 installer must have one pinned CD2 inventory entry')
@@ -133,12 +149,16 @@ def load_plan(manifest_path, bootstrap_path):
     require(digest(driver_bytes) == driver.get('sha256'), 'NT5 serial INF changed after preparation')
     match = re.search(r'^DriverVer\s*=\s*[^,\r\n]+,\s*([0-9.]+)', driver_bytes.decode('utf-8-sig'), re.I | re.M)
     require(match is not None, 'Serial INF lacks its explicit version')
+    require(ini.get('build', 'driver_version') == match.group(1), 'Guest serial driver version differs from original INF')
     return {'profile_id': PROFILE, 'manifest_sha256': digest(raw),
             'input_manifest_sha256': digest(json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode()),
             'minimum_kernel_version': manifest['minimum_kernel_version'], 'edition': manifest['edition'],
             'channel': manifest['channel'], 'patches': patches, 'required_kbs': sorted(set(required + ids[1:])),
             'r2_build_number': 3959, 'r2_probe_sha256': probe['sha256'],
             'r2_installer_sha256': installer['sha256'],
+            'driver_helper_sha256': driver_helper['sha256'], 'driver_hardware_id': HARDWARE_ID,
+            'driver_trust_sha256': trust_hash, 'driver_certificates': [
+                {key: row[key] for key in ('store', 'sha1', 'sha256')} for row in CERTIFICATES.values()],
             'public_update_exceptions': exceptions, 'driver_version': match.group(1),
             'wu_max_passes': max_passes, 'wu_pass_timeout_seconds': pass_timeout}
 
@@ -200,7 +220,7 @@ def guest_action(config, prefix, action, deadline, *, read_only=False):
 
 
 def read_guest_file(config, prefix, name):
-    require(name in ('inventory.json', 'windows-update.json', 'audit.json', 'first-boot.json', 'r2-install.json', 'private\\seal-approval.ini') or
+    require(name in ('inventory.json', 'windows-update.json', 'audit.json', 'first-boot.json', 'r2-install.json', 'driver-install.json', 'private\\seal-approval.ini') or
             re.fullmatch(r'(?:patch-\d+|reboot-request|seal-request|audit-reboot)\.json', name),
             'Unsupported NT5 evidence filename')
     query = urllib.parse.urlencode({'file': ROOT + '\\' + name, 'decode': 0, 'count': 800000})
@@ -310,6 +330,42 @@ def validate_wu(receipt, inventory, plan, content_hash, *, require_clean=False):
                 'NT5 requires a clean public-update scan on the audited boot')
 
 
+def validate_driver_setup(inventory, plan):
+    driver = inventory.get('driver_setup', {})
+    require(driver.get('helper_sha256') == plan['driver_helper_sha256'] and
+            driver.get('trust_sha256') == plan['driver_trust_sha256'] and
+            driver.get('setup_manifest_sha256') == plan['manifest_sha256'] and
+            SHA256.fullmatch(driver.get('setup_receipt_sha256', '')) is not None and
+            type(driver.get('setup_exit_code')) is int and driver['setup_exit_code'] == 0 and
+            boot_time(driver.get('setup_boot_time')) < boot_time(inventory.get('r2', {}).get('setup_boot_time')) <
+            boot_time(inventory['boot_time']),
+            'NT5 signed driver setup lacks its pinned receipt and separate normal reboot before R2')
+    return driver
+
+
+def validate_driver_receipt(receipt, inventory, plan, content_hash):
+    driver = validate_driver_setup(inventory, plan)
+    require(receipt.get('schema_version') == 1 and receipt.get('profile_id') == PROFILE and
+            receipt.get('action') == 'bootstrap' and receipt.get('stage') == 'driver-install' and
+            receipt.get('passed') is True and receipt.get('manifest_sha256') == plan['manifest_sha256'] and
+            receipt.get('helper_sha256') == plan['driver_helper_sha256'] and
+            type(receipt.get('exit_code')) is int and receipt['exit_code'] == 0 and
+            receipt.get('boot_time') == driver['setup_boot_time'] and content_hash == driver['setup_receipt_sha256'],
+            'NT5 original driver installer receipt differs')
+    helper = receipt.get('helper', {})
+    require(helper.get('schema_version') == 1 and helper.get('action') == 'driver-install' and
+            helper.get('passed') is True and helper.get('stage') == 'complete' and
+            type(helper.get('win32_error')) is int and helper['win32_error'] == 0 and
+            type(helper.get('install_flags')) is int and helper['install_flags'] == 4 and
+            helper.get('hardware_id') == plan['driver_hardware_id'] and
+            helper.get('inf_path') == r'C:\Moxpack\drivers\vioserial\vioser.inf' and
+            helper.get('authenticode_trusted') is True and
+            type(helper.get('signature_result')) is int and helper['signature_result'] in (0, 0xE0000241) and
+            type(helper.get('reboot_required')) is bool and
+            helper.get('certificates') == plan['driver_certificates'],
+            'NT5 driver helper did not prove exact trusted noninteractive installation')
+
+
 def validate_r2(inventory, plan):
     r2 = inventory.get('r2', {})
     require(type(r2.get('installed_marker')) is int and r2['installed_marker'] == 0 and
@@ -329,7 +385,7 @@ def validate_r2(inventory, plan):
 def validate_r2_receipt(receipt, inventory, plan, content_hash):
     r2 = validate_r2(inventory, plan)
     require(receipt.get('schema_version') == 1 and receipt.get('profile_id') == PROFILE and
-            receipt.get('action') == 'bootstrap' and receipt.get('stage') == 'r2-install' and
+            receipt.get('action') == 'resume' and receipt.get('stage') == 'r2-install' and
             receipt.get('passed') is True and receipt.get('manifest_sha256') == plan['manifest_sha256'] and
             receipt.get('installer_sha256') == plan['r2_installer_sha256'] and
             type(receipt.get('exit_code')) is int and receipt['exit_code'] == r2['setup_exit_code'] and
@@ -342,6 +398,7 @@ def validate_runtime(inventory, plan):
     require(inventory.get('version') == '5.2.3790' and inventory.get('service_pack') == 2 and
             inventory.get('product_type') == 3 and inventory.get('architecture', '').lower() == 'amd64',
             'NT5 guest is not the required Server 2003 R2 x64 SP2 member server')
+    driver_setup = validate_driver_setup(inventory, plan)
     r2 = validate_r2(inventory, plan)
     caption = inventory.get('caption', '')
     require(plan['edition'].lower() in caption.lower() and 'eval' not in caption.lower(), 'NT5 installed edition differs')
@@ -368,7 +425,9 @@ def validate_runtime(inventory, plan):
             'qemu-ga.exe' in qga.get('path', '').lower(), 'NT5 QGA service is not persistent and running')
     drivers = inventory.get('signed_vioserial')
     require(isinstance(drivers, list) and drivers and all(row.get('is_signed') is True and
-            row.get('driver_version') == plan['driver_version'] and row.get('device_id') for row in drivers),
+            row.get('driver_version') == plan['driver_version'] and
+            isinstance(row.get('device_id'), str) and row['device_id'].upper().startswith(plan['driver_hardware_id'] + '\\') and
+            type(row.get('config_manager_error_code')) is int and row['config_manager_error_code'] == 0 for row in drivers),
             'NT5 signed serial driver does not match the pinned version')
     kbs = inventory.get('hotfix_ids')
     require(isinstance(kbs, list) and all(isinstance(kb, str) for kb in kbs) and
@@ -376,7 +435,7 @@ def validate_runtime(inventory, plan):
     return {'os': {'caption': caption, 'version': inventory['version'], 'architecture': 'amd64',
                    'edition': plan['edition'], 'channel': plan['channel'], 'service_pack': 2,
                    'machine_sid': inventory['machine_sid'], 'boot_time': inventory['boot_time'], 'kernel': kernel},
-            'r2': r2, 'activation': activation, 'regional': regional, 'pending_reboot': pending,
+            'r2': r2, 'driver_setup': driver_setup, 'activation': activation, 'regional': regional, 'pending_reboot': pending,
             'qga': qga, 'signed_vioserial': drivers, 'installed_kbs': sorted(set(kbs)),
             'required_kbs': plan['required_kbs'], 'public_update_exceptions': plan['public_update_exceptions']}
 
@@ -452,14 +511,15 @@ class Session:
         validate_inventory_base(value, self.plan, self.source_sid)
         content = self.read('inventory.json', deadline=deadline)
         require(json.loads(content) == value, 'NT5 inventory changed between execution and file evidence')
-        r2_bytes = self.read('r2-install.json', deadline=deadline)
-        validate_r2_receipt(json.loads(r2_bytes), value, self.plan, digest(r2_bytes))
-        retained = self.output / 'r2-install.json'
-        if retained.exists():
-            require(retained.read_bytes() == r2_bytes, 'NT5 original R2 installer receipt changed during servicing')
-        else:
-            retained.write_bytes(r2_bytes)
-            retained.chmod(0o600)
+        for name, validator in [('driver-install.json', validate_driver_receipt), ('r2-install.json', validate_r2_receipt)]:
+            receipt_bytes = self.read(name, deadline=deadline)
+            validator(json.loads(receipt_bytes), value, self.plan, digest(receipt_bytes))
+            retained = self.output / name
+            if retained.exists():
+                require(retained.read_bytes() == receipt_bytes, 'NT5 original installer receipt changed during servicing: ' + name)
+            else:
+                retained.write_bytes(receipt_bytes)
+                retained.chmod(0o600)
         self.last_inventory_bytes = content
         return value
 
@@ -489,7 +549,7 @@ class Session:
                 require(value.get('qga', {}).get('state') == 'Running',
                         'NT5 unattended bootstrap did not establish R2 and QGA')
                 return value
-            require(status.get('stage') in ('bootstrap', 'bootstrap-reboot', 'r2-installing', 'r2-reboot', 'qga-installing',
+            require(status.get('stage') in ('bootstrap', 'driver-installing', 'driver-reboot', 'bootstrap-reboot', 'r2-installing', 'r2-reboot', 'qga-installing',
                     'patch-reboot', 'windows-update-reboot', 'audit-reboot', 'ready'),
                     'NT5 guest is not in an expected unattended boot stage')
             pause(deadline)

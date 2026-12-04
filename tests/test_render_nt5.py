@@ -7,10 +7,13 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
+from test_build_nt5_driver import write_certificates
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT/'tools'))
 spec = importlib.util.spec_from_file_location('render_nt5', ROOT / 'tools/render_nt5.py')
 render = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(render)
@@ -27,10 +30,13 @@ class Nt5RendererTests(unittest.TestCase):
         self.write(self.cd1/'AMD64/UTOPIA~1.WA_', b'tilde 8.3 name')
         self.write(self.cd1/'EMPTY.TXT', b'')
         self.write(self.cd2/'CMPNENTS/R2/SETUP2.EXE', b'fixture R2')
+        certificates = write_certificates(self.base/'certificates')
         files = []
         for i, destination in enumerate(sorted(render.REQUIRED)):
             source = self.base/'inputs'/str(i)
-            content = b'NTamd64.5.2\r\nCatalogFile = vioser.cat\r\n' if destination.endswith('.inf') else b'fixture payload'
+            content = ('NTamd64.5.2\r\nCatalogFile = vioser.cat\r\nDriverVer=08/11/2016,52.73.104.12600\r\n'+render.HARDWARE_ID+'\r\n').encode() if destination.endswith('.inf') else b'fixture payload'
+            if destination.startswith('trust/'):
+                content = certificates[Path(destination).stem].read_bytes()
             self.write(source, content)
             files.append(dict(self.pin(source), destination=destination))
         for destination in ['patches/legacyupdate.exe','patches/KB4500331.exe']:
@@ -41,7 +47,7 @@ class Nt5RendererTests(unittest.TestCase):
         for disc, tree in [('cd1',self.cd1),('cd2',self.cd2)]:
             source = self.base/(disc+'.iso'); self.write(source,b'fixture ISO')
             media[disc] = dict(self.pin(source),tree_files=self.inventory(tree))
-        self.manifest = dict(schema_version=1,profile_id='server2003r2',architecture='amd64',edition='Enterprise',channel='retail',computer_name='MOXPACK-NT5',patch_ceiling='2015-07-15',media=media,files=files,public_update_exceptions=['KB4500331'],patches=[dict(id='LegacyUpdate-1.14.1',kind='legacy-update',path='patches/legacyupdate.exe',reboot_after=True),dict(id='KB4500331',kind='update-exe',path='patches/KB4500331.exe',reboot_after=True)])
+        self.manifest = dict(driver_trust=[dict(name=name,**row) for name,row in render.CERTIFICATES.items()],schema_version=1,profile_id='server2003r2',architecture='amd64',edition='Enterprise',channel='retail',computer_name='MOXPACK-NT5',patch_ceiling='2015-07-15',media=media,files=files,public_update_exceptions=['KB4500331'],patches=[dict(id='LegacyUpdate-1.14.1',kind='legacy-update',path='patches/legacyupdate.exe',reboot_after=True),dict(id='KB4500331',kind='update-exe',path='patches/KB4500331.exe',reboot_after=True)])
         self.key = 'AAAAA-BBBBB-CCCCC-DDDDD-EEEEE'
         self.password = 'FixturePassword123!'
 
@@ -101,6 +107,23 @@ class Nt5RendererTests(unittest.TestCase):
                 self.assertEqual(name, 'Moxpack')
                 self.assertEqual(answer['Unattended']['UnattendMode'], 'FullUnattended')
 
+    def test_prelogon_suppresses_only_the_interactive_r2_chain(self):
+        self.prepare()
+        out = self.base/'out'
+        self.assertEqual((out/'overlay/$OEM$/CMDLINES.TXT').read_bytes(),
+                         b'[Commands]\r\n"C:\\WINDOWS\\System32\\cscript.exe //B //NoLogo C:\\Moxpack\\PreLogon.vbs"\r\n')
+        payload = out/'overlay/$OEM$/$1/Moxpack'
+        self.assertEqual((payload/'PreLogon.vbs').read_bytes(),
+                         (ROOT/'windows/legacy2003/PreLogon.vbs').read_bytes())
+        proof = json.loads((out/'provenance.json').read_text())
+        row = next(row for row in proof['payload'] if row['path'] == 'PreLogon.vbs')
+        self.assertEqual(row['sha256'], render.digest(payload/'PreLogon.vbs'))
+        answer = (out/'overlay/AMD64/WINNT.SIF').read_text()
+        self.assertIn(r'cscript.exe //B //Nologo C:\Moxpack\Bootstrap.vbs bootstrap', answer)
+        self.assertIn(r'C:\WINDOWS\System32\cmd.exe /d /c C:\WINDOWS\System32\cscript.exe', answer)
+        self.assertIn(r'>C:\Moxpack\private\bootstrap.stdout.log 2>C:\Moxpack\private\bootstrap.stderr.log', answer)
+        self.assertFalse((out/'overlay/CMPNENTS').exists())
+
     def test_same_inputs_produce_identical_bytes(self):
         self.prepare(name='a'); self.prepare(name='b')
         self.assertEqual(self.inventory(self.base/'a'),self.inventory(self.base/'b'))
@@ -111,6 +134,17 @@ class Nt5RendererTests(unittest.TestCase):
             manifest['files'] = [row for row in manifest['files'] if row['destination'] != name]
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'hashing tools'):
                 self.prepare(manifest)
+
+    def test_driver_helper_and_exact_certificate_roles_are_required(self):
+        for destination in ['tools/driverinstall.exe', 'trust/red_hat_publisher.cer']:
+            manifest = copy.deepcopy(self.manifest)
+            manifest['files'] = [row for row in manifest['files'] if row['destination'] != destination]
+            with self.subTest(missing=destination), self.assertRaises(ValueError):
+                self.prepare(manifest)
+        manifest = copy.deepcopy(self.manifest)
+        manifest['driver_trust'][-1]['store'] = 'ROOT'
+        with self.assertRaisesRegex(ValueError, 'trust-store roles'):
+            self.prepare(manifest)
 
     def test_lowercase_media_extraction_is_supported(self):
         (self.cd1/'AMD64').rename(self.cd1/'amd64')

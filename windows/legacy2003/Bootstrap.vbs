@@ -243,6 +243,49 @@ Function ParseR2Metric(text)
     ParseR2Metric = CLng(metric)
 End Function
 
+Function DriverEvidenceJson()
+    If Value(state,"state.driver_setup_manifest_sha256","") <> Hash(root & "\bootstrap.ini") Then Fail "Driver installer receipt belongs to another manifest"
+    If Value(state,"state.driver_setup_exit_code","") <> "0" Then Fail "Driver installer did not succeed"
+    If Not WuMatches("^[0-9]{14}\.[0-9]{6}[+-][0-9]{3}$",Value(state,"state.driver_setup_boot","")) Then Fail "Driver installer boot evidence is absent"
+    If BootTime() = state("state.driver_setup_boot") Then Fail "Driver completion requires a new normal boot"
+    If Not WuMatches("^[a-f0-9]{64}$",Value(state,"state.driver_setup_receipt_sha256","")) Then Fail "Driver installer receipt binding is absent"
+    If Hash(root & "\driver-install.json") <> state("state.driver_setup_receipt_sha256") Then Fail "Driver installer receipt changed"
+    DriverEvidenceJson = "{""helper_sha256"":" & Json(config("build.driver_helper_sha256")) & ",""trust_sha256"":" & Json(config("build.driver_trust_sha256")) & ",""setup_receipt_sha256"":" & Json(state("state.driver_setup_receipt_sha256")) & ",""setup_boot_time"":" & Json(state("state.driver_setup_boot")) & ",""setup_exit_code"":0,""setup_manifest_sha256"":" & Json(state("state.driver_setup_manifest_sha256")) & "}"
+End Function
+
+Function SignedSerialDriversJson()
+    Dim devices, device, driver, prefix, identifier, healthy, count, text, separator
+    Set devices = CreateObject("Scripting.Dictionary")
+    devices.CompareMode = vbTextCompare
+    prefix = config("build.driver_hardware_id") & "\"
+    For Each device In wmi.ExecQuery("SELECT DeviceID,ConfigManagerErrorCode FROM Win32_PnPEntity")
+        If Not IsNull(device.DeviceID) Then
+            If StrComp(Left(device.DeviceID,Len(prefix)),prefix,vbTextCompare) = 0 Then
+                devices(device.DeviceID) = device.ConfigManagerErrorCode
+            End If
+        End If
+    Next
+    count = 0 : text = "[" : separator = ""
+    For Each driver In wmi.ExecQuery("SELECT DeviceName,DeviceID,DriverVersion,InfName,IsSigned FROM Win32_PnPSignedDriver")
+        If Not IsNull(driver.DeviceID) Then
+            identifier = driver.DeviceID
+            If StrComp(Left(identifier,Len(prefix)),prefix,vbTextCompare) = 0 Then
+                If Not devices.Exists(identifier) Then Fail "Serial device health evidence is absent"
+                If IsNull(devices(identifier)) Or IsEmpty(devices(identifier)) Then Fail "Serial device health is unknown"
+                If devices(identifier) <> 0 Then Fail "Serial device has a Configuration Manager error"
+                If IsNull(driver.IsSigned) Then Fail "Serial driver signature evidence is absent"
+                If driver.IsSigned <> True Then Fail "Serial driver is not signed"
+                If IsNull(driver.DriverVersion) Then Fail "Serial driver version is absent"
+                If driver.DriverVersion <> config("build.driver_version") Then Fail "Serial driver version differs"
+                count = count+1
+                text = text & separator & "{""device_name"":" & Json(driver.DeviceName) & ",""device_id"":" & Json(identifier) & ",""driver_version"":" & Json(driver.DriverVersion) & ",""inf_name"":" & Json(driver.InfName) & ",""is_signed"":true,""config_manager_error_code"":0}" : separator = ","
+            End If
+        End If
+    Next
+    If count = 0 Or count <> devices.Count Then Fail "Every pinned serial device must have a signed healthy driver"
+    SignedSerialDriversJson = text & "]"
+End Function
+
 Function R2EvidenceJson()
     Dim registry, key, marker, build, process, output, errors, path, metric
     If Value(state,"state.r2_setup_manifest_sha256","") <> Hash(root & "\bootstrap.ini") Then Fail "R2 installer receipt belongs to another manifest"
@@ -299,25 +342,53 @@ Sub NormalReboot(nextStage)
 End Sub
 
 Sub Bootstrap()
-    Dim code, driver, found, acl
+    Dim code, acl, registry, process, started, output, errors
     If Value(state, "state.stage", "") <> "" Then Fail "Bootstrap has already been attempted"
     Set acl = shell.Exec("cacls.exe C:\Moxpack\private /T /G Administrators:F SYSTEM:F")
     acl.StdIn.WriteLine "Y" : acl.StdIn.Close
     Do While acl.Status = 0 : WScript.Sleep 100 : Loop
     If acl.ExitCode <> 0 Then Fail "Could not restrict private answer-file access"
     VerifyPayload
-    ' NT5 setup must have installed this signed driver using its normal policy.
-    found = False
-    For Each driver In wmi.ExecQuery("SELECT DeviceName,IsSigned FROM Win32_PnPSignedDriver")
-        If InStr(1, driver.DeviceName, "VirtIO Serial", vbTextCompare) > 0 Then
-            If IsNull(driver.IsSigned) Then Fail "VirtIO serial signature evidence is absent"
-            If driver.IsSigned <> True Then Fail "VirtIO serial driver is not signed"
-            found = True
-        End If
-    Next
-    If Not found Then Fail "Signed NT5 VirtIO serial driver was not installed"
+    Set registry = GetObject("winmgmts:{impersonationLevel=impersonate}!\\.\root\default:StdRegProv")
+    If RequiredDword(registry,"SOFTWARE\Microsoft\Windows\CurrentVersion\R2Setup","cd2chain") <> 0 Then Fail "R2 pre-logon continuation marker differs"
     code = shell.Run("schtasks.exe /Create /TN MoxpackNT5Resume /SC ONSTART /RU SYSTEM /TR " & Quote("cscript.exe //B //Nologo C:\Moxpack\Bootstrap.vbs resume"), 0, True)
     If code <> 0 Then Fail "Could not create the bounded startup continuation task"
+    If Value(config,"build.driver_helper_path","") <> "tools\driverinstall.exe" Then Fail "Unexpected driver helper path"
+    If Hash(root & "\tools\driverinstall.exe") <> config("build.driver_helper_sha256") Then Fail "Driver helper SHA-256 differs"
+    SaveState "driver-installing"
+    Set process = shell.Exec(Quote(root & "\tools\driverinstall.exe"))
+    started = Now
+    Do While process.Status = 0
+        If DateDiff("s",started,Now) >= 600 Then
+            process.Terminate
+            Receipt "driver-install", ",""passed"":false,""failure"":""helper_timeout"""
+            Fail "Driver installation exceeded its bounded deadline"
+        End If
+        WScript.Sleep 100
+    Loop
+    output = process.StdOut.ReadAll : errors = process.StdErr.ReadAll
+    code = process.ExitCode
+    If code <> 0 Or Len(errors) <> 0 Or Len(output) > 16384 Then
+        Receipt "driver-install", ",""passed"":false,""exit_code"":" & code & ",""helper_stdout"":" & Json(Left(output,16384)) & ",""helper_stderr"":" & Json(Left(errors,4096))
+        Fail "Native signed-driver installation failed"
+    End If
+    If Right(output,2) = vbCrLf Then output = Left(output,Len(output)-2)
+    If Right(output,1) = vbLf Then output = Left(output,Len(output)-1)
+    output = Trim(output)
+    If Left(output,1) <> "{" Or Right(output,1) <> "}" Then Fail "Native driver receipt is malformed"
+    Receipt "driver-install", ",""passed"":true,""exit_code"":0,""helper_sha256"":" & Json(config("build.driver_helper_sha256")) & ",""helper"":" & output
+    state("state.driver_setup_exit_code") = "0"
+    state("state.driver_setup_boot") = BootTime()
+    state("state.driver_setup_receipt_sha256") = Hash(root & "\driver-install.json")
+    state("state.driver_setup_manifest_sha256") = Hash(root & "\bootstrap.ini")
+    NormalReboot "driver-reboot"
+End Sub
+
+Sub ContinueBootstrap()
+    Dim code, evidence
+    VerifyPayload
+    evidence = DriverEvidenceJson()
+    evidence = SignedSerialDriversJson()
     SaveState "r2-installing"
     ' Original R2Setup.chm requires cmd /c to wait for setup and documents /sr
     ' to suppress its reboot; only NormalReboot owns the continuation boundary.
@@ -339,9 +410,12 @@ Sub ResumeBoot()
     Dim stage, service, ready, count, r2
     stage = Value(state, "state.stage", "")
     If stage = "sealed" Then FirstBoot : Exit Sub
-    If stage <> "bootstrap-reboot" And stage <> "patch-reboot" And stage <> "windows-update-reboot" And stage <> "audit-reboot" Then Fail "No completed operation authorizes resume"
+    If stage <> "driver-reboot" And stage <> "bootstrap-reboot" And stage <> "patch-reboot" And stage <> "windows-update-reboot" And stage <> "audit-reboot" Then Fail "No completed operation authorizes resume"
     If BootTime() = Value(state, "state.previous_boot", "") Then Fail "Expected a new boot before resuming"
+    If stage = "driver-reboot" Then ContinueBootstrap : Exit Sub
     If stage = "bootstrap-reboot" Then
+        r2 = DriverEvidenceJson()
+        r2 = SignedSerialDriversJson()
         r2 = R2EvidenceJson()
         ready = False
         For count = 1 To 36
@@ -466,7 +540,8 @@ Sub Readiness()
 End Sub
 
 Sub Inventory()
-    Dim os, row, fixes, separator, text, service, signedDrivers, activation, count, qga, info, kernel, regional, pending, wu, r2
+    Dim os, row, fixes, separator, text, service, signedDrivers, activation, count, qga, info, kernel, regional, pending, wu, r2, driverSetup
+    driverSetup = DriverEvidenceJson()
     r2 = R2EvidenceJson()
     fixes = "[" : separator = ""
     For Each row In wmi.ExecQuery("SELECT HotFixID FROM Win32_QuickFixEngineering")
@@ -487,15 +562,7 @@ Sub Inventory()
         qga = ",""state"":" & Json(service.State) & ",""start_mode"":" & Json(service.StartMode) & ",""path"":" & Json(service.PathName)
     Next
     qga = "{""instances"":" & count & qga & "}"
-    signedDrivers = "[" : separator = ""
-    For Each row In wmi.ExecQuery("SELECT DeviceName,DeviceID,DriverVersion,InfName,IsSigned FROM Win32_PnPSignedDriver")
-        If Not IsNull(row.DeviceName) Then
-            If InStr(1,row.DeviceName,"VirtIO Serial",vbTextCompare) > 0 Then
-                signedDrivers = signedDrivers & separator & "{""device_name"":" & Json(row.DeviceName) & ",""device_id"":" & Json(row.DeviceID) & ",""driver_version"":" & Json(row.DriverVersion) & ",""inf_name"":" & Json(row.InfName) & ",""is_signed"":" & LCase(CStr(row.IsSigned)) & "}" : separator = ","
-            End If
-        End If
-    Next
-    signedDrivers = signedDrivers & "]"
+    signedDrivers = SignedSerialDriversJson()
     Set info = CreateObject("Microsoft.Update.SystemInfo")
     pending = "{""wua"":" & WuBool(info.RebootRequired) & ",""pending_file_rename"":" & WuBool(PendingFileRename()) & ",""update_exe_volatile"":" & NumberJson(Reg("HKLM\SOFTWARE\Microsoft\Updates\UpdateExeVolatile",0)) & ",""system_setup"":" & NumberJson(Reg("HKLM\SYSTEM\Setup\SystemSetupInProgress",Null)) & ",""mini_setup"":" & NumberJson(Reg("HKLM\SYSTEM\Setup\MiniSetupInProgress",0)) & "}"
     regional = "{""timezone_bias"":" & NumberJson(Reg("HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation\Bias",Null)) & ",""timezone_standard_name"":" & Json(Reg("HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation\StandardName",Null)) & ",""system_locale"":" & Json(Reg("HKLM\SYSTEM\CurrentControlSet\Control\Nls\Language\Default",Null)) & ",""culture"":" & Json(Reg("HKU\.DEFAULT\Control Panel\International\Locale",Null)) & ",""keyboard_layouts"":" & KeyboardJson() & "}"
@@ -503,7 +570,7 @@ Sub Inventory()
     kernel = "{""file_version"":" & Json(fso.GetFileVersion(kernel)) & ",""sha256"":" & Json(Hash(kernel)) & "}"
     wu = "{""pass"":" & CLng(Value(state,"state.wu_pass","0")) & ",""complete"":" & WuBool(Value(state,"state.wu_complete","0")="1") & ",""clean_scan_boot"":" & Json(Value(state,"state.wu_clean_scan_boot","")) & ",""receipt_sha256"":" & Json(Value(state,"state.wu_receipt_sha256","")) & "}"
     For Each os In wmi.ExecQuery("SELECT Caption,Version,ServicePackMajorVersion,ProductType,LastBootUpTime FROM Win32_OperatingSystem")
-        text = "{""schema_version"":1,""profile_id"":""server2003r2"",""acceptance"":false,""stage"":" & Json(Value(state,"state.stage","")) & ",""architecture"":" & Json(shell.ExpandEnvironmentStrings("%PROCESSOR_ARCHITECTURE%")) & ",""caption"":" & Json(os.Caption) & ",""version"":" & Json(os.Version) & ",""service_pack"":" & os.ServicePackMajorVersion & ",""product_type"":" & os.ProductType & ",""boot_time"":" & Json(os.LastBootUpTime) & ",""machine_sid"":" & Json(MachineSid()) & ",""manifest_sha256"":" & Json(Hash(root & "\bootstrap.ini")) & ",""patch_index"":" & CLng(Value(state,"state.patch_index","0")) & ",""patch_count"":" & CLng(config("build.patch_count")) & ",""hotfix_ids"":" & fixes & ",""r2"":" & r2 & ",""kernel"":" & kernel & ",""activation"":" & activation & ",""regional"":" & regional & ",""pending_reboot"":" & pending & ",""qga"":" & qga & ",""signed_vioserial"":" & signedDrivers & ",""windows_update"":" & wu & ",""cleanup"":" & CleanupJson() & "}"
+        text = "{""schema_version"":1,""profile_id"":""server2003r2"",""acceptance"":false,""stage"":" & Json(Value(state,"state.stage","")) & ",""architecture"":" & Json(shell.ExpandEnvironmentStrings("%PROCESSOR_ARCHITECTURE%")) & ",""caption"":" & Json(os.Caption) & ",""version"":" & Json(os.Version) & ",""service_pack"":" & os.ServicePackMajorVersion & ",""product_type"":" & os.ProductType & ",""boot_time"":" & Json(os.LastBootUpTime) & ",""machine_sid"":" & Json(MachineSid()) & ",""manifest_sha256"":" & Json(Hash(root & "\bootstrap.ini")) & ",""patch_index"":" & CLng(Value(state,"state.patch_index","0")) & ",""patch_count"":" & CLng(config("build.patch_count")) & ",""hotfix_ids"":" & fixes & ",""r2"":" & r2 & ",""driver_setup"":" & driverSetup & ",""kernel"":" & kernel & ",""activation"":" & activation & ",""regional"":" & regional & ",""pending_reboot"":" & pending & ",""qga"":" & qga & ",""signed_vioserial"":" & signedDrivers & ",""windows_update"":" & wu & ",""cleanup"":" & CleanupJson() & "}"
         WriteText root & "\inventory.json", text
         WScript.StdOut.WriteLine text
         Exit Sub

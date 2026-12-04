@@ -12,6 +12,9 @@ text = stream.ReadAll : stream.Close
 ExecuteGlobal Mid(text,InStr(text,"Function ReadIni("))
 Set stream = fso.OpenTextFile(root & "\WindowsUpdate.vbs",1,False)
 ExecuteGlobal stream.ReadAll : stream.Close
+Set stream = fso.OpenTextFile(root & "\PreLogon.vbs",1,False)
+text = stream.ReadAll : stream.Close
+ExecuteGlobal Mid(text,InStr(text,"Sub PrepareR2Chain("))
 Set config = CreateObject("Scripting.Dictionary")
 Set state = CreateObject("Scripting.Dictionary")
 config("build.public_update_exceptions") = "KB4500331"
@@ -33,8 +36,45 @@ Class WaitFixture
         aborts = aborts+1 : finished = True
     End Sub
 End Class
+Class FakeSerialDriver
+    Public DeviceName, DeviceID, DriverVersion, InfName, IsSigned
+End Class
+Class FakeSerialEntity
+    Public DeviceID, ConfigManagerErrorCode
+End Class
+Class FakeSerialWmi
+    Public driver, entity
+    Public Function ExecQuery(query)
+        If InStr(query,"Win32_PnPEntity") > 0 Then
+            ExecQuery = Array(entity)
+        Else
+            ExecQuery = Array(driver)
+        End If
+    End Function
+End Class
 Dim waitJob
 If WScript.Arguments.Count = 2 Then
+    If Left(WScript.Arguments(1),14) = "driver-health-" Then
+        Dim fakeDriver, fakeEntity, driverMode
+        Set fakeDriver = New FakeSerialDriver
+        Set fakeEntity = New FakeSerialEntity
+        config("build.driver_hardware_id") = "PCI\VEN_1AF4&DEV_1003&SUBSYS_00031AF4&REV_00"
+        config("build.driver_version") = "52.73.104.12600"
+        fakeDriver.DeviceID = config("build.driver_hardware_id") & "\3&123&0&50"
+        fakeDriver.DeviceName = "VirtIO Serial Driver"
+        fakeDriver.DriverVersion = config("build.driver_version")
+        fakeDriver.InfName = "oem0.inf" : fakeDriver.IsSigned = True
+        fakeEntity.DeviceID = fakeDriver.DeviceID : fakeEntity.ConfigManagerErrorCode = 0
+        driverMode = WScript.Arguments(1)
+        If driverMode = "driver-health-error" Then fakeEntity.ConfigManagerErrorCode = 28
+        If driverMode = "driver-health-version" Then fakeDriver.DriverVersion = "1.0.0.0"
+        If driverMode = "driver-health-unsigned" Then fakeDriver.IsSigned = False
+        If driverMode = "driver-health-missing" Then fakeEntity.DeviceID = "PCI\OTHER"
+        Set wmi = New FakeSerialWmi
+        Set wmi.driver = fakeDriver : Set wmi.entity = fakeEntity
+        WScript.StdOut.WriteLine SignedSerialDriversJson()
+        WScript.Quit 0
+    End If
     If WScript.Arguments(1) = "verify-fixture" Then
         Set config = ReadIni(root & "\hash-fixtures.ini")
         text = Now
@@ -110,8 +150,53 @@ Class FakeDwordRegistry
         foundValue = value : GetDWORDValue = result
     End Function
 End Class
+Class FakeRegistryWriter
+    Public writes, path, value, valueType, readValue, readError
+    Private Sub Class_Initialize
+        writes = 0 : readValue = CLng(0) : readError = 0
+    End Sub
+    Public Function RegRead(target)
+        If readError <> 0 Then Err.Raise readError, , "Fixture registry read failed"
+        RegRead = readValue
+    End Function
+    Public Sub RegWrite(target, data, kind)
+        writes = writes+1 : path = target : value = data : valueType = kind
+    End Sub
+End Class
 
 Dim registry, invalid
+Dim writer
+Set writer = New FakeRegistryWriter
+Set registry = New FakeDwordRegistry
+PrepareR2Chain writer, "AMD64"
+AssertEqual writer.writes,1,"pre-logon writes one exact value"
+AssertEqual writer.path,"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\R2Setup\cd2chain","pre-logon only controls the interactive chain"
+AssertEqual writer.value,0,"pre-logon marker value"
+AssertEqual writer.valueType,"REG_DWORD","pre-logon marker type"
+On Error Resume Next
+PrepareR2Chain writer, "x86"
+number = Err.Number : Err.Clear
+On Error GoTo 0
+AssertEqual number,vbObjectError+240,"WOW64 pre-logon is rejected"
+AssertEqual writer.writes,1,"WOW64 never writes a redirected marker"
+writer.readValue = "0"
+On Error Resume Next
+PrepareR2Chain writer, "AMD64"
+number = Err.Number : Err.Clear
+On Error GoTo 0
+AssertEqual number,vbObjectError+242,"pre-logon rejects wrong registry type"
+writer.readValue = CLng(1)
+On Error Resume Next
+PrepareR2Chain writer, "AMD64"
+number = Err.Number : Err.Clear
+On Error GoTo 0
+AssertEqual number,vbObjectError+245,"pre-logon rejects wrong marker value"
+writer.readError = vbObjectError+246
+On Error Resume Next
+PrepareR2Chain writer, "AMD64"
+number = Err.Number : Err.Clear
+On Error GoTo 0
+AssertEqual number,vbObjectError+246,"pre-logon absent-value or registry errors remain fatal"
 Set registry = New FakeDwordRegistry
 AssertEqual RequiredDword(registry,"fixture","Installed"),0,"explicit DWORD zero is measurable"
 registry.types = Array(1)

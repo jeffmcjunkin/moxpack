@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from test_build_nt5_driver import write_certificates
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 import prepare_nt5 as media
@@ -68,6 +69,48 @@ class MediaTests(unittest.TestCase):
             with self.subTest(url=url):
                 self.assertFalse(media.allowed_download(url))
         self.assertTrue(media.allowed_download('https://catalog.s.download.windowsupdate.com/a.exe'))
+
+    def test_http_certificate_exception_requires_exact_url_hash_and_size(self):
+        pin = media.CERTIFICATES['thawte_timestamp']
+        self.assertFalse(media.allowed_download(media.THAWTE_ROOT_URL))
+        self.assertTrue(media.allowed_download(media.THAWTE_ROOT_URL, pin))
+        for row in [dict(pin, sha256='f'*64), dict(pin, bytes=pin['bytes']+1)]:
+            self.assertFalse(media.allowed_download(media.THAWTE_ROOT_URL, row))
+        for url in [media.THAWTE_ROOT_URL+'?x=1', media.THAWTE_ROOT_URL.replace('ctldl.', 'evil.'),
+                    media.THAWTE_ROOT_URL.replace('be36a456', '00000000')]:
+            self.assertFalse(media.allowed_download(url, pin))
+
+    def test_publisher_extraction_requires_one_exact_catalog_member(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary)/'catalog.cat'
+            certificate = b'\x30\x82\x01\x00' + bytes(range(256))
+            pin = {'bytes': len(certificate), 'sha256': hashlib.sha256(certificate).hexdigest()}
+            path.write_bytes(b'catalog prefix' + certificate + b'other members')
+            self.assertEqual(media.extract_pinned_der(path, pin), certificate)
+            for data in [certificate[:-1], certificate+certificate, certificate[:-1]+b'changed']:
+                path.write_bytes(data)
+                with self.assertRaisesRegex(ValueError, 'exactly one'):
+                    media.extract_pinned_der(path, pin)
+
+    def test_driver_trust_preserves_pinned_certificates_and_rejects_role_changes(self):
+        lock = json.loads((Path(__file__).resolve().parents[1]/'patches/nt5.json').read_text())
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            certificates = write_certificates(root/'certificates')
+            catalog = root/'vioser.cat'
+            catalog.write_bytes(b'fixture' + certificates['red_hat_publisher'].read_bytes())
+            lock['driver_trust']['red_hat_publisher'].update(
+                source_sha256=media.digest(catalog), source_bytes=catalog.stat().st_size)
+            downloads = {row['filename']: certificates[name] for name,row in lock['driver_trust'].items() if 'filename' in row}
+            work = root/'work'; work.mkdir()
+            with patch.object(media, 'fetch', side_effect=lambda row,cache: downloads[row['filename']]):
+                result = media.prepare_driver_trust(lock,catalog,work,root/'cache')
+            for name,path in result.items():
+                self.assertEqual(path.read_bytes(),certificates[name].read_bytes())
+            lock['driver_trust']['red_hat_publisher']['store'] = 'ROOT'
+            other = root/'other'; other.mkdir()
+            with self.assertRaisesRegex(ValueError, 'store role'):
+                media.prepare_driver_trust(lock,catalog,other,root/'cache')
 
     @unittest.skipUnless(shutil.which('xorriso'), 'Requires xorriso')
     def test_real_remaster_preserves_boot_and_original_and_private_files(self):

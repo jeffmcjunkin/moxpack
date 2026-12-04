@@ -81,12 +81,36 @@ storage and an inbox Intel e1000 driver. No console setup steps are expected.
 
 The separate NT5 provisioner uses the QEMU guest agent and Windows Script Host;
 it does not require installing PowerShell or enabling WinRM on Server 2003.
-Clang and LLD run only on the build host to compile the small R2 detection helper
+Clang and LLD run only on the build host to compile the native driver installer
+and small R2 detection helper
 from repository source. The build retains its source, toolchain and executable
 hashes and checks its NT5-compatible imports. R2 completion requires a successful
 original Disc 2 installer receipt, a later boot, the expected setup registry
 values, and Microsoft's native R2 system metric. The source audit and fresh clone
 both retain and verify that evidence.
+
+Original SP2 media lacks the certificate roots needed by the pinned Fedora
+serial driver. Preparation pins the genuine VeriSign G5 and Thawte timestamp
+roots and extracts the exact Red Hat publisher certificate from the pinned
+driver catalog. The native installer adds those roots to LocalMachine ROOT and
+the publisher to TrustedPublisher. Their bytes, store roles, source and helper
+build hashes are retained. The Thawte download has one exact Microsoft HTTP
+endpoint exception, bound to its published certificate hash and size; other
+downloads retain the HTTPS allowlist.
+
+The installer uses native
+[driver signature verification](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/using-setupapi-to-verify-driver-authenticode-signatures)
+and installs only the declared hardware ID through
+[UpdateDriverForPlugAndPlayDevices](https://learn.microsoft.com/en-us/windows/win32/api/newdev/nf-newdev-updatedriverforplugandplaydevicesw)
+with NONINTERACTIVE. Windows retains its signature policy; any required UI or
+failed verification stops the build. A normal reboot must precede measurement
+of the signed driver version and healthy device state, followed by R2 and QGA
+installation and their existing reboot. The source audit and clone bind the
+original driver receipt, exact certificate roles, helper hash and boot order.
+Pre-logon setup suppresses only CD1's interactive CD2 launcher; the explicit R2
+installer and completion checks remain mandatory. Bootstrap stdout and stderr
+are retained under `C:\Moxpack\private` for failures before QGA is available.
+
 Payload hashing uses the pinned x64 console executable from the official
 [7-Zip Extra release](https://www.7-zip.org/download.html). Its archive and
 executable are checked against SHA-256 pins during media preparation; the guest

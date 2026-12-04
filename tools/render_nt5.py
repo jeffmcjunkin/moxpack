@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import tempfile
+from build_nt5_driver import CERTIFICATES, HARDWARE_ID
 
 ROOT = Path(__file__).resolve().parents[1]
 KINDS = {'update-exe': (0, 3010), 'msi': (0, 3010), 'legacy-update': (0, 3010)}
@@ -15,7 +16,8 @@ REQUIRED = {
     'drivers/vioserial/vioser.inf', 'drivers/vioserial/vioser.cat',
     'drivers/vioserial/vioser.sys', 'drivers/vioserial/WdfCoInstaller01009.dll',
     'packages/qga.msi', 'sysprep/sysprep.exe', 'sysprep/setupcl.exe',
-    'tools/7za.exe', 'tools/7zip-license.txt', 'tools/r2probe.exe',
+    'tools/7za.exe', 'tools/7zip-license.txt', 'tools/r2probe.exe', 'tools/driverinstall.exe',
+    *('trust/' + name + '.cer' for name in CERTIFICATES),
 }
 
 
@@ -104,7 +106,12 @@ def answers(manifest, key, password, final=False):
     sections['Networking'] = {'InstallDefaultComponents': 'Yes'}
     sections['LicenseFilePrintData'] = {'AutoMode': 'PerSeat'}
     if not final:
-        sections['GuiRunOnce'] = {'Command0': quote(r'cscript.exe //B //Nologo C:\Moxpack\Bootstrap.vbs bootstrap')}
+        # cmd /c preserves cscript's exit status while retaining pre-QGA errors.
+        # These fixed paths contain no spaces or user-supplied command content.
+        sections['GuiRunOnce'] = {'Command0': quote(
+            r'C:\WINDOWS\System32\cmd.exe /d /c C:\WINDOWS\System32\cscript.exe '
+            r'//B //Nologo C:\Moxpack\Bootstrap.vbs bootstrap '
+            r'>C:\Moxpack\private\bootstrap.stdout.log 2>C:\Moxpack\private\bootstrap.stderr.log')}
     return ini(sections)
 
 
@@ -151,7 +158,7 @@ def prepare(manifest, cd1_tree, cd2_tree, key, password, output):
         destination = relative(row['destination'])
         if destination.lower() in {p.lower() for p in files}:
             raise ValueError('Duplicate or case-colliding payload path')
-        if not destination.startswith(('drivers/', 'packages/', 'patches/', 'sysprep/', 'tools/')):
+        if not destination.startswith(('drivers/', 'packages/', 'patches/', 'sysprep/', 'tools/', 'trust/')):
             raise ValueError('Payload destination is outside the allowed directories')
         files[destination] = (checked_file(row), row)
     if not REQUIRED.issubset(files):
@@ -159,6 +166,17 @@ def prepare(manifest, cd1_tree, cd2_tree, key, password, output):
     inf = files['drivers/vioserial/vioser.inf'][0].read_bytes().decode('utf-8-sig', errors='replace')
     if 'NTamd64.5.2' not in inf or not re.search(r'CatalogFile\s*=\s*vioser\.cat', inf, re.I):
         raise ValueError('vioserial INF must target NTamd64.5.2 and reference its signed catalog')
+    version = re.search(r'^DriverVer\s*=\s*[^,\r\n]+,\s*([0-9.]+)', inf, re.I | re.M)
+    if version is None or HARDWARE_ID.lower() not in inf.lower():
+        raise ValueError('NT5 serial INF must declare its pinned version and exact hardware identity')
+    trust = [dict(name=name, **row) for name, row in CERTIFICATES.items()]
+    if manifest.get('driver_trust') != trust:
+        raise ValueError('NT5 certificate identities or trust-store roles differ')
+    for name, pin in CERTIFICATES.items():
+        row = files['trust/' + name + '.cer'][1]
+        if row['sha256'] != pin['sha256'] or row['bytes'] != pin['bytes']:
+            raise ValueError('NT5 certificate bytes differ from the immutable pin')
+    trust_hash = hashlib.sha256(json.dumps(trust, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     patches = manifest.get('patches')
     if not isinstance(patches, list) or not patches:
         raise ValueError('An explicit ordered public-update manifest is required')
@@ -197,7 +215,9 @@ def prepare(manifest, cd1_tree, cd2_tree, key, password, output):
         (payload / 'private').mkdir(parents=True, mode=0o700)
         (overlay / 'AMD64/WINNT.SIF').write_bytes(answers(manifest, key, password).encode('ascii'))
         (payload / 'private/Sysprep.inf').write_bytes(answers(manifest, key, password, final=True).encode('ascii'))
-        for name in ('Bootstrap.vbs', 'HashFile.js', 'WindowsUpdate.vbs'):
+        (overlay / '$OEM$/CMDLINES.TXT').write_bytes(
+            b'[Commands]\r\n"C:\\WINDOWS\\System32\\cscript.exe //B //NoLogo C:\\Moxpack\\PreLogon.vbs"\r\n')
+        for name in ('Bootstrap.vbs', 'HashFile.js', 'WindowsUpdate.vbs', 'PreLogon.vbs'):
             shutil.copyfile(ROOT / 'windows/legacy2003' / name, payload / name)
         shutil.copytree(cd2_tree, payload / 'R2')
         for name, (source, row) in files.items():
@@ -215,6 +235,11 @@ def prepare(manifest, cd1_tree, cd2_tree, key, password, output):
                     'r2_probe_sha256': files['tools/r2probe.exe'][1]['sha256'],
                     'r2_probe_bytes': files['tools/r2probe.exe'][1]['bytes'],
                     'r2_build_number': 3959,
+                    'driver_helper_path': r'tools\driverinstall.exe',
+                    'driver_helper_sha256': files['tools/driverinstall.exe'][1]['sha256'],
+                    'driver_helper_bytes': files['tools/driverinstall.exe'][1]['bytes'],
+                    'driver_hardware_id': HARDWARE_ID, 'driver_version': version.group(1),
+                    'driver_trust_sha256': trust_hash,
                     'wu_max_passes': 20, 'wu_pass_timeout_seconds': 7200}}
         inventory = []
         for path in sorted(payload.rglob('*')):

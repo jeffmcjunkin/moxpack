@@ -37,8 +37,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Native R2 probe build failed' }
           $probeExe = Join-Path $probe 'r2probe.exe'
           ./tests/test_nt5_probe.ps1 -ProbePath $probeExe
+          ./tests/test_nt5_driver.ps1
           Copy-Item -LiteralPath $probeExe -Destination (Join-Path $fixture 'tools/r2probe.exe')
           ./tests/test_nt5_hash.ps1 -NativeFixture $fixture
+          ./tests/test_nt5_prelogon.ps1
+          ./tests/test_nt5_driver_health.ps1 -NativeFixture $fixture
           & cscript.exe //B //NoLogo tests/test_nt5_guest.vbs $fixture
           if ($LASTEXITCODE -ne 0) { throw 'Native NT5 guest helper tests failed' }
           $out = Join-Path $env:RUNNER_TEMP 'nt5-timeout.stdout'

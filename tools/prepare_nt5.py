@@ -14,10 +14,12 @@ import urllib.parse
 import urllib.request
 from render_nt5 import prepare as render, read_private
 from build_nt5_probe import build_probe
+from build_nt5_driver import build_driver, CERTIFICATES
 
 ROOT = Path(__file__).resolve().parents[1]
 BOOT_IMAGE = 'MOXBOOT.BIN'
 BOOT_CATALOG = 'MOXBOOT.CAT'
+THAWTE_ROOT_URL = 'http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en/be36a4562fb2ee05dbb3d32323adf445084ed656.crt'
 
 
 def digest(path):
@@ -50,18 +52,21 @@ def select_media(media, lock):
     return rows, original
 
 
-def allowed_download(url):
+def allowed_download(url, row=None):
+    if url == THAWTE_ROOT_URL and isinstance(row, dict):
+        pin = CERTIFICATES['thawte_timestamp']
+        return row.get('sha256') == pin['sha256'] and row.get('bytes') == pin['bytes']
     parsed = urllib.parse.urlsplit(url)
     host = parsed.hostname or ''
     return (parsed.scheme == 'https' and not parsed.username and not parsed.password
             and (host in {'fedorapeople.org', 'github.com', 'release-assets.githubusercontent.com',
                           'objects.githubusercontent.com', 'download.microsoft.com',
-                          'download.windowsupdate.com'} or host.endswith('.download.windowsupdate.com')))
+                          'download.windowsupdate.com', 'cacerts.digicert.com'} or host.endswith('.download.windowsupdate.com')))
 
 
 def fetch(row, cache):
     name = row['filename']
-    if not re.fullmatch(r'[A-Za-z0-9_.-]+\.(iso|exe|7z)', name, re.I) or not allowed_download(row['url']):
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+\.(iso|exe|7z|cer|crt)', name, re.I) or not allowed_download(row['url'], row):
         raise ValueError('Unexpected NT5 download source or filename')
     cache = Path(cache)
     cache.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -72,7 +77,7 @@ def fetch(row, cache):
     try:
         request = urllib.request.Request(row['url'], headers={'User-Agent': 'Moxpack/1.0'})
         with os.fdopen(descriptor, 'wb') as stream, urllib.request.urlopen(request, timeout=120) as response:
-            if not allowed_download(response.geturl()) or response.status != 200:
+            if not allowed_download(response.geturl(), row) or response.status != 200:
                 raise ValueError('NT5 download redirected outside its allowed HTTPS sources')
             size = 0
             for block in iter(lambda: response.read(4 * 1024 * 1024), b''):
@@ -88,6 +93,55 @@ def fetch(row, cache):
     finally:
         os.unlink(temporary)
     return destination
+
+
+def extract_pinned_der(catalog, row):
+    """Select the exact pinned public certificate bytes from its original catalog."""
+    data = Path(catalog).read_bytes()
+    length = row['bytes']
+    if not 128 <= length <= 16384 or len(data) > 4 * 1024 * 1024:
+        raise ValueError('Unbounded NT5 certificate/catalog input')
+    # These pinned X.509 certificates use a two-byte DER content length.
+    prefix = b'\x30\x82' + (length - 4).to_bytes(2, 'big')
+    matches = []
+    position = 0
+    while True:
+        position = data.find(prefix, position)
+        if position < 0:
+            break
+        candidate = data[position:position + length]
+        if len(candidate) == length and hashlib.sha256(candidate).hexdigest() == row['sha256']:
+            matches.append(candidate)
+        position += len(prefix)
+    if len(matches) != 1:
+        raise ValueError('Catalog must contain exactly one copy of the pinned publisher certificate')
+    return matches[0]
+
+
+def prepare_driver_trust(lock, catalog, work, cache):
+    rows = lock.get('driver_trust', {})
+    if set(rows) != set(CERTIFICATES):
+        raise ValueError('Driver trust must name exactly the three fixed certificates')
+    for name, pin in CERTIFICATES.items():
+        if any(rows[name].get(key) != value for key, value in pin.items()):
+            raise ValueError('NT5 certificate pin or store role differs: ' + name)
+    output = Path(work) / 'driver_trust'
+    output.mkdir(mode=0o700)
+    certificates = {}
+    for name, pin in CERTIFICATES.items():
+        row = rows[name]
+        destination = output / (name + '.cer')
+        if name == 'red_hat_publisher':
+            if row.get('source') != 'drivers/vioserial/vioser.cat':
+                raise ValueError('NT5 publisher must come from the original pinned catalog')
+            checked(catalog, {'sha256': row['source_sha256'], 'bytes': row['source_bytes']})
+            destination.write_bytes(extract_pinned_der(catalog, pin))
+        else:
+            shutil.copyfile(fetch(row, cache), destination)
+        checked(destination, pin)
+        destination.chmod(0o600)
+        certificates[name] = destination
+    return certificates
 
 
 def run(command, log):
@@ -296,6 +350,16 @@ def prepare(config, run_dir, vmid, password):
     add(license_file, 'tools/7zip-license.txt')
     for name in ('vioser.inf', 'vioser.cat', 'vioser.sys', 'WdfCoInstaller01009.dll'):
         add(find_file(work / 'virtio_nt5', 'vioserial/2k3/amd64/' + name), 'drivers/vioserial/' + name)
+    catalog = find_file(work / 'virtio_nt5', 'vioserial/2k3/amd64/vioser.cat')
+    certificates = prepare_driver_trust(lock, catalog, work, cache)
+    driver_helper = build_driver(work / 'driver_helper', certificates=certificates)
+    manifest['driver_trust'] = [dict(name=name, **row) for name, row in CERTIFICATES.items()]
+    manifest['driver_helper_build'] = {'receipt_path': str(driver_helper['receipt_path']),
+                                      'receipt_sha256': digest(driver_helper['receipt_path']),
+                                      'sha256': driver_helper['sha256'], 'bytes': driver_helper['bytes']}
+    add(driver_helper['path'], 'tools/driverinstall.exe')
+    for name, path in certificates.items():
+        add(path, 'trust/' + name + '.cer')
     qga = find_file(work / 'qga_iso', 'guest-agent/qemu-ga-x64.msi')
     checked(qga, {'bytes': 1932288, 'sha256': '5b511e99353771a98209a965d829d72a6a12ff67766be740133ba996073111b0'})
     add(qga, 'packages/qga.msi')
