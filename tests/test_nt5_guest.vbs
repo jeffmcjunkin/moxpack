@@ -32,6 +32,10 @@ Class WaitFixture
 End Class
 Dim waitJob
 If WScript.Arguments.Count = 2 Then
+    If WScript.Arguments(1) = "hash-failure" Then
+        text = Hash(root & "\does-not-exist.fixture")
+        WScript.Quit 2
+    End If
     If WScript.Arguments(1) = "status" Then
         action = "status"
         state("state.stage") = "sealed"

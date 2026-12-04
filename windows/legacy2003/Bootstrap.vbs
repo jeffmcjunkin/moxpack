@@ -132,14 +132,19 @@ Function BootTime()
 End Function
 
 Function Hash(path)
-    Dim process, result
+    Dim process, result, errors, diagnostic
     ' Machine-readable output uses StdOut explicitly, including batch mode.
-    Set process = shell.Exec("cscript.exe //Nologo " & Quote(root & "\HashFile.js") & " " & Quote(path))
+    ' A Node.js installation can change .js associations; select classic WSH.
+    Set process = shell.Exec("cscript.exe //E:JScript //Nologo " & Quote(root & "\HashFile.js") & " " & Quote(path))
     result = process.StdOut.ReadAll
     If Right(result,2) = vbCrLf Then result = Left(result,Len(result)-2)
+    errors = process.StdErr.ReadAll
     Do While process.Status = 0 : WScript.Sleep 100 : Loop
-    If process.ExitCode <> 0 Or Len(result) <> 64 Then Fail "File hash failed"
-    If Not WuMatches("^[a-f0-9]{64}$",result) Then Fail "File hash result is malformed"
+    If process.ExitCode <> 0 Or Len(result) <> 64 Or Not WuMatches("^[a-f0-9]{64}$",result) Then
+        diagnostic = "{""schema_version"":1,""operation"":""hash"",""passed"":false,""child_exit_code"":" & process.ExitCode & ",""stdout_length"":" & Len(result) & ",""stderr_length"":" & Len(errors) & ",""stdout"":" & Json(Left(result,256)) & ",""stderr"":" & Json(Left(errors,4096)) & "}"
+        WriteText root & "\hash-failure.json",diagnostic
+        Fail "File hash failed; child exit code " & process.ExitCode & "; stderr: " & Left(Replace(errors,vbCrLf," "),1024)
+    End If
     Hash = LCase(result)
 End Function
 

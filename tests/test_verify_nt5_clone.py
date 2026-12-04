@@ -209,5 +209,23 @@ class WorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'Preserve earlier'):self.run_verify()
         self.assertEqual(self.output.read_text(),'earlier failure');self.assertEqual(self.calls,[])
 
+    def test_attached_master_installation_media_blocks_clone_creation(self):
+        self.master['ide2']='local:iso/private-unattended.iso,media=cdrom'
+        with self.assertRaisesRegex(ValueError,'installation media remains attached'):self.run_verify()
+        self.assertFalse(any(method!='GET' for method,_,_ in self.calls))
+
+    def test_attached_clone_media_blocks_boot_and_is_safely_removed(self):
+        self.hardware['sata1']='local:iso/private-unattended.iso,media=cdrom'
+        with self.assertRaisesRegex(ValueError,'installation media remains attached'):self.run_verify()
+        self.assertFalse(any(path.endswith('/status/start') for _,path,_ in self.calls))
+        self.assertTrue(json.loads(self.output.read_text())['clone_removed'])
+
+    def test_empty_cd_drive_is_allowed_but_all_mounted_cd_ports_are_rejected(self):
+        for port in ['ide2','sata1','scsi2','virtio3']:
+            clone.require_hardware(dict(self.master,**{port:'none,media=cdrom'}))
+            for value in ['local:iso/input.iso,media=cdrom', 'local:vm-9213-cloudinit,media=cdrom', 'cdrom']:
+                with self.subTest(port=port,value=value),self.assertRaisesRegex(ValueError,'installation media remains attached'):
+                    clone.require_hardware(dict(self.master,**{port:value}))
+
 
 if __name__=='__main__':unittest.main()

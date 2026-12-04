@@ -63,6 +63,13 @@ def source_evidence(run_dir, plan, template, node):
 
 
 def require_hardware(vm):
+    # The unattended remaster contains licensed answers. Packer's unmount
+    # setting is intent; both the actual master and clone must prove removal.
+    for device, value in vm.items():
+        if re.fullmatch(r'(?:ide|sata|scsi|virtio)\d+', device) and isinstance(value, str):
+            volume = value.split(',', 1)[0]
+            if volume == 'cdrom' or re.search(r'(?:^|,)media=cdrom(?:,|$)', value):
+                require(volume == 'none', 'NT5 installation media remains attached: ' + device)
     require(vm.get('bios', 'seabios') == 'seabios' and vm.get('ostype') == 'w2k3' and
             re.fullmatch(r'pc(?:-i440fx-\d+\.\d+)?', vm.get('machine', 'pc')) is not None and
             not any(key.startswith('tpmstate') for key in vm), 'NT5 clone hardware is not BIOS/i440fx')

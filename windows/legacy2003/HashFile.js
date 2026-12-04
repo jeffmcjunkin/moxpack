@@ -59,5 +59,10 @@ if(typeof WScript!=='undefined') {
         stream.Type=1;stream.Open();stream.LoadFromFile(WScript.Arguments(0));
         while(!stream.EOS) hash.update(new VBArray(stream.Read(1048576)).toArray());
         stream.Close();WScript.StdOut.WriteLine(hash.digest());
-    } catch(error) { WScript.StdErr.WriteLine('SHA-256 failed');WScript.Quit(1); }
+    } catch(error) {
+        var errorNumber = typeof error.number === 'number' ? error.number : 'unknown';
+        var errorText = String(error.description || error.message || 'No error description');
+        WScript.StdErr.WriteLine('SHA-256 failed (' + errorNumber + '): ' + errorText.substr(0, 1024));
+        WScript.Quit(1);
+    }
 }
