@@ -15,6 +15,7 @@ REQUIRED = {
     'drivers/vioserial/vioser.inf', 'drivers/vioserial/vioser.cat',
     'drivers/vioserial/vioser.sys', 'drivers/vioserial/WdfCoInstaller01009.dll',
     'packages/qga.msi', 'sysprep/sysprep.exe', 'sysprep/setupcl.exe',
+    'tools/7za.exe', 'tools/7zip-license.txt',
 }
 
 
@@ -149,11 +150,11 @@ def prepare(manifest, cd1_tree, cd2_tree, key, password, output):
         destination = relative(row['destination'])
         if destination.lower() in {p.lower() for p in files}:
             raise ValueError('Duplicate or case-colliding payload path')
-        if not destination.startswith(('drivers/', 'packages/', 'patches/', 'sysprep/')):
+        if not destination.startswith(('drivers/', 'packages/', 'patches/', 'sysprep/', 'tools/')):
             raise ValueError('Payload destination is outside the allowed directories')
         files[destination] = (checked_file(row), row)
     if not REQUIRED.issubset(files):
-        raise ValueError('Signed NT5 vioserial, QGA MSI and matched Sysprep tools are required')
+        raise ValueError('Signed NT5 vioserial, QGA MSI, matched Sysprep and pinned hashing tools are required')
     inf = files['drivers/vioserial/vioser.inf'][0].read_bytes().decode('utf-8-sig', errors='replace')
     if 'NTamd64.5.2' not in inf or not re.search(r'CatalogFile\s*=\s*vioser\.cat', inf, re.I):
         raise ValueError('vioserial INF must target NTamd64.5.2 and reference its signed catalog')
@@ -206,6 +207,9 @@ def prepare(manifest, cd1_tree, cd2_tree, key, password, output):
                     'edition': manifest['edition'], 'channel': manifest['channel'],
                     'patch_ceiling': manifest['patch_ceiling'], 'patch_count': len(patches),
                     'public_update_exceptions': ','.join(exceptions),
+                    'hash_tool_path': r'tools\7za.exe',
+                    'hash_tool_sha256': files['tools/7za.exe'][1]['sha256'],
+                    'hash_tool_bytes': files['tools/7za.exe'][1]['bytes'],
                     'wu_max_passes': 20, 'wu_pass_timeout_seconds': 7200}}
         inventory = []
         for path in sorted(payload.rglob('*')):

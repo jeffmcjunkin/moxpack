@@ -46,7 +46,7 @@ def allowed_download(url):
 
 def fetch(row, cache):
     name = row['filename']
-    if not re.fullmatch(r'[A-Za-z0-9_.-]+\.(iso|exe)', name, re.I) or not allowed_download(row['url']):
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+\.(iso|exe|7z)', name, re.I) or not allowed_download(row['url']):
         raise ValueError('Unexpected NT5 download source or filename')
     cache = Path(cache)
     cache.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -208,8 +208,12 @@ def prepare(config, run_dir, vmid, password):
         extract_iso(iso, tree, work / 'extract.log')
         manifest['media'][disc] = dict(lock['media'][disc], source=str(iso), tree_files=tree_manifest(tree))
     assets = {name: fetch(row, cache) for name, row in lock['assets'].items()}
-    for name, iso in assets.items():
-        extract_iso(iso, work / name, work / 'extract.log')
+    for name in ('virtio_nt5', 'qga_iso'):
+        extract_iso(assets[name], work / name, work / 'extract.log')
+    hash_tool = work / 'hash_tool'
+    hash_tool.mkdir(mode=0o700)
+    run([seven, 'x', '-y', '-o' + str(hash_tool), str(assets['hash_tool']),
+         'x64/7za.exe', 'License.txt'], work / 'hash-tool-extract.log')
     deploy = work / 'deploy'
     deploy.mkdir(mode=0o700)
     run([seven, 'x', '-y', '-o' + str(deploy), str(find_file(work / 'cd1', 'SUPPORT/TOOLS/DEPLOY.CAB'))],
@@ -219,6 +223,12 @@ def prepare(config, run_dir, vmid, password):
         manifest['files'].append({'source': str(source), 'destination': destination,
                                   'bytes': source.stat().st_size, 'sha256': digest(source)})
 
+    executable = find_file(hash_tool, 'x64/7za.exe')
+    license_file = find_file(hash_tool, 'License.txt')
+    checked(executable, lock['assets']['hash_tool']['executable'])
+    checked(license_file, lock['assets']['hash_tool']['license'])
+    add(executable, 'tools/7za.exe')
+    add(license_file, 'tools/7zip-license.txt')
     for name in ('vioser.inf', 'vioser.cat', 'vioser.sys', 'WdfCoInstaller01009.dll'):
         add(find_file(work / 'virtio_nt5', 'vioserial/2k3/amd64/' + name), 'drivers/vioserial/' + name)
     qga = find_file(work / 'qga_iso', 'guest-agent/qemu-ga-x64.msi')
@@ -241,7 +251,7 @@ def prepare(config, run_dir, vmid, password):
     receipt = remaster(original['cd1'], work / 'cd1', rendered / 'overlay', destination, work)
     receipt.update(profile_id='server2003r2', path=str(destination), manifest_sha256=digest(manifest_path))
     (work / 'media-receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
-    for name in ('cd1', 'cd2', 'virtio_nt5', 'qga_iso', 'deploy'):
+    for name in ('cd1', 'cd2', 'virtio_nt5', 'qga_iso', 'deploy', 'hash_tool'):
         shutil.rmtree(work / name)
     return {'iso_url': str(destination), 'iso_checksum': 'sha256:' + receipt['sha256'],
             'nt5_manifest': str(manifest_path),

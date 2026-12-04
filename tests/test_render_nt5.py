@@ -70,6 +70,10 @@ class Nt5RendererTests(unittest.TestCase):
         self.assertIn('2015-07-15',(payload/'bootstrap.ini').read_text())
         self.assertIn('legacy-update',(payload/'bootstrap.ini').read_text())
         self.assertIn('public_update_exceptions=KB4500331',(payload/'bootstrap.ini').read_text())
+        tool = next(row for row in self.manifest['files'] if row['destination'] == 'tools/7za.exe')
+        self.assertIn('hash_tool_path=tools\\7za.exe', (payload/'bootstrap.ini').read_text())
+        self.assertIn('hash_tool_sha256=' + tool['sha256'], (payload/'bootstrap.ini').read_text())
+        self.assertIn('hash_tool_bytes=' + str(tool['bytes']), (payload/'bootstrap.ini').read_text())
         for row in proof['payload']:
             self.assertEqual(render.digest(payload/row['path']),row['sha256'])
             self.assertNotIn('private/',row['path'])
@@ -80,6 +84,13 @@ class Nt5RendererTests(unittest.TestCase):
     def test_same_inputs_produce_identical_bytes(self):
         self.prepare(name='a'); self.prepare(name='b')
         self.assertEqual(self.inventory(self.base/'a'),self.inventory(self.base/'b'))
+
+    def test_native_hashing_tool_and_license_are_required(self):
+        for name in ('tools/7za.exe', 'tools/7zip-license.txt'):
+            manifest = copy.deepcopy(self.manifest)
+            manifest['files'] = [row for row in manifest['files'] if row['destination'] != name]
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'hashing tools'):
+                self.prepare(manifest)
 
     def test_lowercase_media_extraction_is_supported(self):
         (self.cd1/'AMD64').rename(self.cd1/'amd64')

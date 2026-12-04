@@ -72,6 +72,12 @@ storage and an inbox Intel e1000 driver. No console setup steps are expected.
 
 The separate NT5 provisioner uses the QEMU guest agent and Windows Script Host;
 it does not require installing PowerShell or enabling WinRM on Server 2003.
+Payload hashing uses the pinned x64 console executable from the official
+[7-Zip Extra release](https://www.7-zip.org/download.html). Its archive and
+executable are checked against SHA-256 pins during media preparation; the guest
+independently verifies the hashing executable before using it. The original
+license accompanies it. This keeps full payload verification practical on the
+older script engine without installing a desktop application.
 [Legacy Update](https://legacyupdate.net/help/compatibility) provides the update
 service compatibility layer; actual updates remain Microsoft packages. The
 installer version and hash are pinned, and it runs with documented

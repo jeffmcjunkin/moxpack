@@ -1,6 +1,6 @@
 Option Explicit
 ' NT5-only bootstrap. Host acceptance and clone validation remain separate gates.
-Dim fso, shell, wmi, root, config, state, action, lockPath, lockFile, lastReceiptText, lastReceiptStage, helper
+Dim fso, shell, wmi, root, config, state, action, lockPath, lockFile, lastReceiptText, lastReceiptStage, helper, nativeHashVerified, manifestDigest
 Set fso = CreateObject("Scripting.FileSystemObject")
 Set shell = CreateObject("WScript.Shell")
 Set wmi = GetObject("winmgmts:{impersonationLevel=impersonate}!\\.\root\cimv2")
@@ -131,7 +131,7 @@ Function BootTime()
     Fail "Boot evidence is unavailable"
 End Function
 
-Function Hash(path)
+Function ScriptHash(path)
     Dim process, result, errors, diagnostic
     ' Machine-readable output uses StdOut explicitly, including batch mode.
     ' A Node.js installation can change .js associations; select classic WSH.
@@ -145,7 +145,54 @@ Function Hash(path)
         WriteText root & "\hash-failure.json",diagnostic
         Fail "File hash failed; child exit code " & process.ExitCode & "; stderr: " & Left(Replace(errors,vbCrLf," "),1024)
     End If
-    Hash = LCase(result)
+    ScriptHash = LCase(result)
+End Function
+
+Sub EnsureNativeHashTool()
+    Dim path
+    If nativeHashVerified = True Then Exit Sub
+    If Value(config,"build.hash_tool_path","") <> "tools\7za.exe" Then Fail "Unexpected native hash tool path"
+    If Not WuMatches("^[a-f0-9]{64}$",Value(config,"build.hash_tool_sha256","")) Then Fail "Native hash tool pin is missing"
+    path = root & "\tools\7za.exe"
+    If Not fso.FileExists(path) Then Fail "Pinned native hash tool is missing"
+    If CDbl(fso.GetFile(path).Size) <> CDbl(config("build.hash_tool_bytes")) Then Fail "Native hash tool size differs"
+    If ScriptHash(path) <> config("build.hash_tool_sha256") Then Fail "Native hash tool SHA-256 differs"
+    nativeHashVerified = True
+End Sub
+
+Function Hash(path)
+    Dim process, output, errors, expression, lines, line, matches, match, count, result, expectedSize
+    ' Measure the manifest independently of the tool it pins; status polls only
+    ' hash this small file and do not need to start the native helper.
+    If LCase(path) = LCase(root & "\bootstrap.ini") Then
+        If IsEmpty(manifestDigest) Then manifestDigest = ScriptHash(path)
+        Hash = manifestDigest : Exit Function
+    End If
+    If Not fso.FileExists(path) Then Hash = ScriptHash(path) : Exit Function
+    EnsureNativeHashTool
+    expectedSize = CDbl(fso.GetFile(path).Size)
+    Set process = shell.Exec(Quote(root & "\tools\7za.exe") & " h -scrcSHA256 -ba -- " & Quote(path))
+    output = process.StdOut.ReadAll : errors = process.StdErr.ReadAll
+    Do While process.Status = 0 : WScript.Sleep 20 : Loop
+    If process.ExitCode <> 0 Then
+        WriteText root & "\hash-failure.json", "{""schema_version"":1,""operation"":""native-hash"",""passed"":false,""child_exit_code"":" & process.ExitCode & ",""stdout"":" & Json(Left(output,4096)) & ",""stderr"":" & Json(Left(errors,4096)) & "}"
+        Fail "Native SHA-256 failed; stderr: " & Left(Replace(errors,vbCrLf," "),1024)
+    End If
+    Set expression = New RegExp
+    expression.Pattern = "^([a-fA-F0-9]{64})[ \t]+([0-9]+)[ \t]+(.+)$"
+    count = 0
+    For Each line In Split(Replace(output,vbCr,""),vbLf)
+        If Len(line) > 0 Then
+            Set matches = expression.Execute(line)
+            If matches.Count <> 1 Then Fail "Native SHA-256 returned an unexpected output row"
+            Set match = matches(0)
+            If CDbl(match.SubMatches(1)) <> expectedSize Then Fail "Native SHA-256 byte count differs"
+            If LCase(fso.GetAbsolutePathName(match.SubMatches(2))) <> LCase(fso.GetAbsolutePathName(path)) Then Fail "Native SHA-256 path differs"
+            result = LCase(match.SubMatches(0)) : count = count+1
+        End If
+    Next
+    If count <> 1 Then Fail "Native SHA-256 must return exactly one file digest"
+    Hash = result
 End Function
 
 Function Reg(path, fallback)

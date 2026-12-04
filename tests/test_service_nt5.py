@@ -270,12 +270,14 @@ class PlanTests(unittest.TestCase):
                       sha256=nt5.digest(driver.read_bytes()), bytes=driver.stat().st_size)]
         files += [dict(destination='patches/'+name+'.exe', source='/removed/original', sha256=HASH, bytes=10)
                   for name in ('legacy', 'KB4500331')]
+        files.append(dict(destination='tools/7za.exe', source='/removed/original', sha256='e'*64, bytes=20))
         self.manifest = dict(schema_version=1, profile_id='server2003r2', architecture='amd64', edition='Enterprise',
                              channel='retail', minimum_kernel_version='5.2.3790.5583', patch_ceiling='2015-07-15', files=files,
                              public_update_exceptions=['KB4500331'], patches=[
                                  dict(id='LegacyUpdate-1.14.1', kind='legacy-update', path='patches/legacy.exe', reboot_after=True),
                                  dict(id='KB4500331', kind='update-exe', path='patches/KB4500331.exe', reboot_after=True)])
-        ini = '[build]\nschema_version=1\nprofile_id=server2003r2\narchitecture=amd64\nedition=Enterprise\nchannel=retail\npatch_ceiling=2015-07-15\npatch_count=2\npublic_update_exceptions=KB4500331\nwu_max_passes=20\nwu_pass_timeout_seconds=7200\nfile_count=3\n'
+        ini = '[build]\nschema_version=1\nprofile_id=server2003r2\narchitecture=amd64\nedition=Enterprise\nchannel=retail\npatch_ceiling=2015-07-15\npatch_count=2\npublic_update_exceptions=KB4500331\nwu_max_passes=20\nwu_pass_timeout_seconds=7200\nfile_count=4\n'
+        ini += 'hash_tool_path=tools\\7za.exe\nhash_tool_sha256=' + 'e'*64 + '\nhash_tool_bytes=20\n'
         for index, row in enumerate(files):
             ini += '\n[file%d]\npath=%s\nsha256=%s\nbytes=%s\n' % (index, row['destination'].replace('/', '\\'), row['sha256'], row['bytes'])
         for index, row in enumerate(self.manifest['patches']):
@@ -301,6 +303,19 @@ class PlanTests(unittest.TestCase):
             old = copy.deepcopy(self.manifest); mutation()
             with self.assertRaises(ValueError): self.load()
             self.manifest = old
+
+    def test_native_hash_tool_binding_cannot_drift(self):
+        original = self.bootstrap.read_text()
+        for before, after in [('hash_tool_path=tools\\7za.exe', 'hash_tool_path=other.exe'),
+                              ('hash_tool_sha256=' + 'e'*64, 'hash_tool_sha256=' + 'f'*64),
+                              ('hash_tool_bytes=20', 'hash_tool_bytes=21')]:
+            self.bootstrap.write_text(original.replace(before, after))
+            with self.subTest(field=before.split('=')[0]), self.assertRaisesRegex(ValueError, 'hashing tool'):
+                self.load()
+        self.bootstrap.write_text(original)
+        self.manifest['files'] = [row for row in self.manifest['files'] if row['destination'] != 'tools/7za.exe']
+        with self.assertRaisesRegex(ValueError, 'hashing tool'):
+            self.load()
 
 
 if __name__ == '__main__': unittest.main()

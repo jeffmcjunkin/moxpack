@@ -7,7 +7,8 @@
     "https://support.microsoft.com/help/4025687",
     "https://support.microsoft.com/help/4500331",
     "https://legacyupdate.net/help/compatibility",
-    "https://legacyupdate.net/help/flags"
+    "https://legacyupdate.net/help/flags",
+    "https://www.7-zip.org/download.html"
   ],
   "media": {
     "cd1": {
@@ -26,6 +27,20 @@
     }
   },
   "assets": {
+    "hash_tool": {
+      "filename": "7z2606-extra.7z",
+      "url": "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-extra.7z",
+      "bytes": 1758340,
+      "sha256": "396c180f12d2247c24b0b1fcd482c6fc2a2700f61211ffede1061dd971f5e104",
+      "executable": {
+        "bytes": 1328640,
+        "sha256": "dd3757f31c97e33776f2590317d4fb12f2da075db3dbb1e3f94d0f2a01d84ffa"
+      },
+      "license": {
+        "bytes": 5188,
+        "sha256": "39d2187b942cc88818dd959e53c6b7dddd152097a42061467c4d56050168d646"
+      }
+    },
     "virtio_nt5": {
       "filename": "virtio-win-0.1.126.iso",
       "url": "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.126-2/virtio-win-0.1.126.iso",

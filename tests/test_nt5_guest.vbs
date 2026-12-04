@@ -1,7 +1,7 @@
 Option Explicit
 ' Run on an isolated Windows test VM with a directory containing the three
 ' legacy2003 scripts. Exercises real WSH syntax, JSON, WUA callbacks and policy.
-Dim fso, shell, wmi, root, config, state, action, lockPath, lastReceiptText, lastReceiptStage, text, stream, tests
+Dim fso, shell, wmi, root, config, state, action, lockPath, lastReceiptText, lastReceiptStage, text, stream, tests, nativeHashVerified, manifestDigest
 Set fso = CreateObject("Scripting.FileSystemObject")
 Set shell = CreateObject("WScript.Shell")
 Set wmi = GetObject("winmgmts:{impersonationLevel=impersonate}!\\.\root\cimv2")
@@ -16,6 +16,9 @@ Set config = CreateObject("Scripting.Dictionary")
 Set state = CreateObject("Scripting.Dictionary")
 config("build.public_update_exceptions") = "KB4500331"
 config("build.wu_pass_timeout_seconds") = "60"
+config("build.hash_tool_path") = "tools\7za.exe"
+config("build.hash_tool_sha256") = "dd3757f31c97e33776f2590317d4fb12f2da075db3dbb1e3f94d0f2a01d84ffa"
+config("build.hash_tool_bytes") = "1328640"
 tests = 0
 Class WaitFixture
     Public finished, aborts, failStatus
@@ -32,6 +35,17 @@ Class WaitFixture
 End Class
 Dim waitJob
 If WScript.Arguments.Count = 2 Then
+    If WScript.Arguments(1) = "verify-fixture" Then
+        Set config = ReadIni(root & "\hash-fixtures.ini")
+        text = Now
+        VerifyPayload
+        WScript.StdOut.WriteLine "{""passed"":true,""file_count"":" & config("build.file_count") & ",""seconds"":" & DateDiff("s",text,Now) & "}"
+        WScript.Quit 0
+    End If
+    If WScript.Arguments(1) = "kernel-hash" Then
+        WScript.StdOut.WriteLine Hash(shell.ExpandEnvironmentStrings("%WINDIR%\System32\ntoskrnl.exe"))
+        WScript.Quit 0
+    End If
     If WScript.Arguments(1) = "hash-failure" Then
         text = Hash(root & "\does-not-exist.fixture")
         WScript.Quit 2

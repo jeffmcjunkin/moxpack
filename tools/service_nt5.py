@@ -100,6 +100,13 @@ def load_plan(manifest_path, bootstrap_path):
     for row in manifest.get('files', []):
         require(files.get(row['destination']) == (row['sha256'], row['bytes']),
                 'Guest payload hashes differ from the immutable input plan')
+    hash_tool = next((row for row in manifest.get('files', [])
+                      if row.get('destination') == 'tools/7za.exe'), None)
+    require(hash_tool is not None and
+            ini.get('build', 'hash_tool_path') == r'tools\7za.exe' and
+            ini.get('build', 'hash_tool_sha256') == hash_tool['sha256'] and
+            ini.getint('build', 'hash_tool_bytes') == hash_tool['bytes'],
+            'Native hashing tool differs from the immutable input plan')
     for patch in patches:
         require(patch['path'] in files, 'NT5 patch lacks an immutable payload hash')
     max_passes = ini.getint('build', 'wu_max_passes')

@@ -18,7 +18,21 @@ jobs:
           $fixture = Join-Path $env:RUNNER_TEMP 'moxpack-nt5-guest-tests'
           New-Item -ItemType Directory -Path $fixture | Out-Null
           Copy-Item windows/legacy2003/* $fixture
-          ./tests/test_nt5_hash.ps1
+          $archive = Join-Path $env:RUNNER_TEMP '7z2606-extra.7z'
+          Invoke-WebRequest -Uri 'https://github.com/ip7z/7zip/releases/download/26.06/7z2606-extra.7z' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne '396c180f12d2247c24b0b1fcd482c6fc2a2700f61211ffede1061dd971f5e104') {
+            throw 'Native hashing archive differs from its pin'
+          }
+          $extracted = Join-Path $env:RUNNER_TEMP 'moxpack-hash-tool'
+          & 7z x $archive "-o$extracted" 'x64/7za.exe' -y
+          if ($LASTEXITCODE -ne 0) { throw 'Native hashing archive extraction failed' }
+          $nativeTool = Join-Path $extracted 'x64/7za.exe'
+          if ((Get-FileHash $nativeTool -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'dd3757f31c97e33776f2590317d4fb12f2da075db3dbb1e3f94d0f2a01d84ffa') {
+            throw 'Native hashing executable differs from its pin'
+          }
+          New-Item -ItemType Directory -Path (Join-Path $fixture 'tools') | Out-Null
+          Copy-Item -LiteralPath $nativeTool -Destination (Join-Path $fixture 'tools/7za.exe')
+          ./tests/test_nt5_hash.ps1 -NativeFixture $fixture
           & cscript.exe //B //NoLogo tests/test_nt5_guest.vbs $fixture
           if ($LASTEXITCODE -ne 0) { throw 'Native NT5 guest helper tests failed' }
           $out = Join-Path $env:RUNNER_TEMP 'nt5-timeout.stdout'
