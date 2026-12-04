@@ -195,6 +195,32 @@ build {
       "& 'C:\\ProgramData\\Moxpack\\scripts\\Install-CatalogUpdates.ps1' -ManifestPath 'C:\\ProgramData\\Moxpack\\patches\\bundle.json' -Stage components-prerequisites -VerifyOnly"
     ]
   }
+  # KB2670838 introduces a D3D11 branch after the convenience rollup.
+  # Apply its KB2834140 correction in a separate, reboot-verified stage.
+  provisioner "powershell" {
+    except            = var.profile_id == "server2008r2" ? [] : ["proxmox-iso.windows"]
+    elevated_user     = "Administrator"
+    elevated_password = var.vm_password
+    valid_exit_codes  = [0, 3010]
+    inline = [
+      "& 'C:\\ProgramData\\Moxpack\\scripts\\Install-CatalogUpdates.ps1' -ManifestPath 'C:\\ProgramData\\Moxpack\\patches\\bundle.json' -Stage components-graphics"
+    ]
+  }
+  provisioner "windows-restart" {
+    except          = var.profile_id == "server2008r2" ? [] : ["proxmox-iso.windows"]
+    restart_command = "shutdown.exe /r /t 0"
+    restart_timeout = "30m"
+    check_registry  = true
+  }
+  provisioner "powershell" {
+    except            = var.profile_id == "server2008r2" ? [] : ["proxmox-iso.windows"]
+    elevated_user     = "Administrator"
+    elevated_password = var.vm_password
+    valid_exit_codes  = [0, 3010]
+    inline = [
+      "& 'C:\\ProgramData\\Moxpack\\scripts\\Install-CatalogUpdates.ps1' -ManifestPath 'C:\\ProgramData\\Moxpack\\patches\\bundle.json' -Stage components-graphics -VerifyOnly"
+    ]
+  }
   provisioner "powershell" {
     except            = var.profile_id == "server2008r2" ? [] : ["proxmox-iso.windows"]
     elevated_user     = "Administrator"

@@ -41,14 +41,38 @@ function Get-MoxpackIe11Evidence {
 
 function Assert-MoxpackIe11Prerequisites([string[]]$InstalledKbs, [string[]]$PendingReboot) {
     if ($PendingReboot.Count) { throw 'IE11 prerequisites require a normal reboot before installation' }
-    # KB3125574 replaces KB2786081/KB2834140 and the KB2726535 API rollup.
-    # The font and graphics platform updates remain separate Catalog entries.
+    # KB3125574 covers the older API updates, but its presence does not prove
+    # the graphics branch introduced by a later KB2670838 installation.
     foreach ($kb in @('KB3125574','KB2729094','KB2670838')) {
         if ($kb -notin $InstalledKbs) { throw ('Missing verified offline IE11 prerequisite: ' + $kb) }
     }
+    Assert-MoxpackIe11GraphicsPrerequisite
     $apis = Get-MoxpackLegacyKernelApis
     foreach ($name in @('AddDllDirectory','RemoveDllDirectory','SetDefaultDllDirectories','SystemTimeToTzSpecificLocalTimeEx','TzSpecificLocalTimeToSystemTimeEx')) {
         if (-not $apis[$name]) { throw ('Missing installed IE11 prerequisite API: ' + $name) }
+    }
+}
+
+function Get-MoxpackIe11GraphicsEvidence {
+    Assert-MoxpackServer2008R2 'server2008r2'
+    if ([IntPtr]::Size -ne 8) { throw 'IE11 graphics inspection requires native x64 PowerShell without filesystem redirection' }
+    $result = @{minimum_version='6.2.9200.16570'}
+    foreach ($entry in @(@{name='native_version'; directory='System32'}, @{name='wow64_version'; directory='SysWOW64'})) {
+        $path = Join-Path (Join-Path $env:SystemRoot $entry.directory) 'd3d11.dll'
+        $file = (Get-Item -LiteralPath $path -Force -ErrorAction Stop).VersionInfo
+        $result[$entry.name] = '{0}.{1}.{2}.{3}' -f $file.FileMajorPart,$file.FileMinorPart,$file.FileBuildPart,$file.FilePrivatePart
+    }
+    return $result
+}
+
+function Assert-MoxpackIe11GraphicsPrerequisite {
+    # The pinned IE11 installer's hard-blocking KB2834140 check requires this
+    # D3D11 version. Verify both installed architectures, including after updates.
+    $graphics = Get-MoxpackIe11GraphicsEvidence
+    foreach ($name in @('native_version','wow64_version')) {
+        if ($graphics[$name] -notmatch '^\d+\.\d+\.\d+\.\d+$' -or [version]$graphics[$name] -lt [version]'6.2.9200.16570') {
+            throw ('Installed IE11 graphics prerequisite is too old: ' + $name + '=' + $graphics[$name] + '; KB2834140 requires at least 6.2.9200.16570')
+        }
     }
 }
 
@@ -101,6 +125,7 @@ function Confirm-MoxpackLegacyCatalogComponent($Package, $Manifest, [string]$Sta
     $kind = Get-MoxpackLegacyCatalogKind $Package $Manifest
     if (-not $kind) { throw 'Expected a declared executable component' }
     if (-not (Test-MoxpackLegacyComponentInstalled $kind $Package $InstalledKbs)) { throw ('Executable Catalog component did not persist after reboot: ' + $Package.kb) }
+    if ($kind -eq 'ie11') { Assert-MoxpackIe11GraphicsPrerequisite }
     $path = Get-MoxpackLegacyComponentReceiptPath $Package $Stage
     if (Test-Path -LiteralPath $path) {
         $receipt = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
@@ -110,7 +135,10 @@ function Confirm-MoxpackLegacyCatalogComponent($Package, $Manifest, [string]$Sta
         $receipt | Add-Member -MemberType NoteProperty -Name boot_after -Value $boot -Force
         $receipt | Add-Member -MemberType NoteProperty -Name verified_at -Value ([DateTime]::UtcNow.ToString('o')) -Force
         $receipt | Add-Member -MemberType NoteProperty -Name installed_kbs -Value $InstalledKbs -Force
-        if ($kind -eq 'ie11') { $receipt | Add-Member -MemberType NoteProperty -Name ie11 -Value (Get-MoxpackIe11Evidence) -Force }
+        if ($kind -eq 'ie11') {
+            $receipt | Add-Member -MemberType NoteProperty -Name ie11 -Value (Get-MoxpackIe11Evidence) -Force
+            $receipt | Add-Member -MemberType NoteProperty -Name ie11_graphics -Value (Get-MoxpackIe11GraphicsEvidence) -Force
+        }
         Write-MoxpackJson $receipt $path
     }
 }
@@ -132,6 +160,7 @@ function Install-MoxpackLegacyCatalogComponent($Package, $Manifest, [string]$Sta
     if ($kind -eq 'ie11') { Assert-MoxpackIe11Prerequisites $InstalledKbs @(Get-MoxpackPendingReboot) }
     $receipt = @{schema_version=1; profile_id='server2008r2'; stage=$Stage; installation_kind=$kind; kb=$Package.kb; sha256=$Package.sha256;
         status='installing'; boot_before=(Get-MoxpackLegacyComponentBoot); started_at=[DateTime]::UtcNow.ToString('o'); signature=$signer; exit_code=$null}
+    if ($kind -eq 'ie11') { $receipt.ie11_graphics = Get-MoxpackIe11GraphicsEvidence }
     Write-MoxpackJson $receipt $receiptPath
     try {
         $arguments = if ($kind -eq 'dotnet-update') { @('/q','/norestart') } else { @('/quiet','/norestart','/update-no') }

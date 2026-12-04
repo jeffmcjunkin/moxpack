@@ -52,7 +52,10 @@ if ($ProfileId -eq 'server2008r2') {
             $componentStage = if ($stageProperty) { [string]$stageProperty.Value } else { 'final' }
             Confirm-MoxpackLegacyCatalogComponent $package $manifest $componentStage $kbs
             $evidence = @{kb=$package.kb; installation_kind=$kind; installed=$true}
-            if ($kind -eq 'ie11') { $evidence.ie11 = Get-MoxpackIe11Evidence }
+            if ($kind -eq 'ie11') {
+                $evidence.ie11 = Get-MoxpackIe11Evidence
+                $evidence.ie11_graphics = Get-MoxpackIe11GraphicsEvidence
+            }
             $legacyComponents += $evidence
         } catch { $failures.Add('Legacy component verification failed: ' + $_.Exception.Message) }
     }

@@ -249,6 +249,16 @@
           "purpose": "Public prerequisite for Internet Explorer 11"
         },
         {
+          "kb": "KB2834140",
+          "query": "KB2834140 Windows Server 2008 R2",
+          "title_pattern": "Windows Server 2008 R2.*x64",
+          "catalog_update_id": "5b73fcca-dde8-4542-a5fa-0b23ce19aaee",
+          "download_pattern": "windows6\\.1-kb2834140-v2-x64_3db9d9b3dc20515bf4b164821b721402e34ad9d6\\.msu",
+          "stage": "components-graphics",
+          "minimum_build": null,
+          "purpose": "Update the D3D11 platform branch after KB2670838 and reboot before IE11"
+        },
+        {
           "kb": "KB2841134",
           "query": "KB2841134 Windows Server 2008 R2",
           "title_pattern": "Internet Explorer 11.*Windows Server 2008 R2.*x64",

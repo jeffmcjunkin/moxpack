@@ -1,6 +1,8 @@
 """Legacy bootstrap payload integrity and PS2 transport contracts."""
 import hashlib
 import importlib.util
+import json
+import re
 from pathlib import Path
 import tempfile
 import unittest
@@ -23,6 +25,37 @@ resolve = module('legacy_resolve', 'patches/resolve.py')
 
 
 class LegacySeedTests(unittest.TestCase):
+    def test_ie11_platform_graphics_and_browser_have_separate_reboot_verified_stages(self):
+        policy = json.loads((ROOT / 'patches/catalog.json').read_text())['profiles']['server2008r2']
+        packages = {item['kb']: item for item in policy['packages']}
+        expected = [('KB2670838', 'components-prerequisites'),
+                    ('KB2834140', 'components-graphics'), ('KB2841134', 'components')]
+        for kb, stage in expected:
+            self.assertEqual(packages[kb]['stage'], stage)
+        graphics = packages['KB2834140']
+        self.assertEqual(graphics['catalog_update_id'], '5b73fcca-dde8-4542-a5fa-0b23ce19aaee')
+        self.assertIsNone(graphics['minimum_build'])
+        # Later rollups may supersede this QFE; final acceptance measures DLLs.
+        self.assertNotIn('KB2834140', policy['required_kbs'])
+        blocks = re.findall(r'\n  provisioner "([^"]+)" \{(.*?)\n  \}',
+                            (ROOT / 'windows/windows.pkr.hcl').read_text(), re.S)
+        starts = []
+        for _, stage in expected:
+            indexes = [i for i, (kind, body) in enumerate(blocks)
+                       if kind == 'powershell' and re.search(r'-Stage ' + stage + r'"', body)]
+            self.assertEqual(len(indexes), 1, stage)
+            index = indexes[0]
+            starts.append(index)
+            install, restart, verify = blocks[index:index + 3]
+            self.assertEqual([install[0], restart[0], verify[0]],
+                             ['powershell', 'windows-restart', 'powershell'])
+            for _, body in (install, restart, verify):
+                self.assertRegex(body, r'except\s*= var.profile_id == "server2008r2" \? \[\] : \["proxmox-iso.windows"\]')
+            self.assertIn('shutdown.exe /r /t 0', restart[1])
+            self.assertRegex(restart[1], r'check_registry\s*= true')
+            self.assertIn('-Stage ' + stage + ' -VerifyOnly', verify[1])
+        self.assertEqual(starts, list(range(starts[0], starts[0] + 9, 3)))
+
     def seed(self, folder):
         seed = folder / 'seed'
         packages = seed / 'patches/packages'

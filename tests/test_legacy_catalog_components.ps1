@@ -43,9 +43,20 @@ $script:publisher='Microsoft Corporation';$script:ca=$true
 Reject { Get-MoxpackMicrosoftComponentSigner 'fixture.exe' }
 $script:ca=$false
 $env:ProgramFiles='/fixture-program-files'
+$env:SystemRoot='/fixture-system-root'
+$script:graphics=@{System32=@(6,2,9200,16570);SysWOW64=@(6,2,9200,16570)}
 $script:ieRegistryVersion='11.0.9600.16428';$script:ieFileMajor=11
 function Get-ItemProperty { param($Path) return [pscustomobject]@{svcVersion=$script:ieRegistryVersion;Version='9.11.9600.16428'} }
-function Get-Item { param($Path) return @{VersionInfo=@{FileMajorPart=$script:ieFileMajor;FileMinorPart=0;FileBuildPart=9600;FilePrivatePart=16428}} }
+function Get-Item { param($Path,$LiteralPath,$ErrorAction,[switch]$Force)
+    if ($LiteralPath -like '*d3d11.dll') {
+        if(-not$Force){throw 'System files must be measured even when hidden'}
+        $arch=if($LiteralPath -like '*SysWOW64*'){'SysWOW64'}else{'System32'}
+        $version=$script:graphics[$arch]
+        if($null -eq $version){throw 'Missing D3D11 file'}
+        return @{VersionInfo=@{FileMajorPart=$version[0];FileMinorPart=$version[1];FileBuildPart=$version[2];FilePrivatePart=$version[3]}}
+    }
+    return @{VersionInfo=@{FileMajorPart=$script:ieFileMajor;FileMinorPart=0;FileBuildPart=9600;FilePrivatePart=16428}}
+}
 if (-not (Get-MoxpackIe11Evidence).present) { throw 'IE11 actual registry/file evidence was lost' }
 $script:ieFileMajor=8
 if ((Get-MoxpackIe11Evidence).present) { throw 'IE11 registry value masked an older binary' }
@@ -56,6 +67,15 @@ $script:apis=@{AddDllDirectory=$true;RemoveDllDirectory=$true;SetDefaultDllDirec
 function Get-MoxpackLegacyKernelApis { return $script:apis }
 $prerequisites=@('KB3125574','KB2729094','KB2670838')
 Assert-MoxpackIe11Prerequisites $prerequisites @()
+foreach($architecture in @('System32','SysWOW64')) {
+    foreach($version in @(@(6,2,9200,16492),@(6,1,7601,23403),$null)) {
+        $script:graphics[$architecture]=$version
+        Reject { Assert-MoxpackIe11Prerequisites $prerequisites @() }
+    }
+    $script:graphics[$architecture]=@(6,2,9200,20807)
+    Assert-MoxpackIe11Prerequisites $prerequisites @()
+    $script:graphics[$architecture]=@(6,2,9200,16570)
+}
 foreach ($missing in $prerequisites) { Reject { Assert-MoxpackIe11Prerequisites @($prerequisites|Where-Object {$_ -ne $missing}) @() } }
 Reject { Assert-MoxpackIe11Prerequisites $prerequisites @('reboot') }
 foreach ($missing in @($script:apis.Keys)) {
@@ -115,6 +135,10 @@ Reject { Confirm-MoxpackLegacyCatalogComponent $ie $manifest 'components' @() }
 $script:iePresent=$true
 Confirm-MoxpackLegacyCatalogComponent $ie $manifest 'components' @()
 if (-not $script:journal.ie11.present) { throw 'IE11 actual version evidence missing' }
+if ($script:journal.ie11_graphics.native_version -ne '6.2.9200.16570' -or $script:journal.ie11_graphics.wow64_version -ne '6.2.9200.16570') { throw 'Actual graphics evidence missing' }
+$script:graphics.System32=@(6,2,9200,16492)
+Reject { Confirm-MoxpackLegacyCatalogComponent $ie $manifest 'components' @() }
+$script:graphics.System32=@(6,2,9200,16570)
 foreach ($exitCode in @(2359302,1603,-2145124329)) {
     $script:journal=$null;$script:hash=$net.sha256;$script:exitCode=$exitCode
     Reject { Install-MoxpackLegacyCatalogComponent $net $manifest 'final' 'fixture.exe' @() }
