@@ -45,6 +45,7 @@ share a filesystem, a 3.5 GiB seed can occupy roughly 14 GiB during staging and
 upload, in addition to the media/cache. Budget this separately for concurrent
 builds; the default `build all` runs profiles sequentially. UUP conversion has
 its own [working-space requirements](docs/uup-media.md).
+For long POSIX run paths, Packer uses a short private symlink under `/tmp` for its Unix sockets; temporary file contents remain on the run filesystem.
 
 ```sh
 git clone https://github.com/jeffmcjunkin/moxpack.git

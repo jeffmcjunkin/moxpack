@@ -3,6 +3,7 @@
 from __future__ import annotations
 import argparse
 import base64
+from contextlib import contextmanager
 import datetime as dt
 import importlib.util
 import hashlib
@@ -13,8 +14,10 @@ import re
 import secrets
 import shutil
 import ssl
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -24,6 +27,49 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / '.state'
 DEFAULT_CONFIG = STATE / 'config.json'
+
+# Leave room for Packer's /packer-plugin<random> socket basename and a NUL
+# below the Unix socket path limits on both Linux and macOS.
+PACKER_SOCKET_PATH_BYTES = 100
+PACKER_SOCKET_SUFFIX_BYTES = 32
+
+
+@contextmanager
+def packer_tmpdir(run_dir):
+    """Keep large temporary files in the run, with a short socket path if needed."""
+    temporary = (Path(run_dir) / 'tmp').absolute()
+    temporary.mkdir(mode=0o700)
+    if (os.name != 'posix' or
+            len(str(temporary).encode('utf-8')) + PACKER_SOCKET_SUFFIX_BYTES <= PACKER_SOCKET_PATH_BYTES):
+        yield temporary
+        return
+
+    # Use literal /tmp, not its resolved spelling (notably /private/tmp on
+    # macOS). Only this private directory and its symlink live on /tmp's disk.
+    parent = Path(tempfile.mkdtemp(prefix='moxpack-', dir='/tmp'))
+    parent.chmod(0o700)
+    owner = parent.lstat()
+    alias = parent / 'tmp'
+    link = None
+    try:
+        alias.symlink_to(temporary, target_is_directory=True)
+        link = alias.lstat()
+        yield alias
+    finally:
+        current = parent.lstat()
+        if (not stat.S_ISDIR(current.st_mode) or current.st_uid != os.getuid() or
+                (current.st_dev, current.st_ino) != (owner.st_dev, owner.st_ino)):
+            raise RuntimeError('Packer temporary alias parent ownership changed; leaving it untouched')
+        if link is not None:
+            current = alias.lstat()
+            if (not stat.S_ISLNK(current.st_mode) or current.st_uid != os.getuid() or
+                    (current.st_dev, current.st_ino) != (link.st_dev, link.st_ino) or
+                    os.readlink(alias) != str(temporary)):
+                raise RuntimeError('Packer temporary alias ownership changed; leaving it untouched')
+            alias.unlink()
+        # Never recursively remove this directory or follow the link into the
+        # retained run. Unexpected entries make rmdir fail without deleting them.
+        parent.rmdir()
 
 
 def private_json(path, value):
@@ -722,11 +768,6 @@ def main():
             env = os.environ.copy()
             env['PROXMOX_API_TOKEN'] = token_for(config)
             env['MOXPACK_VM_PASSWORD'] = password
-            # Generated CDs can be several GiB. Keep Packer's temporary copies
-            # on the run filesystem instead of filling a shared /tmp tmpfs.
-            temporary_dir = run_dir / 'tmp'
-            temporary_dir.mkdir(mode=0o700)
-            env['TMPDIR'] = str(temporary_dir)
             if is_nt5:
                 # This ISO contains installation secrets. Its download cache
                 # belongs to this run and is removed after clone verification.
@@ -746,19 +787,21 @@ def main():
             command += ['-var-file=' + str(run_dir / 'build.pkrvars.json'), str(template_directory(profile_id))]
             private_json(run_dir / 'state.json', {'profile_id':profile_id,'vm_id':values['vm_id'],'status':'running_' + action})
             try:
-                run_command(command, env=env, log=run_dir / (action + '.log'), secrets_to_hide=hidden)
-                if action == 'build':
-                    audit = json.loads((run_dir / 'audit.json').read_text(encoding='utf-8-sig'))
-                    if not audit.get('passed') or audit.get('profile_id') != profile_id:
-                        raise RuntimeError('Packer completed without a matching successful Windows audit')
-                    verifier = 'verify_nt5_clone.py' if is_nt5 else 'verify_clone.py'
-                    run_command([sys.executable, str(ROOT / 'tools' / verifier), '--config', str(config_path), '--template', str(values['vm_id']), '--output', str(run_dir / 'clone-audit.json')], env=env, log=run_dir / 'clone-verify.log', secrets_to_hide=hidden)
-                    clone_audit = json.loads((run_dir / 'clone-audit.json').read_text(encoding='utf-8-sig'))
-                    if not clone_audit.get('passed') or clone_audit.get('template_vmid') != values['vm_id'] or not clone_audit.get('clone_removed'):
-                        raise RuntimeError('Clone verification did not produce a matching successful audit and cleanup receipt')
-                    cleanup_seed_secrets(run_dir)
-                    if is_nt5:
-                        cleanup_nt5_secrets(config, run_dir, values)
+                with packer_tmpdir(run_dir) as temporary_dir:
+                    env['TMPDIR'] = str(temporary_dir)
+                    run_command(command, env=env, log=run_dir / (action + '.log'), secrets_to_hide=hidden)
+                    if action == 'build':
+                        audit = json.loads((run_dir / 'audit.json').read_text(encoding='utf-8-sig'))
+                        if not audit.get('passed') or audit.get('profile_id') != profile_id:
+                            raise RuntimeError('Packer completed without a matching successful Windows audit')
+                        verifier = 'verify_nt5_clone.py' if is_nt5 else 'verify_clone.py'
+                        run_command([sys.executable, str(ROOT / 'tools' / verifier), '--config', str(config_path), '--template', str(values['vm_id']), '--output', str(run_dir / 'clone-audit.json')], env=env, log=run_dir / 'clone-verify.log', secrets_to_hide=hidden)
+                        clone_audit = json.loads((run_dir / 'clone-audit.json').read_text(encoding='utf-8-sig'))
+                        if not clone_audit.get('passed') or clone_audit.get('template_vmid') != values['vm_id'] or not clone_audit.get('clone_removed'):
+                            raise RuntimeError('Clone verification did not produce a matching successful audit and cleanup receipt')
+                        cleanup_seed_secrets(run_dir)
+                        if is_nt5:
+                            cleanup_nt5_secrets(config, run_dir, values)
                 private_json(run_dir / 'state.json', {'profile_id':profile_id,'vm_id':values['vm_id'],'status':action + '_passed','completed_at':dt.datetime.now(dt.timezone.utc).isoformat()})
             except Exception as exc:
                 private_json(run_dir / 'state.json', {'profile_id':profile_id,'vm_id':values['vm_id'],'status':action + '_failed','error':redact(str(exc), hidden)})

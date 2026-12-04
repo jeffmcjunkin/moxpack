@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -41,6 +43,89 @@ class BuildTests(unittest.TestCase):
             build.private_json(path, {'password':'private-password'})
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(build.redact('token=SECRET key=AAAAA-BBBBB-CCCCC-DDDDD-EEEEE', ['SECRET']), 'token=[REDACTED] key=[PRODUCT-KEY]')
+
+    @unittest.skipUnless(os.name == 'posix' and hasattr(socket, 'AF_UNIX'), 'Unix socket regression')
+    def test_long_packer_tmpdir_binds_socket_and_keeps_payload_on_run_filesystem(self):
+        with tempfile.TemporaryDirectory(prefix='moxpack-test-', dir='/tmp') as directory:
+            run = Path(directory) / ('long-run-' + 'x' * 100)
+            run.mkdir()
+            socket_name = 'packer-plugin1780811921'
+            self.assertGreater(len(str(run / 'tmp' / socket_name).encode('utf-8')), 108)
+            with build.packer_tmpdir(run) as temporary:
+                alias = temporary
+                self.assertTrue(alias.is_symlink())
+                self.assertEqual(alias.parent.parent, Path('/tmp'))
+                self.assertEqual(stat.S_IMODE(alias.parent.stat().st_mode), 0o700)
+                self.assertEqual(alias.parent.stat().st_uid, os.getuid())
+                self.assertEqual(os.readlink(alias), str(run / 'tmp'))
+                (alias / 'seed.iso').write_bytes(b'retained seed payload')
+                self.assertEqual((alias / 'seed.iso').stat().st_dev, (run / 'tmp').stat().st_dev)
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                    listener.bind(str(alias / socket_name))
+                    self.assertTrue(stat.S_ISSOCK((run / 'tmp' / socket_name).stat().st_mode))
+            self.assertFalse(os.path.lexists(alias))
+            self.assertFalse(alias.parent.exists())
+            self.assertEqual((run / 'tmp/seed.iso').read_bytes(), b'retained seed payload')
+            self.assertTrue((run / 'tmp' / socket_name).exists())
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX path selection')
+    def test_short_packer_tmpdir_is_unchanged_and_uses_no_alias(self):
+        with tempfile.TemporaryDirectory(prefix='mp-', dir='/tmp') as directory:
+            run = Path(directory)
+            with patch.object(build.tempfile, 'mkdtemp', side_effect=AssertionError('Alias unnecessary')):
+                with build.packer_tmpdir(run) as temporary:
+                    self.assertEqual(temporary, run / 'tmp')
+                    self.assertFalse(temporary.is_symlink())
+                    self.assertEqual(stat.S_IMODE(temporary.stat().st_mode), 0o700)
+            self.assertTrue(temporary.is_dir())
+
+    @unittest.skipUnless(os.name == 'posix', 'UTF-8 Unix socket budget')
+    def test_packer_tmpdir_counts_utf8_bytes(self):
+        with tempfile.TemporaryDirectory(prefix='mp-', dir='/tmp') as directory:
+            run = Path(directory) / ('é' * 27)
+            run.mkdir()
+            text = str(run / 'tmp')
+            self.assertLessEqual(len(text) + build.PACKER_SOCKET_SUFFIX_BYTES, build.PACKER_SOCKET_PATH_BYTES)
+            self.assertGreater(len(text.encode('utf-8')) + build.PACKER_SOCKET_SUFFIX_BYTES, build.PACKER_SOCKET_PATH_BYTES)
+            with build.packer_tmpdir(run) as temporary:
+                self.assertTrue(temporary.is_symlink())
+                self.assertEqual(temporary.resolve(), (run / 'tmp').resolve())
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX alias cleanup')
+    def test_failed_packer_work_removes_alias_but_preserves_run_temp(self):
+        with tempfile.TemporaryDirectory(prefix='mp-', dir='/tmp') as directory:
+            run = Path(directory) / ('x' * 100)
+            run.mkdir()
+            with self.assertRaisesRegex(RuntimeError, 'original Packer failure'):
+                with build.packer_tmpdir(run) as temporary:
+                    alias = temporary
+                    (alias / 'partial.iso').write_bytes(b'partial diagnostic payload')
+                    raise RuntimeError('original Packer failure')
+            self.assertFalse(alias.parent.exists())
+            self.assertEqual((run / 'tmp/partial.iso').read_bytes(), b'partial diagnostic payload')
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX alias ownership')
+    def test_packer_tmpdir_never_deletes_replaced_alias_or_its_target(self):
+        with tempfile.TemporaryDirectory(prefix='mp-', dir='/tmp') as directory:
+            run = Path(directory) / ('x' * 100)
+            run.mkdir()
+            foreign = Path(directory) / 'foreign'
+            foreign.mkdir()
+            (foreign / 'preserved').write_bytes(b'foreign payload')
+            alias = None
+            try:
+                with self.assertRaisesRegex(RuntimeError, 'alias ownership changed'):
+                    with build.packer_tmpdir(run) as temporary:
+                        alias = temporary
+                        alias.unlink()
+                        alias.symlink_to(foreign)
+                self.assertTrue(alias.is_symlink())
+                self.assertEqual((foreign / 'preserved').read_bytes(), b'foreign payload')
+                self.assertTrue((run / 'tmp').is_dir())
+            finally:
+                if alias is not None:
+                    alias.unlink()
+                    alias.parent.rmdir()
 
     def test_media_requires_checksum_and_unambiguous_iso_volume(self):
         for entry in ({'iso_file':'local:iso/windows.iso'}, {'iso_file':'/tmp/windows.iso','sha256':'a'*64}, {'iso_file':'local:iso/../windows.iso','sha256':'a'*64}):
@@ -464,15 +549,19 @@ class BuildTests(unittest.TestCase):
                 patch_dir.mkdir(parents=True)
                 (patch_dir/'bundle.json').write_text(json.dumps({'schema_version':1,'profile_id':'server2025','minimum_build':'26100.33828','packages':[]}))
                 invoked = []
+                temporary_paths = []
 
                 def execute(command, **kwargs):
                     invoked.append(command)
                     if len(command) > 1 and command[1] == 'build':
                         variables = Path(next(arg.split('=',1)[1] for arg in command if arg.startswith('-var-file=')))
-                        self.assertEqual(kwargs['env']['TMPDIR'],str(variables.parent/'tmp'))
+                        temporary_paths.append(Path(kwargs['env']['TMPDIR']))
+                        self.assertEqual(temporary_paths[-1].resolve(), (variables.parent/'tmp').resolve())
                         self.assertEqual((variables.parent/'tmp').stat().st_mode & 0o777,0o700)
                         build.private_json(variables.parent/'audit.json', {'passed':True,'profile_id':'server2025'})
                     if any(str(arg).endswith('verify_clone.py') for arg in command):
+                        self.assertEqual(Path(kwargs['env']['TMPDIR']), temporary_paths[-1])
+                        self.assertTrue(temporary_paths[-1].is_dir())
                         output = Path(command[command.index('--output')+1])
                         vmid = int(command[command.index('--template')+1])
                         build.private_json(output, {'passed':clone_state!='failed','template_vmid':vmid if clone_state!='wrong-template' else vmid+1,'clone_removed':clone_state!='not-removed'})
@@ -486,6 +575,10 @@ class BuildTests(unittest.TestCase):
                 self.assertTrue((run/'credentials.json').is_file())
                 self.assertEqual((run/'seed/Autounattend.xml').exists(), clone_state!='passed')
                 self.assertTrue(any(str(arg).endswith('verify_clone.py') for command in invoked for arg in command))
+                if temporary_paths[-1] != run / 'tmp':
+                    self.assertFalse(os.path.lexists(temporary_paths[-1]))
+                    self.assertFalse(temporary_paths[-1].parent.exists())
+                self.assertTrue((run / 'tmp').is_dir())
 
 
 if __name__=='__main__':
