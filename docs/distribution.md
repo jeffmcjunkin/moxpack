@@ -55,7 +55,9 @@ each new CPU/storage configuration with the appropriate disposable clone
 verifier below before creating working clones locally.
 
 If the archive storage is not shared, transfer the completed archive once to
-each target and verify its SHA-256 before restoring. Do not copy live disk files
+each target and verify its SHA-256 before restoring. Preserve the original
+`vzdump-qemu-...vma.zst` filename: `qmrestore` uses its naming pattern to identify
+the backup format. Do not copy live disk files
 or hand-copy VM configuration into `/etc/pve`; Proxmox should allocate disk
 identifiers and register the restored guest.
 
