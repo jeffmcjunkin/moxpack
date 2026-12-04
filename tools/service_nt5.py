@@ -214,6 +214,20 @@ def pause(deadline, seconds=5):
     time.sleep(min(seconds, remaining))
 
 
+def guest_result_unavailable(error):
+    """Recognize QGA's missing exec metadata, not generic parameter failures."""
+    status = getattr(error, 'code', None) or getattr(error.__cause__, 'code', None)
+    if status is None:
+        match = re.search(r'failed \((\d{3})\):', str(error))
+        status = int(match.group(1)) if match else None
+    if status not in (None, 500):
+        return False
+    # QEMU b665165 changed the same NULL guest_exec_info_find(pid) branch
+    # from Invalid parameter 'pid' to PID ... does not exist.
+    return re.search(r"\bagent error:\s*(?:invalid parameter 'pid'|pid \S+ does not exist)(?=$|[\r\n]|\\n|[\"}])",
+                     str(error), re.I) is not None
+
+
 def guest_action(config, prefix, action, deadline, *, read_only=False):
     require(action in ACTIONS and read_only == (action in ('inventory', 'status')), 'Unsupported NT5 guest action')
     pid = None
@@ -235,11 +249,16 @@ def guest_action(config, prefix, action, deadline, *, read_only=False):
             report = request(config, 'GET', prefix + '/agent/exec-status?pid=' + str(pid))
         except (RuntimeError, OSError) as error:
             # A completed guest-exec-status read consumes its result. A lost
-            # response followed by a missing PID cannot prove success, even
-            # for a read-only action. Never restart a submitted mutation.
+            # result never proves success. Only a new status/inventory query
+            # may replace it; a submitted mutation must never be restarted.
+            unavailable = guest_result_unavailable(error)
+            if unavailable and read_only:
+                pid = None
+                pause(deadline)
+                continue
             missing_pid = re.search(r'\bpid\b.*(?:does not exist|not found)|\b(?:unknown|invalid)\s+pid\b',
                                     str(error), re.I)
-            if missing_pid:
+            if unavailable or missing_pid:
                 raise GuestAuditError('NT5 guest execution result is unavailable for QGA process ' + str(pid) +
                                       '; the action will not be replayed', {}) from error
             if not transient_guest_agent_error(error):

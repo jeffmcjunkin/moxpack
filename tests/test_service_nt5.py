@@ -444,10 +444,12 @@ class TransportTests(unittest.TestCase):
                                  [('POST', '/owned/agent/exec')] +
                                  [('GET', '/owned/agent/exec-status?pid=1652')] * 3)
 
-    def test_missing_result_is_fatal_without_replaying_any_action(self):
-        for message in ['Agent error: PID 1652 does not exist', 'Unknown PID 1652', 'PID 1652 not found']:
+    def test_missing_mutation_result_is_fatal_without_replaying(self):
+        for message in ['Agent error: PID 1652 does not exist', 'Unknown PID 1652', 'PID 1652 not found',
+                        "Proxmox GET /owned/agent/exec-status?pid=1652 failed (500): "
+                        "{\"data\":null,\"message\":\"Agent error: Invalid parameter 'pid'\\n\"}"]:
             for prior_timeout in [False, True]:
-                for action, read_only in [('windows-update', False), ('inventory', True)]:
+                for action in ['windows-update', 'patch', 'reboot', 'seal']:
                     replies = [{'pid': 1652}]
                     if prior_timeout:
                         replies.append(TimeoutError('lost status response'))
@@ -455,12 +457,77 @@ class TransportTests(unittest.TestCase):
                     with self.subTest(message=message, prior_timeout=prior_timeout, action=action), \
                             patch.object(nt5, 'request', side_effect=replies) as api, patch.object(nt5, 'pause'):
                         with self.assertRaisesRegex(nt5.GuestAuditError, 'result is unavailable') as caught:
-                            nt5.guest_action({}, '/owned', action, time.monotonic()+30, read_only=read_only)
+                            nt5.guest_action({}, '/owned', action, time.monotonic()+30)
                     self.assertIn('1652', str(caught.exception))
                     self.assertEqual(str(caught.exception.__cause__), message)
                     self.assertFalse(nt5.transient_guest_agent_error(caught.exception))
                     self.assertEqual(sum(c.args[1] == 'POST' for c in api.call_args_list), 1)
                     self.assertEqual(api.call_count, len(replies))
+
+    def test_read_only_missing_result_requires_a_new_execution_and_result(self):
+        messages = ['Agent error: PID 304 does not exist',
+                    "Proxmox GET /owned/agent/exec-status?pid=304 failed (500): "
+                    "{\"data\":null,\"message\":\"Agent error: Invalid parameter 'pid'\\n\"}"]
+        for message in messages:
+            for action in ['status', 'inventory']:
+                for prior_timeout in [False, True]:
+                    replies = [{'pid': 304}] + ([TimeoutError('lost status response')] if prior_timeout else [])
+                    replies += [RuntimeError(message), {'pid': 305}, {'exited': False},
+                                dict(exited=True, exitcode=0, **{'out-data': '{"fresh":true}'})]
+                    with self.subTest(message=message, action=action, prior_timeout=prior_timeout), \
+                            patch.object(nt5, 'request', side_effect=replies) as api, patch.object(nt5, 'pause'):
+                        self.assertEqual(nt5.guest_action({}, '/owned', action, time.monotonic()+30,
+                                                         read_only=True), {'fresh': True})
+                    expected = [('POST', '/owned/agent/exec'), ('GET', '/owned/agent/exec-status?pid=304')]
+                    if prior_timeout:
+                        expected += [('GET', '/owned/agent/exec-status?pid=304')]
+                    expected += [('POST', '/owned/agent/exec'), ('GET', '/owned/agent/exec-status?pid=305'),
+                                 ('GET', '/owned/agent/exec-status?pid=305')]
+                    self.assertEqual([(c.args[1], c.args[2]) for c in api.call_args_list], expected)
+
+    def test_read_only_missing_result_retries_keep_original_deadline(self):
+        now = [0.0]
+        executions = [0]
+        def request(config, method, path, body=None):
+            if method == 'POST':
+                executions[0] += 1
+                return {'pid': executions[0]}
+            raise RuntimeError("Agent error: Invalid parameter 'pid'")
+        def sleep(seconds):
+            now[0] += seconds
+        with patch.object(nt5, 'request', side_effect=request) as api, \
+                patch.object(nt5.time, 'monotonic', side_effect=lambda: now[0]), \
+                patch.object(nt5.time, 'sleep', side_effect=sleep):
+            with self.assertRaises(TimeoutError):
+                nt5.guest_action({}, '/owned', 'status', 12, read_only=True)
+        self.assertEqual(now[0], 12)
+        self.assertEqual(executions[0], 3)
+        self.assertEqual([c.args[2] for c in api.call_args_list if c.args[1] == 'GET'],
+                         ['/owned/agent/exec-status?pid=' + str(pid) for pid in [1, 2, 3]])
+
+    def test_unrelated_parameter_or_authorization_failure_never_resubmits_read_only(self):
+        for message in ["Proxmox GET /owned failed (403): Agent error: Invalid parameter 'pid'",
+                        "Proxmox GET /owned failed (400): Agent error: Invalid parameter 'pid'",
+                        "Agent error: Invalid parameter 'file'", "Invalid parameter 'pid'",
+                        "Agent error: Invalid parameter 'pid_other'", 'Unknown PID 304']:
+            with self.subTest(message=message), \
+                    patch.object(nt5, 'request', side_effect=[{'pid': 304}, RuntimeError(message)]) as api, \
+                    patch.object(nt5, 'pause') as pause:
+                with self.assertRaises(RuntimeError):
+                    nt5.guest_action({}, '/owned', 'status', time.monotonic()+30, read_only=True)
+            self.assertEqual([c.args[1] for c in api.call_args_list], ['POST', 'GET'])
+            pause.assert_not_called()
+
+    def test_new_read_only_execution_failure_is_not_hidden_by_lost_old_result(self):
+        for report in [dict(exited=True, exitcode=1),
+                       dict(exited=True, exitcode=0, **{'out-truncated': True}),
+                       dict(exited=True, exitcode=0, **{'out-data': 'invalid json'})]:
+            replies = [{'pid': 304}, RuntimeError("Agent error: Invalid parameter 'pid'"), {'pid': 305}, report]
+            with self.subTest(report=report), patch.object(nt5, 'request', side_effect=replies) as api, \
+                    patch.object(nt5, 'pause'):
+                with self.assertRaises(nt5.GuestAuditError):
+                    nt5.guest_action({}, '/owned', 'status', time.monotonic()+30, read_only=True)
+            self.assertEqual([c.args[1] for c in api.call_args_list], ['POST', 'GET', 'POST', 'GET'])
 
     def test_status_authorization_and_unrecognized_failures_are_not_retried(self):
         for error in [RuntimeError("Proxmox GET /owned failed (403): qga command 'guest-exec-status' failed - got timeout"),
