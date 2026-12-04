@@ -67,7 +67,11 @@ def shell_settings(settings, password, *, computer_name=None, initial=False, tem
         return obj
     oobe = element(obj, 'OOBE')
     keys = ('HideEULAPage', 'HideLocalAccountScreen', 'HideWirelessSetupInOOBE')
-    if not legacy2008:
+    if legacy2008:
+        # The original SP1 Shell-Setup OOBEType schema has no such setting.
+        # Including it makes Windows 6.1 reject the entire oobeSystem pass.
+        keys = tuple(key for key in keys if key != 'HideLocalAccountScreen')
+    else:
         keys += ('HideOEMRegistrationScreen', 'HideOnlineAccountScreens')
     for key in keys:
         element(oobe, key, 'true')

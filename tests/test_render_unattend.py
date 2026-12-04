@@ -14,6 +14,27 @@ NS = {'u': render.NS}
 
 
 class UnattendTests(unittest.TestCase):
+    def test_2008_oobe_uses_original_sp1_schema_for_initial_and_final_answers(self):
+        # Extracted from image 1 of the original, hash-verified Microsoft ISO.
+        # This is independent source schema evidence, not a renderer allowlist.
+        schema = json.loads((ROOT / 'tests/fixtures/server2008r2-oobe-schema.json').read_text())
+        supported = set(schema['supported_elements'])
+        for profile in render.PROFILE_DRIVERS:
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:
+                render.render_unattend({'id': profile}, 'Windows fixture', '', 'PrivatePassword123!', tmp)
+                for filename in ('Autounattend.xml', 'final-unattend.xml'):
+                    answer = ET.parse(Path(tmp) / filename)
+                    oobe = answer.find(".//u:settings[@pass='oobeSystem']/u:component[@name='Microsoft-Windows-Shell-Setup']/u:OOBE", NS)
+                    names = [child.tag.rsplit('}', 1)[-1] for child in oobe]
+                    if profile == 'server2008r2':
+                        self.assertLessEqual(set(names), supported)
+                        self.assertEqual(set(names), supported - {'SkipMachineOOBE', 'SkipUserOOBE'})
+                        self.assertEqual(oobe.find('u:NetworkLocation', NS).text, 'Work')
+                    else:
+                        self.assertEqual(names, ['HideEULAPage', 'HideLocalAccountScreen', 'HideWirelessSetupInOOBE',
+                                                 'HideOEMRegistrationScreen', 'HideOnlineAccountScreens', 'ProtectYourPC'])
+                    self.assertEqual(oobe.find('u:ProtectYourPC', NS).text, '1')
+
     def test_insider_defaults_only_exempt_tpm_and_prevent_auto_encryption(self):
         profile = json.loads((ROOT / 'profiles/windows11-insider.json').read_text())
         self.assertIs(profile['tpm'], False)

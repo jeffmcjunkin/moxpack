@@ -1,0 +1,16 @@
+{
+  "source_iso_sha256": "dfd9890881b7e832a927c38310fb415b7ea62ac5a896671f2ce2a111998f0df8",
+  "image_index": 1,
+  "image_name": "Windows Server 2008 R2 SERVERSTANDARD",
+  "manifest_path": "Windows/winsxs/Manifests/amd64_microsoft-windows-shell-setup_31bf3856ad364e35_6.1.7601.17514_none_3080d81b003fb8dd.manifest",
+  "manifest_sha256": "e24cdbfab7ba3003bfb2fd99a168b5c3ba427ca77394312c00288ee56517ecbb",
+  "schema_type": "OOBEType",
+  "supported_elements": [
+    "SkipMachineOOBE",
+    "SkipUserOOBE",
+    "HideEULAPage",
+    "NetworkLocation",
+    "ProtectYourPC",
+    "HideWirelessSetupInOOBE"
+  ]
+}
