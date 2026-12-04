@@ -1,4 +1,5 @@
 """Legacy bootstrap payload integrity and PS2 transport contracts."""
+import base64
 import hashlib
 import importlib.util
 import json
@@ -25,6 +26,43 @@ resolve = module('legacy_resolve', 'patches/resolve.py')
 
 
 class LegacySeedTests(unittest.TestCase):
+    def test_2008_update_filter_fits_scheduler_environment_expansion_limit(self):
+        hcl = (ROOT / 'windows/windows.pkr.hcl').read_text()
+        match = re.search(r'update_filters\s*= var.profile_id == "server2008r2" \? '
+                          r'\[\s*("[^\n]+")\s*\] : \[\s*("[^\n]+")\s*\]', hcl)
+        self.assertIsNotNone(match)
+        legacy, modern = (json.loads(value) for value in match.groups())
+        # Modern profiles retain their original named-parameter expression.
+        self.assertEqual(legacy.replace('Test-MoxpackUpdateIncluded $u ',
+                                        'Test-MoxpackUpdateIncluded -Update $u -ProfileId ')
+                         .replace("'${var.profile_id}' 'C:/", "'${var.profile_id}' -ManifestPath 'C:/"), modern)
+
+        def action_arguments(update_filter):
+            # Exact rgl/windows-update v0.18.6 encoding and Task 1.2 action.
+            # Keep the UUID and output path lengths equal to the real plugin.
+            quote = lambda value: "'" + value.replace("'", "''") + "'"
+            criteria = "IsInstalled=0 and IsHidden=0 and Type='Software'"
+            child = ('C:/Windows/Temp/packer-windows-update.ps1 -SearchCriteria '
+                     + quote(criteria) + ' -Filters '
+                     + quote(update_filter.replace('${var.profile_id}', 'server2008r2'))
+                     + ' -UpdateLimit 30')
+            encoded = base64.b64encode(child.encode('utf-16-le')).decode()
+            arguments = ('/c PowerShell -ExecutionPolicy Bypass -OutputFormat Text -EncodedCommand '
+                         + encoded + ' >%SYSTEMROOT%\\Temp\\packer-windows-update-'
+                         + '00000000-0000-0000-0000-000000000000.out 2>&1')
+            return arguments.replace('%SYSTEMROOT%', 'C:\\Windows')
+
+        # Actual NT 6.1 task launch failed with 0x80070057 for the longer form;
+        # the same long command without an environment variable launched.
+        self.assertGreater(len(action_arguments(modern)), 1023)
+        self.assertLessEqual(len(action_arguments(legacy)), 1023)
+        self.assertRegex(hcl, r'windows-update\s*=\s*\{\s*version\s*= "= 0.18.6"')
+        for kind, body in re.findall(r'\n  provisioner "([^"]+)" \{(.*?)\n  \}', hcl, re.S):
+            if kind == 'windows-update':
+                self.assertRegex(body, r'filters\s*= local.update_filters')
+                self.assertRegex(body, r'update_limit\s*= 30')
+                self.assertIn('search_criteria = "IsInstalled=0 and IsHidden=0 and Type=\'Software\'"', body)
+
     def test_ie11_platform_graphics_and_browser_have_separate_reboot_verified_stages(self):
         policy = json.loads((ROOT / 'patches/catalog.json').read_text())['profiles']['server2008r2']
         packages = {item['kb']: item for item in policy['packages']}

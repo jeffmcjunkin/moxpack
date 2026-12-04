@@ -15,7 +15,12 @@ packer {
 locals {
   catalog_service_command = "python3 '${replace("${path.root}/../tools/service_catalog.py", "'", "'\\''")}' --api-url '${replace(var.proxmox_api_url, "'", "'\\''")}' --token-id '${replace(var.proxmox_api_token_id, "'", "'\\''")}' --node '${replace(var.proxmox_node, "'", "'\\''")}' --vm-id ${var.vm_id} --vm-name '${replace(var.vm_name, "'", "'\\''")}' ${var.proxmox_skip_tls_verify ? "--insecure" : ""}"
   # Feature upgrades are a different Windows generation, not missing patches.
-  update_filters = [
+  # Server 2008 R2 rejects task arguments with environment expansion beyond
+  # 1023 characters. Positional policy arguments keep the pinned plugin below
+  # that limit while preserving the same policy and manifest.
+  update_filters = var.profile_id == "server2008r2" ? [
+    "include:(& { param($u) . 'C:/ProgramData/Moxpack/scripts/UpdatePolicy.ps1'; Test-MoxpackUpdateIncluded $u '${var.profile_id}' 'C:/ProgramData/Moxpack/patches/bundle.json' } $_)"
+    ] : [
     "include:(& { param($u) . 'C:/ProgramData/Moxpack/scripts/UpdatePolicy.ps1'; Test-MoxpackUpdateIncluded -Update $u -ProfileId '${var.profile_id}' -ManifestPath 'C:/ProgramData/Moxpack/patches/bundle.json' } $_)"
   ]
 }

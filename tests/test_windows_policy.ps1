@@ -53,6 +53,42 @@ Expect-Action $oldPublic 'server2008r2' 'review'
 $legacyExceptions = [pscustomobject]@{required_kbs=@();public_exception_kbs=@('KB4539601');packages=@()}
 Expect-Action (Update '2020-02 Update for Windows Server 2008 R2' @('4539601')) 'server2008r2' 'include' $legacyExceptions
 Expect-Action $ambiguous 'server2008r2' 'review'
+# Execute both shipped filter expressions through the same Where-Object path
+# used by the plugin. Compact positional binding must retain every decision,
+# including the failure for an unknown republished update.
+$hcl = Get-Content -LiteralPath (Join-Path $root 'windows/windows.pkr.hcl') -Raw
+$filters = [regex]::Match($hcl, 'update_filters\s*= var.profile_id == "server2008r2" \? \[\s*"(?<legacy>[^"\r\n]+)"\s*\] : \[\s*"(?<modern>[^"\r\n]+)"')
+if (-not $filters.Success) { throw 'Missing legacy-specific update filter' }
+$policyManifest = Join-Path ([IO.Path]::GetTempPath()) ('moxpack-policy-' + [Guid]::NewGuid().ToString('N') + '.json')
+try {
+    [IO.File]::WriteAllText($policyManifest, ($legacyExceptions | ConvertTo-Json -Depth 5))
+    $cases = @(
+        @{update=(Update '2020-01 Security Monthly Quality Rollup'); expected='include'},
+        @{update=(Update '2020-02 Security Monthly Quality Rollup'); expected='exclude'},
+        @{update=(Update '2020-02 Update for Windows Server 2008 R2' @('4539601')); expected='include'},
+        @{update=(Update 'Extended Security Updates Licensing Preparation'); expected='exclude'},
+        @{update=(Update '2026-11 Windows Malicious Software Removal Tool x64'); expected='include'},
+        @{update=$upgrade; expected='exclude'},
+        @{update=$ambiguous; expected='review'}
+    )
+    foreach ($variant in @('legacy','modern')) {
+        $expression = $filters.Groups[$variant].Value.Substring('include:'.Length)
+        $expression = $expression.Replace('${var.profile_id}', 'server2008r2')
+        $expression = $expression.Replace('C:/ProgramData/Moxpack/scripts/UpdatePolicy.ps1', (Join-Path $root 'scripts/windows/UpdatePolicy.ps1').Replace("'", "''"))
+        $expression = $expression.Replace('C:/ProgramData/Moxpack/patches/bundle.json', $policyManifest.Replace("'", "''"))
+        $filter = [scriptblock]::Create($expression)
+        foreach ($case in $cases) {
+            $failed = $false
+            $selected = $false
+            try { $selected = @(Where-Object -InputObject $case.update -FilterScript $filter).Count -eq 1 } catch { $failed = $true }
+            if ($case.expected -eq 'review') {
+                if (-not $failed) { throw "$variant filter accepted an ambiguous update without review" }
+            } elseif ($failed -or $selected -ne ($case.expected -eq 'include')) {
+                throw ("{0} filter changed the {1} decision for {2}" -f $variant,$case.expected,$case.update.Title)
+            }
+        }
+    }
+} finally { Remove-Item -LiteralPath $policyManifest -Force -ErrorAction SilentlyContinue }
 # Exercise log redaction without importing the administrator-only conversion
 # script or invoking DISM. The function handles both UTF-16 and UTF-8 logs.
 $conversionTokens = $null
