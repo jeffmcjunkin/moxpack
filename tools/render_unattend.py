@@ -172,6 +172,8 @@ def render_unattend(profile, image_name, product_key, password, seed_dir):
         raise ValueError('Administrator password must have at least 14 non-control characters')
     if product_key and not re.fullmatch(r'[A-Za-z0-9]{5}(?:-[A-Za-z0-9]{5}){4}', product_key):
         raise ValueError('Invalid Windows product key format')
+    if profile_id == 'server2008r2' and not product_key:
+        raise ValueError('Server 2008 R2 requires an edition-matching setup key for unattended clone OOBE')
     bios = profile.get('bios', 'ovmf')
     if bios not in ('ovmf', 'seabios'):
         raise ValueError('Unsupported firmware')
@@ -227,7 +229,12 @@ def render_unattend(profile, image_name, product_key, password, seed_dir):
 
     final = ET.Element('{%s}unattend' % NS)
     specialize = element(final, 'settings', **{'pass': 'specialize'})
-    shell_settings(specialize, password, computer_name='*')
+    final_shell = shell_settings(specialize, password, computer_name='*')
+    if profile_id == 'server2008r2':
+        # WindowsPE UserData selects the installation image. After Sysprep,
+        # NT 6.1 also needs the key in Shell-Setup's specialize pass to avoid
+        # the interactive product-key page. This does not prove activation.
+        element(final_shell, 'ProductKey', product_key)
     deployment(specialize)
     if profile_id == 'windows11-insider':
         prevent_device_encryption(specialize)

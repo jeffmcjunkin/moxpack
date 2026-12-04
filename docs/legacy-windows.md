@@ -18,6 +18,11 @@ It uses SeaBIOS, SATA storage, and the separately pinned Fedora VirtIO 0.1.173
 driver media. Stage these with `tools/stage_iso.py --profile server2008r2 ...`
 and `--virtio legacy2008`; see [media staging](media-staging.md).
 
+An edition-matching setup key is required. The final answer reuses it in
+[Shell-Setup's specialize pass](https://learn.microsoft.com/en-us/windows-hardware/customize/desktop/unattend/microsoft-windows-shell-setup-productkey)
+so a clone can complete OOBE without an interactive product-key prompt.
+[Applying this key is separate from proving activation](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/work-with-product-keys-and-activation-auth-phases).
+
 The stock PowerShell 2 bootstrap applies the servicing stack and
 [SP1 convenience rollup](https://support.microsoft.com/help/3125574), the
 [SHA-2 prerequisites](https://support.microsoft.com/help/4474419), .NET Framework

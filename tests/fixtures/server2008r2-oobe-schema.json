@@ -4,6 +4,13 @@
   "image_name": "Windows Server 2008 R2 SERVERSTANDARD",
   "manifest_path": "Windows/winsxs/Manifests/amd64_microsoft-windows-shell-setup_31bf3856ad364e35_6.1.7601.17514_none_3080d81b003fb8dd.manifest",
   "manifest_sha256": "e24cdbfab7ba3003bfb2fd99a168b5c3ba427ca77394312c00288ee56517ecbb",
+  "product_key": {
+    "element": "ProductKey",
+    "type": "ProductKeyType",
+    "passes": "specialize",
+    "max_length": 29,
+    "documentation": "https://learn.microsoft.com/en-us/windows-hardware/customize/desktop/unattend/microsoft-windows-shell-setup-productkey"
+  },
   "schema_type": "OOBEType",
   "supported_elements": [
     "SkipMachineOOBE",
