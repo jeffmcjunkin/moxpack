@@ -467,6 +467,26 @@ def validate_r2_receipt(receipt, inventory, plan, content_hash):
             content_hash == r2['setup_receipt_sha256'], 'NT5 original R2 installer receipt differs')
 
 
+def validate_activation(activation, channel):
+    """Accept only documented or corroborated NT5 non-evaluation sentinels."""
+    require(isinstance(activation, dict) and type(activation.get('instances')) is int and
+            activation['instances'] == 1 and type(activation.get('remaining_evaluation_period')) is int and
+            type(activation.get('activation_required')) is int and
+            activation['activation_required'] in (0, 1), 'NT5 non-evaluation media was not proved')
+    evaluation = activation['remaining_evaluation_period']
+    # Microsoft documents UINT_MAX. Original SP2 x64 LICWMI forwards the raw
+    # GetExpirationInfo DWORDs and recognizes INT_MAX as no activation needed.
+    # The untouched pinned VL media reports INT_MAX for both periods; admit
+    # that exact combination only, without treating other large values as safe.
+    documented = evaluation == 0xffffffff
+    volume_sentinel = (channel == 'volume' and evaluation == 0x7fffffff and
+                       activation['activation_required'] == 0 and
+                       type(activation.get('remaining_grace_period')) is int and
+                       activation['remaining_grace_period'] == 0x7fffffff)
+    require(documented or volume_sentinel, 'NT5 non-evaluation media was not proved')
+    return activation
+
+
 def validate_runtime(inventory, plan):
     """Validate actual runtime facts shared by the source and a fresh clone."""
     require(inventory.get('version') == '5.2.3790' and inventory.get('service_pack') == 2 and
@@ -482,10 +502,7 @@ def validate_runtime(inventory, plan):
     require(version(kernel.get('file_version'))[:3] == (5, 2, 3790) and
             version(kernel.get('file_version')) >= version(plan['minimum_kernel_version']) and
             SHA256.fullmatch(kernel.get('sha256', '')) is not None, 'NT5 actual kernel is below its pinned floor')
-    activation = inventory.get('activation', {})
-    require(activation.get('instances') == 1 and type(activation.get('remaining_evaluation_period')) is int and
-            activation['remaining_evaluation_period'] == 4294967295 and
-            activation.get('activation_required') in (0, 1), 'NT5 non-evaluation media was not proved')
+    activation = validate_activation(inventory.get('activation'), plan['channel'])
     regional = inventory.get('regional', {})
     english = {'0409', '00000409', 'en-us'}
     require(regional.get('timezone_bias') == 480 and regional.get('timezone_standard_name') == 'Pacific Standard Time' and

@@ -16,8 +16,12 @@ NEW_BOOT = '20261204180000.000000-480'
 NEW_SID = 'S-1-5-21-444-555-666'
 
 
-def evidence():
+def evidence(*, activation=None, channel=None):
     plan, original, wu = fixture()
+    if channel is not None:
+        plan['channel'] = channel
+    if activation is not None:
+        original['activation'] = copy.deepcopy(activation)
     wu_bytes = json.dumps(wu,sort_keys=True,separators=(',',':')).encode()
     original['windows_update']['receipt_sha256'] = nt5.digest(wu_bytes)
     original_bytes = json.dumps(original,sort_keys=True,separators=(',',':')).encode()
@@ -73,6 +77,47 @@ class ValidationTests(unittest.TestCase):
         result=self.validate()
         self.assertEqual(result['os']['machine_sid'],NEW_SID)
         self.assertTrue(clone.clone_ready(self.status,self.plan,self.source))
+
+    def volume_sentinel_fixture(self):
+        activation=dict(instances=1,remaining_evaluation_period=0x7fffffff,
+                        activation_required=0,remaining_grace_period=0x7fffffff)
+        self.plan,self.source,self.guest,self.first,self.status=evidence(
+            activation=activation,channel='volume')
+        return activation
+
+    def test_volume_provider_sentinel_passes_source_and_clone_without_normalizing_raw_values(self):
+        activation=self.volume_sentinel_fixture()
+        self.assertEqual(self.source['audit']['activation'],activation)
+        self.assertEqual(self.source['inventory']['activation'],activation)
+        self.assertEqual(self.validate()['activation'],activation)
+        self.assertEqual(json.loads(self.source['audit_bytes'])['activation'],activation)
+
+    def test_clone_volume_sentinel_requires_the_volume_media_channel(self):
+        self.volume_sentinel_fixture()
+        for channel in ('retail','oem','Volume','unknown',None):
+            with self.subTest(channel=channel):
+                self.plan['channel']=channel
+                with self.assertRaisesRegex(ValueError,'non-evaluation'):
+                    self.validate()
+
+    def test_clone_volume_sentinel_rejects_missing_wrong_and_coerced_provider_facts(self):
+        expected=self.volume_sentinel_fixture()
+        cases={
+            'instances':(0,2,True,1.0,'1',None),
+            'remaining_evaluation_period':(0,180,0x7ffffffe,0x80000000,True,float(0x7fffffff),str(0x7fffffff),None),
+            'activation_required':(1,False,0.0,'0',None),
+            'remaining_grace_period':(0,180,0x7ffffffe,0xffffffff,True,float(0x7fffffff),str(0x7fffffff),None),
+        }
+        for field,values in cases.items():
+            for value in values:
+                with self.subTest(field=field,value=value):
+                    self.guest['activation']=copy.deepcopy(expected)
+                    if value is None:
+                        self.guest['activation'].pop(field)
+                    else:
+                        self.guest['activation'][field]=value
+                    with self.assertRaisesRegex(ValueError,'non-evaluation'):
+                        self.validate()
 
     def test_clone_rechecks_installed_signature_instead_of_reusing_source_verification(self):
         self.guest['driver_verification'] = copy.deepcopy(self.source['audit']['driver_verification'])

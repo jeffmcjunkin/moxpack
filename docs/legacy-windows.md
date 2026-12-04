@@ -66,6 +66,16 @@ The volume CD1 is `en_win_srv_2003_r2_enterprise_x64_with_sp2_vl_cd1_x13-48614.i
 the retail CD1 is `en_win_srv_2003_r2_enterprise_x64_with_sp2_cd1_x13-06188.iso`.
 Their matching SP2 CD2 images contain identical bytes, checked against the same
 hash. Other editions and channels need a separately reviewed media profile.
+
+The source and clone audits retain the raw
+[Windows Product Activation](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/licwmiprov/win32-windowsproductactivation)
+values. Microsoft's non-evaluation sentinel is documented as the largest
+unsigned value (`0xffffffff`). Original SP2 x64 `LICWMI.dll` forwards the native
+period values unchanged; the pinned Volume License installation reports
+`0x7fffffff` for both periods and no activation required. That exact combination
+is also accepted, only for volume media with one activation instance. Finite
+evaluation periods, other values, and incomplete evidence are rejected.
+
 On the Linux runner, install `xorriso`, `7z`/`7zz`, Clang and LLD (`clang` and
 `lld-link` on `PATH`), then configure these private entries for volume media:
 

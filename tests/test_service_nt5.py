@@ -117,6 +117,65 @@ def fixture():
     return plan, inventory, wu
 
 
+class ActivationTests(unittest.TestCase):
+    def volume(self):
+        return dict(instances=1, remaining_evaluation_period=0x7fffffff,
+                    activation_required=0, remaining_grace_period=0x7fffffff)
+
+    def test_documented_sentinel_preserves_raw_values_and_activation_state(self):
+        for channel in ('retail', 'volume', 'oem'):
+            for required in (0, 1):
+                activation = dict(instances=1, remaining_evaluation_period=0xffffffff,
+                                  activation_required=required)
+                with self.subTest(channel=channel, required=required):
+                    before = copy.deepcopy(activation)
+                    self.assertIs(nt5.validate_activation(activation, channel), activation)
+                    self.assertEqual(activation, before)
+
+    def test_observed_volume_sentinel_preserves_raw_values(self):
+        activation = self.volume()
+        before = copy.deepcopy(activation)
+        self.assertIs(nt5.validate_activation(activation, 'volume'), activation)
+        self.assertEqual(activation, before)
+
+    def test_volume_sentinel_requires_exact_channel_and_corroborating_values(self):
+        for channel in ('retail', 'oem', '', None, 'Volume'):
+            with self.subTest(channel=channel), self.assertRaisesRegex(ValueError, 'non-evaluation'):
+                nt5.validate_activation(self.volume(), channel)
+        cases = {
+            'instances': (0, 2, True, False, 1.0, '1', None),
+            'activation_required': (1, -1, False, True, 0.0, '0', None),
+            'remaining_grace_period': (0, 180, 0x7ffffffe, 0x80000000, 0xffffffff,
+                                       True, False, float(0x7fffffff), str(0x7fffffff), None),
+            'remaining_evaluation_period': (0, 1, 180, 0x7ffffffe, 0x80000000, 0xfffffffe,
+                                            0x100000000, -1, True, False,
+                                            float(0x7fffffff), str(0x7fffffff), None),
+        }
+        for field, values in cases.items():
+            for value in values:
+                activation = self.volume()
+                activation[field] = value
+                with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, 'non-evaluation'):
+                    nt5.validate_activation(activation, 'volume')
+            activation = self.volume()
+            del activation[field]
+            with self.subTest(missing=field), self.assertRaisesRegex(ValueError, 'non-evaluation'):
+                nt5.validate_activation(activation, 'volume')
+
+    def test_documented_path_also_rejects_missing_or_noninteger_evidence(self):
+        for field, values in {'instances': (True, 1.0, '1', None),
+                              'activation_required': (False, True, 0.0, '0', None),
+                              'remaining_evaluation_period': (float(0xffffffff), str(0xffffffff), None)}.items():
+            for value in values:
+                activation = dict(instances=1, remaining_evaluation_period=0xffffffff, activation_required=0)
+                activation[field] = value
+                with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, 'non-evaluation'):
+                    nt5.validate_activation(activation, 'retail')
+        for activation in (None, {}, [], 'missing'):
+            with self.subTest(activation=activation), self.assertRaisesRegex(ValueError, 'non-evaluation'):
+                nt5.validate_activation(activation, 'volume')
+
+
 class AuditTests(unittest.TestCase):
     def setUp(self):
         self.plan, self.inv, self.wu = fixture()
@@ -129,6 +188,18 @@ class AuditTests(unittest.TestCase):
         self.assertTrue(audit['passed'])
         self.assertEqual(audit['os']['machine_sid'], SID)
         self.assertEqual(audit['required_kbs'], ['KB4500331'])
+
+    def test_volume_sentinel_passes_full_source_audit_without_changing_raw_evidence(self):
+        self.plan['channel'] = 'volume'
+        self.inv['activation'] = ActivationTests().volume()
+        before = copy.deepcopy(self.inv['activation'])
+        audit = self.audit()
+        self.assertTrue(audit['passed'])
+        self.assertEqual(audit['activation'], before)
+        self.assertEqual(self.inv['activation'], before)
+        self.inv['kernel']['file_version'] = '5.2.3790.3959'
+        with self.assertRaisesRegex(ValueError, 'kernel'):
+            self.audit()
 
     def test_driver_install_requires_exact_trust_noninteractive_success_and_separate_boot(self):
         nt5.validate_driver_receipt(driver_receipt(), self.inv, self.plan, nt5.digest(driver_bytes()))
