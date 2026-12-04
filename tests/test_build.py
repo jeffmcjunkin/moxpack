@@ -287,6 +287,23 @@ class BuildTests(unittest.TestCase):
                 build.reserved_vmids(config)
         self.assertEqual(build.reserved_vmids({'vmid_base':999999994,'smoke_vmid':100})[1],100)
 
+    def test_sparse_profile_offsets_preserve_existing_ids_and_enforce_bounds(self):
+        fixture = {'original': {'offset': 0}, 'insider': {'offset': 5},
+                   'legacy2008': {'offset': 12}, 'legacy2003': {'offset': 13}}
+        with patch.object(build, 'profiles', return_value=fixture):
+            masters, smoke = build.reserved_vmids({'vmid_base': 9200})
+            self.assertEqual(masters, {'original': 9200, 'insider': 9205,
+                                      'legacy2008': 9212, 'legacy2003': 9213})
+            self.assertEqual(smoke, 9206)
+            self.assertEqual(build.reserved_vmids({'vmid_base': 999999986, 'smoke_vmid': 100})[0]['legacy2003'], 999999999)
+            for config in ({'vmid_base': 999999987}, {'smoke_vmid': 9212}, {'smoke_vmid': 9213}):
+                with self.subTest(config=config), self.assertRaises(ValueError):
+                    build.reserved_vmids(config)
+        for invalid in (True, -1, '12', 0):
+            with patch.object(build, 'profiles', return_value={'a': {'offset': 0}, 'b': {'offset': invalid}}):
+                with self.subTest(offset=invalid), self.assertRaises(ValueError):
+                    build.reserved_vmids({})
+
     def test_preflight_checks_master_and_smoke_exact_paths_with_zero_propagation(self):
         with patch.object(build,'api_get',side_effect=self.authorized_api) as api:
             build.preflight_build({'vmid_base':9200,'smoke_vmid':9210},['windows11-insider'])

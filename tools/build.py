@@ -62,16 +62,22 @@ def selected(names):
 
 
 def reserved_vmids(config):
-    """Return the six master IDs and the separate, reusable clone-test ID."""
+    """Preserve existing master IDs while allowing additional sparse profiles."""
+    known = profiles()
+    offsets = [profile['offset'] for profile in known.values()]
+    if (not offsets or any(type(value) is not int or value < 0 for value in offsets)
+            or len(offsets) != len(set(offsets))):
+        raise ValueError('Profile VM-ID offsets must be distinct nonnegative integers')
     base = config.get('vmid_base', 9200)
-    if type(base) is not int or not 100 <= base <= 999999999 - 5:
-        raise ValueError('vmid_base must be an integer between 100 and 999999994')
-    masters = {name:base + profile['offset'] for name, profile in profiles().items()}
+    maximum = 999999999 - max(offsets)
+    if type(base) is not int or not 100 <= base <= maximum:
+        raise ValueError('vmid_base must be an integer between 100 and ' + str(maximum))
+    masters = {name:base + profile['offset'] for name, profile in known.items()}
     smoke = config.get('smoke_vmid', base + 6)
     if type(smoke) is not int or not 100 <= smoke <= 999999999:
         raise ValueError('smoke_vmid must be an integer between 100 and 999999999')
     if smoke in masters.values():
-        raise ValueError('smoke_vmid must be outside the six template VM IDs')
+        raise ValueError('smoke_vmid must be outside the template VM IDs')
     return masters, smoke
 
 
@@ -492,7 +498,7 @@ def main():
     early_args, remaining = early.parse_known_args()
     parser = argparse.ArgumentParser(description=__doc__, epilog='Configuration: --config PATH (default .state/config.json), or MOXPACK_CONFIG. Credentials remain in private .state files and environment variables.')
     commands = parser.add_subparsers(dest='command', required=True)
-    commands.add_parser('profiles', help='List the six supported operating systems')
+    commands.add_parser('profiles', help='List the supported operating systems')
     configure = commands.add_parser('configure', help='Create a private configuration from the example; never overwrite')
     configure.add_argument('--api-url')
     configure.add_argument('--token-id')

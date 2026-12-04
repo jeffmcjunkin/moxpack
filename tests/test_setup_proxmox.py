@@ -162,6 +162,23 @@ class ProxmoxSetupTests(unittest.TestCase):
         self.assertEqual(setup.choose_vmid_base([10006]), 10007)
         self.assertEqual(setup.choose_vmid_base([10006], smoke_vmid=15000), 10000)
 
+    def test_sparse_templates_check_and_authorize_only_actual_ids(self):
+        with patch.object(setup, 'PROFILE_OFFSETS', (0, 5, 12)):
+            with self.assertRaises(setup.SetupError):
+                setup.choose_vmid_base([12012], requested=12000)
+            with self.assertRaises(setup.SetupError):
+                setup.choose_vmid_base([], requested=12000, smoke_vmid=12012)
+            self.assertEqual(setup.choose_vmid_base([12007], requested=12000), 12000)
+            with tempfile.TemporaryDirectory() as tmp:
+                remote = FakeRemote(used=[12001, 12007])
+                result = setup.setup(self.options(Path(tmp) / 'state', '--vmid-base', '12000', '--smoke-vmid', '15000'), remote)
+                self.assertEqual(result['template_vmids'], [12000, 12005, 12012])
+                vm_acl = {call[3] for call in remote.calls
+                          if call[:3] == ['pveum', 'acl', 'modify'] and call[3].startswith('/vms/')}
+                self.assertEqual(vm_acl, {'/vms/12000', '/vms/12005', '/vms/12012', '/vms/15000'})
+            with tempfile.TemporaryDirectory() as tmp, self.assertRaises(setup.SetupError):
+                setup.validate_options(self.options(tmp, '--vmid-base', '999999988', '--smoke-vmid', '100'))
+
     def test_partial_failure_retains_private_token_and_incomplete_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp) / 'state'
