@@ -82,7 +82,8 @@ is also accepted, only for volume media with one activation instance. Finite
 evaluation periods, other values, and incomplete evidence are rejected.
 
 On the Linux runner, install `xorriso`, `7z`/`7zz`, Clang and LLD (`clang` and
-`lld-link` on `PATH`), then configure these private entries for volume media:
+`lld-link` on `PATH`), then set `media.server2003r2` in your private configuration
+(normally `.state/config.json`). The following entry belongs inside `media`:
 
 ```json
 "server2003r2": {
