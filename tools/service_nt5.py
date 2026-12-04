@@ -150,6 +150,14 @@ def load_plan(manifest_path, bootstrap_path):
     match = re.search(r'^DriverVer\s*=\s*[^,\r\n]+,\s*([0-9.]+)', driver_bytes.decode('utf-8-sig'), re.I | re.M)
     require(match is not None, 'Serial INF lacks its explicit version')
     require(ini.get('build', 'driver_version') == match.group(1), 'Guest serial driver version differs from original INF')
+    driver_files = {}
+    for name in ('vioser.inf', 'vioser.sys'):
+        pinned = files.get('drivers/vioserial/' + name)
+        source = [row for row in manifest.get('files', []) if row.get('destination') == 'drivers/vioserial/' + name]
+        require(len(source) == 1 and pinned == (source[0]['sha256'], source[0]['bytes']) and
+                SHA256.fullmatch(pinned[0]) is not None and pinned[1] > 0,
+                'Missing immutable installed-driver file pin')
+        driver_files[name] = {'sha256': pinned[0], 'bytes': pinned[1]}
     return {'profile_id': PROFILE, 'manifest_sha256': digest(raw),
             'input_manifest_sha256': digest(json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode()),
             'minimum_kernel_version': manifest['minimum_kernel_version'], 'edition': manifest['edition'],
@@ -157,6 +165,7 @@ def load_plan(manifest_path, bootstrap_path):
             'r2_build_number': 3959, 'r2_probe_sha256': probe['sha256'],
             'r2_installer_sha256': installer['sha256'],
             'driver_helper_sha256': driver_helper['sha256'], 'driver_hardware_id': HARDWARE_ID,
+            'driver_files': driver_files,
             'driver_trust_sha256': trust_hash, 'driver_certificates': [
                 {key: row[key] for key in ('store', 'sha1', 'sha256')} for row in CERTIFICATES.values()],
             'public_update_exceptions': exceptions, 'driver_version': match.group(1),
@@ -366,6 +375,33 @@ def validate_driver_receipt(receipt, inventory, plan, content_hash):
             'NT5 driver helper did not prove exact trusted noninteractive installation')
 
 
+def validate_driver_verification(inventory, plan):
+    verification = inventory.get('driver_verification', {})
+    require(verification.get('schema_version') == 1 and verification.get('profile_id') == PROFILE and
+            verification.get('action') == 'driver-verify' and verification.get('passed') is True and
+            type(verification.get('exit_code')) is int and verification['exit_code'] == 0 and
+            verification.get('manifest_sha256') == plan['manifest_sha256'] and
+            verification.get('helper_sha256') == plan['driver_helper_sha256'] and
+            verification.get('trust_sha256') == plan['driver_trust_sha256'] and
+            verification.get('boot_time') == inventory['boot_time'],
+            'NT5 installed driver lacks fresh manifest-bound verification on the audited boot')
+    helper = verification.get('helper', {})
+    require(helper.get('schema_version') == 1 and helper.get('action') == 'driver-verify' and
+            helper.get('passed') is True and helper.get('stage') == 'complete' and
+            type(helper.get('win32_error')) is int and helper['win32_error'] == 0 and
+            type(helper.get('install_flags')) is int and helper['install_flags'] == 0 and
+            helper.get('read_only') is True and helper.get('store_writes') is False and
+            helper.get('hardware_id') == plan['driver_hardware_id'] and
+            helper.get('inf_path') == r'C:\Moxpack\drivers\vioserial\vioser.inf' and
+            helper.get('installed_sys_path') == r'C:\WINDOWS\System32\drivers\vioser.sys' and
+            helper.get('source_catalog_trusted') is True and helper.get('installed_sys_trusted') is True and
+            helper.get('authenticode_trusted') is True and
+            type(helper.get('signature_result')) is int and helper['signature_result'] in (0, 0xE0000241) and
+            helper.get('reboot_required') is False and helper.get('certificates') == plan['driver_certificates'],
+            'NT5 installed driver did not pass read-only native catalog verification')
+    return verification
+
+
 def validate_r2(inventory, plan):
     r2 = inventory.get('r2', {})
     require(type(r2.get('installed_marker')) is int and r2['installed_marker'] == 0 and
@@ -399,6 +435,7 @@ def validate_runtime(inventory, plan):
             inventory.get('product_type') == 3 and inventory.get('architecture', '').lower() == 'amd64',
             'NT5 guest is not the required Server 2003 R2 x64 SP2 member server')
     driver_setup = validate_driver_setup(inventory, plan)
+    driver_verification = validate_driver_verification(inventory, plan)
     r2 = validate_r2(inventory, plan)
     caption = inventory.get('caption', '')
     require(plan['edition'].lower() in caption.lower() and 'eval' not in caption.lower(), 'NT5 installed edition differs')
@@ -424,18 +461,32 @@ def validate_runtime(inventory, plan):
     require(qga.get('instances') == 1 and qga.get('state') == 'Running' and qga.get('start_mode') == 'Auto' and
             'qemu-ga.exe' in qga.get('path', '').lower(), 'NT5 QGA service is not persistent and running')
     drivers = inventory.get('signed_vioserial')
-    require(isinstance(drivers, list) and drivers and all(row.get('is_signed') is True and
+    require(isinstance(drivers, list) and drivers and all(type(row.get('is_signed')) is bool and
             row.get('driver_version') == plan['driver_version'] and
             isinstance(row.get('device_id'), str) and row['device_id'].upper().startswith(plan['driver_hardware_id'] + '\\') and
             type(row.get('config_manager_error_code')) is int and row['config_manager_error_code'] == 0 for row in drivers),
-            'NT5 signed serial driver does not match the pinned version')
+            'NT5 signed serial driver does not match the pinned version and healthy device')
+    require(len({row['device_id'].upper() for row in drivers}) == len(drivers),
+            'NT5 serial device evidence contains duplicate identities')
+    for row in drivers:
+        inf = row.get('inf_name')
+        require(isinstance(inf, str) and re.fullmatch(r'oem[0-9]+\.inf', inf) is not None,
+                'NT5 installed serial INF identity differs')
+        for field, path, name in [('installed_inf', 'C:\\WINDOWS\\INF\\' + inf, 'vioser.inf'),
+                                 ('installed_sys', r'C:\WINDOWS\System32\drivers\vioser.sys', 'vioser.sys')]:
+            actual = row.get(field, {})
+            expected = plan['driver_files'][name]
+            require(actual.get('path') == path and actual.get('sha256') == expected['sha256'] and
+                    type(actual.get('bytes')) is int and actual['bytes'] == expected['bytes'],
+                    'NT5 installed serial driver bytes differ from the immutable source: ' + field)
     kbs = inventory.get('hotfix_ids')
     require(isinstance(kbs, list) and all(isinstance(kb, str) for kb in kbs) and
             set(plan['required_kbs']).issubset(kbs), 'NT5 explicit public KB requirements are not installed')
     return {'os': {'caption': caption, 'version': inventory['version'], 'architecture': 'amd64',
                    'edition': plan['edition'], 'channel': plan['channel'], 'service_pack': 2,
                    'machine_sid': inventory['machine_sid'], 'boot_time': inventory['boot_time'], 'kernel': kernel},
-            'r2': r2, 'driver_setup': driver_setup, 'activation': activation, 'regional': regional, 'pending_reboot': pending,
+            'r2': r2, 'driver_setup': driver_setup, 'driver_verification': driver_verification,
+            'activation': activation, 'regional': regional, 'pending_reboot': pending,
             'qga': qga, 'signed_vioserial': drivers, 'installed_kbs': sorted(set(kbs)),
             'required_kbs': plan['required_kbs'], 'public_update_exceptions': plan['public_update_exceptions']}
 
@@ -505,7 +556,10 @@ class Session:
         raise TimeoutError('NT5 evidence could not be read')
 
     def inventory(self, *, deadline=None):
-        deadline = min(deadline or self.deadline, self.deadline, time.monotonic() + 120)
+        # Native catalog verification is bounded to 120 seconds in the guest;
+        # leave time for independent hashes, WMI and receipt reads without
+        # extending the original servicing deadline.
+        deadline = min(deadline or self.deadline, self.deadline, time.monotonic() + 240)
         self.check_identity()
         value = guest_action(self.config, self.prefix, 'inventory', deadline, read_only=True)
         validate_inventory_base(value, self.plan, self.source_sid)

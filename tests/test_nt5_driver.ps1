@@ -21,7 +21,7 @@ function Get-TrustSnapshot {
     }
     return (@($result | Sort-Object) -join ',')
 }
-function Invoke-Helper([string]$Arguments) {
+function Invoke-Helper([string]$Arguments, [int]$ExpectedFlags = 4) {
     $start = New-Object Diagnostics.ProcessStartInfo
     $start.FileName = $DriverPath
     $start.Arguments = $Arguments
@@ -41,7 +41,7 @@ function Invoke-Helper([string]$Arguments) {
             throw 'Helper emitted unexpected or unbounded output'
         }
         $result = $text | ConvertFrom-Json
-        if ($result.schema_version -ne 1 -or $result.install_flags -ne 4 -or
+        if ($result.schema_version -ne 1 -or $result.install_flags -ne $ExpectedFlags -or
             $result.hardware_id -cne 'PCI\VEN_1AF4&DEV_1003&SUBSYS_00031AF4&REV_00' -or
             $result.inf_path -cne 'C:\Moxpack\drivers\vioserial\vioser.inf' -or
             $result.certificates.Count -ne 3 -or $result.reboot_required -ne $false -or
@@ -70,7 +70,17 @@ print(build_driver(root/'build',certificates=write_certificates(root/'certificat
         $normal.Receipt.stage -ne 'os-guard' -or $normal.Receipt.win32_error -ne 1150) {
         throw 'Modern Windows was not rejected before certificate/device writes'
     }
-    foreach ($arguments in @('--install', 'install', '--self-test extra')) {
+    $verification = Invoke-Helper '--verify' 0
+    if ($verification.ExitCode -ne 1 -or $verification.Receipt.passed -ne $false -or
+        $verification.Receipt.action -ne 'driver-verify' -or
+        $verification.Receipt.stage -ne 'os-guard' -or $verification.Receipt.win32_error -ne 1150 -or
+        $verification.Receipt.read_only -ne $true -or $verification.Receipt.store_writes -ne $false -or
+        $verification.Receipt.source_catalog_trusted -ne $false -or
+        $verification.Receipt.installed_sys_trusted -ne $false -or
+        $verification.Receipt.installed_sys_path -cne 'C:\WINDOWS\System32\drivers\vioser.sys') {
+        throw 'Read-only verification did not preserve the NT5 guard and bounded evidence contract'
+    }
+    foreach ($arguments in @('--install', 'install', '--self-test extra', '--verify extra', '--verify=C:\other.sys')) {
         $invalid = Invoke-Helper $arguments
         if ($invalid.ExitCode -ne 1 -or $invalid.Receipt.passed -ne $false -or
             $invalid.Receipt.stage -ne 'arguments' -or $invalid.Receipt.win32_error -ne 87) {

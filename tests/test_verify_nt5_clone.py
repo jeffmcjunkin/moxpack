@@ -39,6 +39,7 @@ def evidence():
                 journal_sha256=nt5.digest(json.dumps(journal).encode()))
     guest=copy.deepcopy(original)
     guest.update(stage='first-boot-complete',machine_sid=NEW_SID,boot_time=NEW_BOOT)
+    guest['driver_verification']['boot_time'] = NEW_BOOT
     guest['cleanup'].update(answer_files=[],resume_task_present=False)
     first=dict(schema_version=1,profile_id='server2003r2',action='resume',stage='first-boot',passed=True,
                manifest_sha256=plan['manifest_sha256'],machine_sid=NEW_SID,source_sid=SID,
@@ -72,6 +73,17 @@ class ValidationTests(unittest.TestCase):
         result=self.validate()
         self.assertEqual(result['os']['machine_sid'],NEW_SID)
         self.assertTrue(clone.clone_ready(self.status,self.plan,self.source))
+
+    def test_clone_rechecks_installed_signature_instead_of_reusing_source_verification(self):
+        self.guest['driver_verification'] = copy.deepcopy(self.source['audit']['driver_verification'])
+        with self.assertRaisesRegex(ValueError, 'audited boot'):
+            self.validate()
+
+    def test_clone_keeps_false_wmi_observation_but_rejects_changed_installed_bytes(self):
+        self.assertIs(self.validate()['signed_vioserial'][0]['is_signed'], False)
+        self.guest['signed_vioserial'][0]['installed_sys']['sha256'] = 'f'*64
+        with self.assertRaisesRegex(ValueError, 'immutable source'):
+            self.validate()
 
     def test_same_sid_or_boot_is_fatal(self):
         for key,value in [('machine_sid',SID),('boot_time',BOOT),('stage','ready'),('patch_index',1)]:

@@ -43,10 +43,22 @@ def driver_bytes():
     return json.dumps(driver_receipt(), sort_keys=True, separators=(',', ':')).encode()
 
 
+def driver_verification(boot=BOOT):
+    helper = copy.deepcopy(driver_receipt()['helper'])
+    helper.update(action='driver-verify', install_flags=0, read_only=True, store_writes=False,
+                  source_catalog_trusted=True, installed_sys_trusted=True,
+                  installed_sys_path=r'C:\WINDOWS\System32\drivers\vioser.sys', reboot_required=False)
+    return dict(schema_version=1, profile_id='server2003r2', action='driver-verify', passed=True,
+                exit_code=0, boot_time=boot, manifest_sha256=HASH, helper_sha256='3'*64,
+                trust_sha256=TRUST_HASH, helper=helper)
+
+
 def fixture():
     plan = dict(profile_id='server2003r2', manifest_sha256=HASH, input_manifest_sha256='b'*64,
                 minimum_kernel_version='5.2.3790.5583', edition='Enterprise', channel='retail',
                 driver_version='52.73.104.12600', driver_helper_sha256='3'*64, driver_hardware_id=nt5.HARDWARE_ID,
+                driver_files={'vioser.inf': {'sha256': '4'*64, 'bytes': 100},
+                              'vioser.sys': {'sha256': '5'*64, 'bytes': 200}},
                 driver_trust_sha256=TRUST_HASH, driver_certificates=copy.deepcopy(CERTIFICATES), r2_build_number=3959, r2_probe_sha256='1'*64,
                 r2_installer_sha256='2'*64, wu_max_passes=20, wu_pass_timeout_seconds=7200,
                 patches=[dict(id='LegacyUpdate-1.14.1'), dict(id='KB4500331')],
@@ -66,6 +78,7 @@ def fixture():
                      driver_setup=dict(helper_sha256='3'*64, trust_sha256=TRUST_HASH,
                                        setup_receipt_sha256=nt5.digest(driver_bytes()), setup_boot_time=DRIVER_BOOT,
                                        setup_exit_code=0, setup_manifest_sha256=HASH),
+                     driver_verification=driver_verification(),
                      caption='Microsoft Windows Server 2003 R2 Enterprise x64 Edition',
                      kernel=dict(file_version='5.2.3790.5583', sha256='c'*64),
                      activation=dict(instances=1, remaining_evaluation_period=4294967295, activation_required=0),
@@ -74,8 +87,11 @@ def fixture():
                      pending_reboot=dict(wua=False, pending_file_rename=False, update_exe_volatile=0,
                                          system_setup=0, mini_setup=0),
                      qga=dict(instances=1, state='Running', start_mode='Auto', path='C:\\qemu-ga.exe'),
-                     signed_vioserial=[dict(device_id=nt5.HARDWARE_ID+r'\3&123&0&50', is_signed=True,
-                                            driver_version='52.73.104.12600', config_manager_error_code=0)],
+                     signed_vioserial=[dict(device_id=nt5.HARDWARE_ID+r'\3&123&0&50', is_signed=False,
+                                            driver_version='52.73.104.12600', config_manager_error_code=0,
+                                            inf_name='oem0.inf',
+                                            installed_inf=dict(path=r'C:\WINDOWS\INF\oem0.inf', sha256='4'*64, bytes=100),
+                                            installed_sys=dict(path=r'C:\WINDOWS\System32\drivers\vioser.sys', sha256='5'*64, bytes=200))],
                      hotfix_ids=['KB4500331'],
                      cleanup=dict(answer_files=['C:\\Moxpack\\private\\Sysprep.inf'], default_password_present=False,
                                   auto_admin_logon='0', resume_task_present=True),
@@ -122,12 +138,45 @@ class AuditTests(unittest.TestCase):
     def test_installed_serial_requires_exact_device_and_healthy_configuration_manager_state(self):
         for field, value in [('device_id', r'PCI\VEN_1AF4&DEV_1001\other'),
                              ('config_manager_error_code', 28), ('config_manager_error_code', None),
-                             ('config_manager_error_code', False), ('is_signed', False),
+                             ('config_manager_error_code', False), ('is_signed', None), ('is_signed', 0),
                              ('driver_version', '1.0.0.0')]:
             changed = copy.deepcopy(self.inv)
             changed['signed_vioserial'][0][field] = value
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'signed serial'):
                 nt5.validate_runtime(changed, self.plan)
+
+    def test_actual_false_wmi_flag_requires_independent_native_trust_and_pinned_bytes(self):
+        runtime = nt5.validate_runtime(self.inv, self.plan)
+        self.assertIs(runtime['signed_vioserial'][0]['is_signed'], False)
+        self.assertTrue(runtime['driver_verification']['helper']['installed_sys_trusted'])
+        for field, value in [('manifest_sha256', 'f'*64), ('helper_sha256', 'f'*64),
+                             ('trust_sha256', 'f'*64), ('boot_time', SETUP_BOOT),
+                             ('action', 'driver-install'), ('exit_code', 1), ('exit_code', False)]:
+            changed = copy.deepcopy(self.inv)
+            changed['driver_verification'][field] = value
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'fresh manifest-bound'):
+                nt5.validate_runtime(changed, self.plan)
+        for field, value in [('action', 'driver-install'), ('read_only', False), ('store_writes', True),
+                             ('install_flags', 4), ('source_catalog_trusted', False), ('installed_sys_trusted', False),
+                             ('installed_sys_path', r'C:\other.sys'), ('authenticode_trusted', False),
+                             ('signature_result', 0xE0000242), ('win32_error', 5), ('reboot_required', True),
+                             ('certificates', CERTIFICATES[:2])]:
+            changed = copy.deepcopy(self.inv)
+            changed['driver_verification']['helper'][field] = value
+            with self.subTest(helper=field), self.assertRaisesRegex(ValueError, 'read-only native'):
+                nt5.validate_runtime(changed, self.plan)
+
+    def test_installed_driver_file_hash_size_and_fixed_paths_are_mandatory(self):
+        for field in ('installed_inf', 'installed_sys'):
+            for key, value in [('sha256', 'f'*64), ('bytes', 0), ('bytes', True), ('path', r'C:\elsewhere')]:
+                changed = copy.deepcopy(self.inv)
+                changed['signed_vioserial'][0][field][key] = value
+                with self.subTest(field=field, key=key), self.assertRaisesRegex(ValueError, 'immutable source'):
+                    nt5.validate_runtime(changed, self.plan)
+        changed = copy.deepcopy(self.inv)
+        changed['signed_vioserial'][0]['inf_name'] = r'..\vioser.inf'
+        with self.assertRaisesRegex(ValueError, 'INF identity'):
+            nt5.validate_runtime(changed, self.plan)
 
     def test_r2_zero_marker_requires_type_native_metric_and_bound_reboot(self):
         nt5.validate_r2_receipt(r2_receipt(), self.inv, self.plan, nt5.digest(r2_bytes()))
@@ -190,7 +239,7 @@ class AuditTests(unittest.TestCase):
                 old = self.inv[section][key]; self.inv[section][key] = value
                 with self.assertRaises(ValueError): self.audit()
                 self.inv[section][key] = old
-        self.inv['signed_vioserial'][0]['is_signed'] = False
+        self.inv['signed_vioserial'][0]['is_signed'] = None
         with self.assertRaises(ValueError): self.audit()
 
     def test_unknown_review_hidden_and_failed_updates_block(self):
@@ -373,6 +422,7 @@ class PlanTests(unittest.TestCase):
         driver.write_bytes(b'[Version]\r\nDriverVer=07/17/2016,52.73.104.12600\r\n')
         files = [dict(destination='drivers/vioserial/vioser.inf', source='/removed/original',
                       sha256=nt5.digest(driver.read_bytes()), bytes=driver.stat().st_size)]
+        files.append(dict(destination='drivers/vioserial/vioser.sys', source='/removed/original', sha256='5'*64, bytes=200))
         files += [dict(destination='patches/'+name+'.exe', source='/removed/original', sha256=HASH, bytes=10)
                   for name in ('legacy', 'KB4500331')]
         files.append(dict(destination='tools/7za.exe', source='/removed/original', sha256='e'*64, bytes=20))
@@ -386,7 +436,7 @@ class PlanTests(unittest.TestCase):
                              public_update_exceptions=['KB4500331'], patches=[
                                  dict(id='LegacyUpdate-1.14.1', kind='legacy-update', path='patches/legacy.exe', reboot_after=True),
                                  dict(id='KB4500331', kind='update-exe', path='patches/KB4500331.exe', reboot_after=True)])
-        ini = '[build]\nschema_version=1\nprofile_id=server2003r2\narchitecture=amd64\nedition=Enterprise\nchannel=retail\npatch_ceiling=2015-07-15\npatch_count=2\npublic_update_exceptions=KB4500331\nwu_max_passes=20\nwu_pass_timeout_seconds=7200\nfile_count=10\n'
+        ini = '[build]\nschema_version=1\nprofile_id=server2003r2\narchitecture=amd64\nedition=Enterprise\nchannel=retail\npatch_ceiling=2015-07-15\npatch_count=2\npublic_update_exceptions=KB4500331\nwu_max_passes=20\nwu_pass_timeout_seconds=7200\nfile_count=11\n'
         ini += 'hash_tool_path=tools\\7za.exe\nhash_tool_sha256=' + 'e'*64 + '\nhash_tool_bytes=20\n'
         ini += 'r2_probe_path=tools\\r2probe.exe\nr2_probe_sha256=' + '1'*64 + '\nr2_probe_bytes=30\nr2_build_number=3959\nr2_installer_sha256=' + '2'*64 + '\n'
         ini += 'driver_helper_path=tools\\driverinstall.exe\ndriver_helper_sha256=' + '3'*64 + '\ndriver_helper_bytes=50\n'
@@ -408,6 +458,13 @@ class PlanTests(unittest.TestCase):
         result = self.load()
         self.assertEqual(result['driver_version'], '52.73.104.12600')
         self.assertEqual(result['required_kbs'], ['KB4500331'])
+        self.assertEqual(result['driver_files']['vioser.sys'], {'sha256': '5'*64, 'bytes': 200})
+
+    def test_installed_sys_pin_must_belong_to_the_original_input_manifest(self):
+        self.manifest['files'] = [row for row in self.manifest['files']
+                                  if row['destination'] != 'drivers/vioserial/vioser.sys']
+        with self.assertRaisesRegex(ValueError, 'immutable installed-driver'):
+            self.load()
 
     def test_plan_drift_and_arbitrary_commands_are_rejected(self):
         for mutation in [lambda: self.manifest['patches'][0].update(arguments='/unsafe'),

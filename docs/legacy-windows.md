@@ -104,9 +104,17 @@ and installs only the declared hardware ID through
 [UpdateDriverForPlugAndPlayDevices](https://learn.microsoft.com/en-us/windows/win32/api/newdev/nf-newdev-updatedriverforplugandplaydevicesw)
 with NONINTERACTIVE. Windows retains its signature policy; any required UI or
 failed verification stops the build. A normal reboot must precede measurement
-of the signed driver version and healthy device state, followed by R2 and QGA
-installation and their existing reboot. The source audit and clone bind the
-original driver receipt, exact certificate roles, helper hash and boot order.
+of the installed driver version and healthy device state, followed by R2 and
+QGA installation and their existing reboot. Every source and clone audit runs
+the pinned helper again in read-only verification mode: it checks the existing
+certificate stores, the source catalog members and the installed SYS signature.
+The measured installed OEM INF and SYS must exactly match the pinned source
+SHA-256 hashes and sizes. The raw WMI `IsSigned` boolean is retained separately:
+the original NT5 provider reported false for this native Authenticode-trusted
+driver, so that flag alone is not the trust decision. Verification must complete
+on the audited boot; the original installation receipt cannot substitute for it.
+The audit and clone also bind the original driver receipt, exact certificate
+roles, helper hash and separate reboot order.
 Pre-logon setup suppresses only CD1's interactive CD2 launcher; the explicit R2
 installer and completion checks remain mandatory. Bootstrap stdout and stderr
 are retained under `C:\Moxpack\private` for failures before QGA is available.

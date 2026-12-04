@@ -11,6 +11,9 @@ the inventory and Windows Update evidence,
 and `nt5/manifest.json` with its retained rendered overlay. Keep these files
 unchanged: restored copies use the original evidence and record their new
 Proxmox location separately.
+Each fresh NT5 clone independently rechecks the installed driver's native
+catalog trust, exact INF/SYS bytes and device health on its own boot. Preserve
+the raw WMI signature observation and fresh verification in its clone audit.
 
 ## Shared VM storage
 

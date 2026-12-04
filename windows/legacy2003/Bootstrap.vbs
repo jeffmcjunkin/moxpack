@@ -253,8 +253,73 @@ Function DriverEvidenceJson()
     DriverEvidenceJson = "{""helper_sha256"":" & Json(config("build.driver_helper_sha256")) & ",""trust_sha256"":" & Json(config("build.driver_trust_sha256")) & ",""setup_receipt_sha256"":" & Json(state("state.driver_setup_receipt_sha256")) & ",""setup_boot_time"":" & Json(state("state.driver_setup_boot")) & ",""setup_exit_code"":0,""setup_manifest_sha256"":" & Json(state("state.driver_setup_manifest_sha256")) & "}"
 End Function
 
+Function PayloadFilePin(relative)
+    Dim index, section, found
+    found = ""
+    For index = 0 To CLng(config("build.file_count"))-1
+        section = "file" & CStr(index)
+        If StrComp(config(section & ".path"),relative,vbTextCompare) = 0 Then
+            If found <> "" Then Fail "Driver payload has duplicate file pins"
+            found = section
+        End If
+    Next
+    If found = "" Then Fail "Driver payload file lacks an immutable pin"
+    PayloadFilePin = found
+End Function
+
+Sub VerifyDriverPayload(relative)
+    Dim section, path
+    section = PayloadFilePin(relative) : path = root & "\" & relative
+    If Not fso.FileExists(path) Then Fail "Pinned driver payload file is absent"
+    If CDbl(fso.GetFile(path).Size) <> CDbl(config(section & ".bytes")) Then Fail "Pinned driver payload byte count differs"
+    If Hash(path) <> config(section & ".sha256") Then Fail "Pinned driver payload SHA-256 differs"
+End Sub
+
+Function DriverFileJson(path,relative)
+    Dim section, actualHash, actualBytes
+    VerifyDriverPayload relative
+    section = PayloadFilePin(relative)
+    If Not fso.FileExists(path) Then Fail "Installed serial driver file is absent"
+    actualBytes = CDbl(fso.GetFile(path).Size)
+    actualHash = Hash(path)
+    If actualBytes <> CDbl(config(section & ".bytes")) Or actualHash <> config(section & ".sha256") Then Fail "Installed serial driver bytes differ from the pinned source"
+    DriverFileJson = "{""path"":" & Json(path) & ",""sha256"":" & Json(actualHash) & ",""bytes"":" & CStr(actualBytes) & "}"
+End Function
+
+Function DriverVerificationJson()
+    Dim relative, process, started, output, errors
+    If Value(config,"build.driver_helper_path","") <> "tools\driverinstall.exe" Then Fail "Unexpected driver verification helper path"
+    If Hash(root & "\tools\driverinstall.exe") <> config("build.driver_helper_sha256") Then Fail "Driver verification helper SHA-256 differs"
+    For Each relative In Array("drivers\vioserial\vioser.inf","drivers\vioserial\vioser.cat","drivers\vioserial\vioser.sys","drivers\vioserial\WdfCoInstaller01009.dll")
+        VerifyDriverPayload relative
+    Next
+    Set process = shell.Exec(Quote(root & "\tools\driverinstall.exe") & " --verify")
+    started = Now
+    Do While process.Status = 0
+        If DateDiff("s",started,Now) >= 120 Then
+            process.Terminate
+            Fail "Read-only driver verification exceeded its bounded deadline"
+        End If
+        WScript.Sleep 100
+    Loop
+    output = process.StdOut.ReadAll : errors = process.StdErr.ReadAll
+    If process.ExitCode <> 0 Or Len(errors) <> 0 Or Len(output) > 16384 Then
+        WriteText root & "\driver-verification-failure.json", "{""schema_version"":1,""action"":""driver-verify"",""passed"":false,""exit_code"":" & process.ExitCode & ",""helper_stdout"":" & Json(Left(output,16384)) & ",""helper_stderr"":" & Json(Left(errors,4096)) & "}"
+        Fail "Native installed-driver verification failed"
+    End If
+    If Right(output,2) = vbCrLf Then output = Left(output,Len(output)-2)
+    If Right(output,1) = vbLf Then output = Left(output,Len(output)-1)
+    output = Trim(output)
+    If Left(output,1) <> "{" Or Right(output,1) <> "}" Then Fail "Native driver verification receipt is malformed"
+    DriverVerificationJson = "{""schema_version"":1,""profile_id"":""server2003r2"",""action"":""driver-verify"",""passed"":true,""exit_code"":0,""boot_time"":" & Json(BootTime()) & ",""manifest_sha256"":" & Json(Hash(root & "\bootstrap.ini")) & ",""helper_sha256"":" & Json(config("build.driver_helper_sha256")) & ",""trust_sha256"":" & Json(config("build.driver_trust_sha256")) & ",""helper"":" & output & "}"
+End Function
+
 Function SignedSerialDriversJson()
-    Dim devices, device, driver, prefix, identifier, healthy, count, text, separator
+    SignedSerialDriversJson = SerialDriversJson("C:\WINDOWS")
+End Function
+
+Function SerialDriversJson(windowsDirectory)
+    Dim devices, device, driver, prefix, identifier, count, text, separator, inf, sys
     Set devices = CreateObject("Scripting.Dictionary")
     devices.CompareMode = vbTextCompare
     prefix = config("build.driver_hardware_id") & "\"
@@ -273,17 +338,22 @@ Function SignedSerialDriversJson()
                 If Not devices.Exists(identifier) Then Fail "Serial device health evidence is absent"
                 If IsNull(devices(identifier)) Or IsEmpty(devices(identifier)) Then Fail "Serial device health is unknown"
                 If devices(identifier) <> 0 Then Fail "Serial device has a Configuration Manager error"
-                If IsNull(driver.IsSigned) Then Fail "Serial driver signature evidence is absent"
-                If driver.IsSigned <> True Then Fail "Serial driver is not signed"
+                ' NT5 reported False for this Authenticode-trusted installed driver.
+                ' Retain that WMI observation; independent native trust is mandatory.
+                If VarType(driver.IsSigned) <> vbBoolean Then Fail "Serial driver WMI signature observation is absent"
                 If IsNull(driver.DriverVersion) Then Fail "Serial driver version is absent"
                 If driver.DriverVersion <> config("build.driver_version") Then Fail "Serial driver version differs"
+                If VarType(driver.InfName) <> vbString Then Fail "Installed serial INF identity is absent"
+                If Not WuMatches("^oem[0-9]+\.inf$",LCase(driver.InfName)) Then Fail "Unexpected installed serial INF identity"
+                inf = DriverFileJson(windowsDirectory & "\INF\" & LCase(driver.InfName),"drivers\vioserial\vioser.inf")
+                sys = DriverFileJson(windowsDirectory & "\System32\drivers\vioser.sys","drivers\vioserial\vioser.sys")
                 count = count+1
-                text = text & separator & "{""device_name"":" & Json(driver.DeviceName) & ",""device_id"":" & Json(identifier) & ",""driver_version"":" & Json(driver.DriverVersion) & ",""inf_name"":" & Json(driver.InfName) & ",""is_signed"":true,""config_manager_error_code"":0}" : separator = ","
+                text = text & separator & "{""device_name"":" & Json(driver.DeviceName) & ",""device_id"":" & Json(identifier) & ",""driver_version"":" & Json(driver.DriverVersion) & ",""inf_name"":" & Json(LCase(driver.InfName)) & ",""is_signed"":" & WuBool(driver.IsSigned) & ",""config_manager_error_code"":0,""installed_inf"":" & inf & ",""installed_sys"":" & sys & "}" : separator = ","
             End If
         End If
     Next
-    If count = 0 Or count <> devices.Count Then Fail "Every pinned serial device must have a signed healthy driver"
-    SignedSerialDriversJson = text & "]"
+    If count = 0 Or count <> devices.Count Then Fail "Every pinned serial device must have an identified healthy driver"
+    SerialDriversJson = text & "]"
 End Function
 
 Function R2EvidenceJson()
@@ -388,6 +458,7 @@ Sub ContinueBootstrap()
     Dim code, evidence
     VerifyPayload
     evidence = DriverEvidenceJson()
+    evidence = DriverVerificationJson()
     evidence = SignedSerialDriversJson()
     SaveState "r2-installing"
     ' Original R2Setup.chm requires cmd /c to wait for setup and documents /sr
@@ -415,6 +486,7 @@ Sub ResumeBoot()
     If stage = "driver-reboot" Then ContinueBootstrap : Exit Sub
     If stage = "bootstrap-reboot" Then
         r2 = DriverEvidenceJson()
+        r2 = DriverVerificationJson()
         r2 = SignedSerialDriversJson()
         r2 = R2EvidenceJson()
         ready = False
@@ -540,8 +612,9 @@ Sub Readiness()
 End Sub
 
 Sub Inventory()
-    Dim os, row, fixes, separator, text, service, signedDrivers, activation, count, qga, info, kernel, regional, pending, wu, r2, driverSetup
+    Dim os, row, fixes, separator, text, service, signedDrivers, activation, count, qga, info, kernel, regional, pending, wu, r2, driverSetup, driverVerification
     driverSetup = DriverEvidenceJson()
+    driverVerification = DriverVerificationJson()
     r2 = R2EvidenceJson()
     fixes = "[" : separator = ""
     For Each row In wmi.ExecQuery("SELECT HotFixID FROM Win32_QuickFixEngineering")
@@ -570,7 +643,7 @@ Sub Inventory()
     kernel = "{""file_version"":" & Json(fso.GetFileVersion(kernel)) & ",""sha256"":" & Json(Hash(kernel)) & "}"
     wu = "{""pass"":" & CLng(Value(state,"state.wu_pass","0")) & ",""complete"":" & WuBool(Value(state,"state.wu_complete","0")="1") & ",""clean_scan_boot"":" & Json(Value(state,"state.wu_clean_scan_boot","")) & ",""receipt_sha256"":" & Json(Value(state,"state.wu_receipt_sha256","")) & "}"
     For Each os In wmi.ExecQuery("SELECT Caption,Version,ServicePackMajorVersion,ProductType,LastBootUpTime FROM Win32_OperatingSystem")
-        text = "{""schema_version"":1,""profile_id"":""server2003r2"",""acceptance"":false,""stage"":" & Json(Value(state,"state.stage","")) & ",""architecture"":" & Json(shell.ExpandEnvironmentStrings("%PROCESSOR_ARCHITECTURE%")) & ",""caption"":" & Json(os.Caption) & ",""version"":" & Json(os.Version) & ",""service_pack"":" & os.ServicePackMajorVersion & ",""product_type"":" & os.ProductType & ",""boot_time"":" & Json(os.LastBootUpTime) & ",""machine_sid"":" & Json(MachineSid()) & ",""manifest_sha256"":" & Json(Hash(root & "\bootstrap.ini")) & ",""patch_index"":" & CLng(Value(state,"state.patch_index","0")) & ",""patch_count"":" & CLng(config("build.patch_count")) & ",""hotfix_ids"":" & fixes & ",""r2"":" & r2 & ",""driver_setup"":" & driverSetup & ",""kernel"":" & kernel & ",""activation"":" & activation & ",""regional"":" & regional & ",""pending_reboot"":" & pending & ",""qga"":" & qga & ",""signed_vioserial"":" & signedDrivers & ",""windows_update"":" & wu & ",""cleanup"":" & CleanupJson() & "}"
+        text = "{""schema_version"":1,""profile_id"":""server2003r2"",""acceptance"":false,""stage"":" & Json(Value(state,"state.stage","")) & ",""architecture"":" & Json(shell.ExpandEnvironmentStrings("%PROCESSOR_ARCHITECTURE%")) & ",""caption"":" & Json(os.Caption) & ",""version"":" & Json(os.Version) & ",""service_pack"":" & os.ServicePackMajorVersion & ",""product_type"":" & os.ProductType & ",""boot_time"":" & Json(os.LastBootUpTime) & ",""machine_sid"":" & Json(MachineSid()) & ",""manifest_sha256"":" & Json(Hash(root & "\bootstrap.ini")) & ",""patch_index"":" & CLng(Value(state,"state.patch_index","0")) & ",""patch_count"":" & CLng(config("build.patch_count")) & ",""hotfix_ids"":" & fixes & ",""r2"":" & r2 & ",""driver_setup"":" & driverSetup & ",""driver_verification"":" & driverVerification & ",""kernel"":" & kernel & ",""activation"":" & activation & ",""regional"":" & regional & ",""pending_reboot"":" & pending & ",""qga"":" & qga & ",""signed_vioserial"":" & signedDrivers & ",""windows_update"":" & wu & ",""cleanup"":" & CleanupJson() & "}"
         WriteText root & "\inventory.json", text
         WScript.StdOut.WriteLine text
         Exit Sub

@@ -55,24 +55,31 @@ End Class
 Dim waitJob
 If WScript.Arguments.Count = 2 Then
     If Left(WScript.Arguments(1),14) = "driver-health-" Then
-        Dim fakeDriver, fakeEntity, driverMode
+        Dim fakeDriver, fakeEntity, driverMode, driverConfig, driverKey
         Set fakeDriver = New FakeSerialDriver
         Set fakeEntity = New FakeSerialEntity
         config("build.driver_hardware_id") = "PCI\VEN_1AF4&DEV_1003&SUBSYS_00031AF4&REV_00"
         config("build.driver_version") = "52.73.104.12600"
+        Set driverConfig = ReadIni(root & "\driver-health\fixture.ini")
+        For Each driverKey In driverConfig.Keys : config(driverKey) = driverConfig(driverKey) : Next
         fakeDriver.DeviceID = config("build.driver_hardware_id") & "\3&123&0&50"
         fakeDriver.DeviceName = "VirtIO Serial Driver"
         fakeDriver.DriverVersion = config("build.driver_version")
-        fakeDriver.InfName = "oem0.inf" : fakeDriver.IsSigned = True
+        fakeDriver.InfName = "oem0.inf" : fakeDriver.IsSigned = False
         fakeEntity.DeviceID = fakeDriver.DeviceID : fakeEntity.ConfigManagerErrorCode = 0
         driverMode = WScript.Arguments(1)
         If driverMode = "driver-health-error" Then fakeEntity.ConfigManagerErrorCode = 28
         If driverMode = "driver-health-version" Then fakeDriver.DriverVersion = "1.0.0.0"
-        If driverMode = "driver-health-unsigned" Then fakeDriver.IsSigned = False
+        If driverMode = "driver-health-wmi-true" Then fakeDriver.IsSigned = True
+        If driverMode = "driver-health-wmi-unknown" Then fakeDriver.IsSigned = Null
+        If driverMode = "driver-health-inf-path" Then fakeDriver.InfName = "..\vioser.inf"
+        If driverMode = "driver-health-inf-bytes" Then WriteText root & "\driver-health\INF\oem0.inf","changed"
+        If driverMode = "driver-health-sys-bytes" Then WriteText root & "\driver-health\System32\drivers\vioser.sys","changed"
+        If driverMode = "driver-health-source-bytes" Then WriteText root & "\drivers\vioserial\vioser.sys","changed"
         If driverMode = "driver-health-missing" Then fakeEntity.DeviceID = "PCI\OTHER"
         Set wmi = New FakeSerialWmi
         Set wmi.driver = fakeDriver : Set wmi.entity = fakeEntity
-        WScript.StdOut.WriteLine SignedSerialDriversJson()
+        WScript.StdOut.WriteLine SerialDriversJson(root & "\driver-health")
         WScript.Quit 0
     End If
     If WScript.Arguments(1) = "verify-fixture" Then

@@ -3,8 +3,10 @@ import base64
 from pathlib import Path
 import hashlib
 import json
+import os
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -27,6 +29,163 @@ def write_certificates(directory):
         path.write_bytes(data)
         result[name] = path
     return result
+
+
+# Execute the production C control flow with a narrow fake Windows boundary.
+# Only dllimport decoration is removed; the OS guard and all verification logic
+# remain intact. Mutating API calls abort the test process immediately.
+VERIFY_HARNESS = r'''
+#include <stdio.h>
+#include <stdlib.h>
+static DWORD mock_error;
+static const char *scenario;
+static DWORD installed_checks;
+static CERT_CONTEXT mock_contexts[3];
+void ExitProcess(DWORD code) {
+    if (!code && installed_checks != 1) exit(97);
+    exit((int)code);
+}
+DWORD GetLastError(void) { return mock_error; }
+HANDLE GetStdHandle(DWORD value) { (void)value; return (HANDLE)1; }
+BOOL WriteFile(HANDLE handle, const void *data, DWORD bytes, DWORD *written, void *overlap) {
+    (void)handle; (void)overlap; *written = (DWORD)fwrite(data, 1, bytes, stdout); return *written == bytes;
+}
+WCHAR *GetCommandLineW(void) { return (WCHAR *)L"driverinstall.exe --verify"; }
+BOOL GetVersionExW(OS_INFO *os) {
+    os->platform=2; os->major=5; os->minor=2; os->sp_major=2; os->product_type=3; return 1;
+}
+HANDLE CreateFileW(const WCHAR *path, DWORD access, DWORD share, void *security,
+                   DWORD disposition, DWORD flags, HANDLE template_file) {
+    DWORD i; (void)security; (void)flags; (void)template_file;
+    if (access != 0x80000000 || share != 1 || disposition != 3) exit(96);
+    for (i=0;i<3;i++) if (same_wide(path,members[i],0)) return (HANDLE)(ULONG_PTR)(i+1);
+    if (same_wide(path,installed_sys_path,0)) return (HANDLE)4;
+    exit(95);
+}
+BOOL CloseHandle(HANDLE handle) { (void)handle; return 1; }
+const CERT_CONTEXT *CertCreateCertificateContext(DWORD encoding, const BYTE *data, DWORD bytes) {
+    DWORD i; if (encoding != 1) exit(94);
+    for (i=0;i<3;i++) if (data == certificates[i].data && bytes == certificates[i].bytes) {
+        mock_contexts[i].encoded=data; mock_contexts[i].bytes=bytes; return &mock_contexts[i];
+    }
+    exit(93);
+}
+BOOL CertFreeCertificateContext(const CERT_CONTEXT *context) { (void)context; return 1; }
+BOOL CertGetCertificateContextProperty(const CERT_CONTEXT *context, DWORD property, void *data, DWORD *bytes) {
+    DWORD i,j; if (property != 3 || *bytes != 20) exit(92);
+    for (i=0;i<3;i++) if (context == &mock_contexts[i]) {
+        for(j=0;j<20;j++) ((BYTE*)data)[j]=certificates[i].sha1[j]; return 1;
+    }
+    exit(91);
+}
+HANDLE CertOpenStore(const char *provider, DWORD encoding, ULONG_PTR crypt, DWORD flags, const void *name) {
+    (void)encoding; (void)crypt;
+    if ((ULONG_PTR)provider != 10 || flags != (0x20000|0x4000|0x8000)) exit(90);
+    if (same_wide(name,L"ROOT",0)) return (HANDLE)1;
+    if (same_wide(name,L"TrustedPublisher",0)) return (HANDLE)2;
+    exit(89);
+}
+BOOL CertCloseStore(HANDLE store,DWORD flags) { (void)store; (void)flags; return 1; }
+BOOL CertAddCertificateContextToStore(HANDLE s,const CERT_CONTEXT *c,DWORD d,const CERT_CONTEXT **o) {
+    (void)s;(void)c;(void)d;(void)o; exit(88);
+}
+const CERT_CONTEXT *CertFindCertificateInStore(HANDLE store,DWORD encoding,DWORD flags,DWORD type,
+                                               const void *parameter,const CERT_CONTEXT *previous) {
+    DWORD i; const HASH_BLOB *hash=parameter;
+    if (encoding!=1 || flags || type!=0x10000 || previous || hash->bytes!=20) exit(87);
+    for(i=0;i<3;i++) if (same_bytes(hash->data,certificates[i].sha1,20)) {
+        if (store != (HANDLE)(ULONG_PTR)(i==2?2:1)) exit(86);
+        if (scenario[0]=='m' && i==2) { mock_error=0x80092004; return 0; }
+        return &mock_contexts[i];
+    }
+    exit(85);
+}
+BOOL SetupVerifyInfFileW(const WCHAR *path,void *platform,INF_SIGNER *info) {
+    DWORD i; if (!same_wide(path,inf_path,0) || platform || info->size!=sizeof(*info)) exit(84);
+    for(i=0;(info->catalog[i]=catalog_path[i]);i++) {}
+    for(i=0;(info->signer[i]=L"Red Hat, Inc."[i]);i++) {}
+    mock_error=scenario[0]=='i'?0xe0000242:0xe0000241; return 0;
+}
+BOOL UpdateDriverForPlugAndPlayDevicesW(HANDLE w,const WCHAR *id,const WCHAR *path,DWORD flags,BOOL *reboot) {
+    (void)w;(void)id;(void)path;(void)flags;(void)reboot; exit(83);
+}
+BOOL CryptCATAdminCalcHashFromFileHandle(HANDLE file,DWORD *bytes,BYTE *hash,DWORD flags) {
+    DWORD i; (void)file; if (*bytes!=20 || flags) exit(82);
+    for(i=0;i<20;i++) hash[i]=(BYTE)i; return 1;
+}
+LONG WinVerifyTrust(HANDLE window,const GUID *action_id,TRUST_DATA *trust) {
+    if (window!=INVALID_HANDLE || action_id!=&generic_verify || trust->flags || trust->ui!=2 ||
+        trust->choice!=2 || trust->revocation || trust->size!=80 || trust->catalog->size!=64 ||
+        !same_wide(trust->catalog->catalog,catalog_path,0)) exit(81);
+    if (trust->state_action==2) return 0;
+    if (trust->state_action!=1) exit(80);
+    if (same_wide(trust->catalog->member,installed_sys_path,0)) {
+        installed_checks++;
+        if (scenario[0]=='b') return (LONG)0x800b0109;
+    } else if (scenario[0]=='s') return (LONG)0x800b0109;
+    return 0;
+}
+int main(void) { scenario=getenv("DRIVER_VERIFY_CASE"); if(!scenario) return 79; driver_entry(); return 78; }
+'''
+
+
+@unittest.skipUnless(shutil.which('clang') and os.name != 'nt', 'Host C boundary harness requires Clang')
+class ReadOnlyDriverTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.root = Path(cls.temp.name)
+        cls.addClassCleanup(cls.temp.cleanup)
+        headers = subprocess.run([shutil.which('clang'), '-E', '-x', 'c', '-'],
+                                 input='#include <stdio.h>\n', capture_output=True, text=True, timeout=10)
+        if headers.returncode and "'stdio.h' file not found" in headers.stderr:
+            raise unittest.SkipTest('Host C headers are unavailable; PE tests still run')
+        if headers.returncode:
+            raise RuntimeError(headers.stderr)
+        pins = write_certificates(cls.root / 'certificates')
+        header, _ = driver.certificate_header(pins)
+        (cls.root / 'DriverCertificates.h').write_text(header)
+        source = (driver.SOURCE / 'DriverInstall.c').read_text()
+        source = source.replace('#define API __declspec(dllimport)', '#define API')
+        (cls.root / 'verify.c').write_text(source + VERIFY_HARNESS)
+        cls.binary = cls.root / 'verify'
+        subprocess.run([shutil.which('clang'), '-std=c99', '-fshort-wchar', '-Werror',
+                        str(cls.root / 'verify.c'), '-o', str(cls.binary)], check=True,
+                       capture_output=True, text=True, timeout=30)
+
+    def run_case(self, case):
+        result = subprocess.run([str(self.binary)], env=dict(os.environ, DRIVER_VERIFY_CASE=case),
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.stderr, '')
+        self.assertLess(len(result.stdout), 4096)
+        self.assertIn(result.returncode, (0, 1), 'Unexpected or mutating native API call')
+        return result.returncode, json.loads(result.stdout)
+
+    def test_read_only_native_verification_checks_installed_sys_and_all_stores(self):
+        status, receipt = self.run_case('valid')
+        self.assertEqual(status, 0)
+        self.assertEqual(receipt['action'], 'driver-verify')
+        self.assertEqual(receipt['stage'], 'complete')
+        self.assertEqual(receipt['install_flags'], 0)
+        for field in ('passed', 'read_only', 'source_catalog_trusted', 'installed_sys_trusted', 'authenticode_trusted'):
+            self.assertIs(receipt[field], True)
+        self.assertIs(receipt['store_writes'], False)
+        self.assertIs(receipt['reboot_required'], False)
+        self.assertEqual(receipt['signature_result'], 0xe0000241)
+        self.assertEqual(receipt['installed_sys_path'], r'C:\WINDOWS\System32\drivers\vioser.sys')
+
+    def test_missing_trust_or_untrusted_source_installed_sys_and_inf_fail_closed(self):
+        for case, stage, error in [('missing-publisher', 'certificate-store', 0x80092004),
+                                   ('source-untrusted', 'catalog-signature', 0x800b0109),
+                                   ('bad-installed-sys', 'installed-sys-signature', 0x800b0109),
+                                   ('inf-untrusted', 'inf-signature', 0xe0000242)]:
+            with self.subTest(case=case):
+                status, receipt = self.run_case(case)
+                self.assertEqual(status, 1)
+                self.assertIs(receipt['passed'], False)
+                self.assertEqual(receipt['stage'], stage)
+                self.assertEqual(receipt['win32_error'], error)
+                self.assertIs(receipt['store_writes'], False)
 
 
 class CertificateContractTests(unittest.TestCase):

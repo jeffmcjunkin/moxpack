@@ -53,6 +53,7 @@ ASSERT_SIZE(trust_abi, TRUST_DATA, 80);
 #include "DriverCertificates.h"
 static const WCHAR inf_path[] = L"C:\\Moxpack\\drivers\\vioserial\\vioser.inf";
 static const WCHAR catalog_path[] = L"C:\\Moxpack\\drivers\\vioserial\\vioser.cat";
+static const WCHAR installed_sys_path[] = L"C:\\WINDOWS\\System32\\drivers\\vioser.sys";
 static const WCHAR hardware_id[] = L"PCI\\VEN_1AF4&DEV_1003&SUBSYS_00031AF4&REV_00";
 static const WCHAR *const members[3] = {inf_path,
     L"C:\\Moxpack\\drivers\\vioserial\\vioser.sys",
@@ -61,6 +62,7 @@ static const GUID generic_verify = {0x00aac56b,0xcd44,0x11d0,{0x8c,0xc2,0,0xc0,0
 static char output[4096];
 static DWORD used, signature_result;
 static BOOL authenticode_trusted, reboot_required;
+static BOOL read_only, source_catalog_trusted, installed_sys_trusted;
 static const char *stage = "arguments", *action = "driver-install";
 static void zero(void *p, DWORD n) { volatile BYTE *b = (volatile BYTE *)p; while (n--) *b++ = 0; }
 static BOOL same_bytes(const BYTE *a, const BYTE *b, DWORD n) {
@@ -92,11 +94,18 @@ static void finish(BOOL passed, DWORD error) {
     append("{\"schema_version\":1,\"action\":\""); append(action);
     append("\",\"passed\":"); append(passed ? "true" : "false");
     append(",\"stage\":\""); append(stage); append("\",\"win32_error\":"); number(error);
-    append(",\"install_flags\":4,\"hardware_id\":\"PCI\\\\VEN_1AF4&DEV_1003&SUBSYS_00031AF4&REV_00\"");
+    append(",\"install_flags\":"); number(read_only ? 0 : 4);
+    append(",\"hardware_id\":\"PCI\\\\VEN_1AF4&DEV_1003&SUBSYS_00031AF4&REV_00\"");
     append(",\"inf_path\":\"C:\\\\Moxpack\\\\drivers\\\\vioserial\\\\vioser.inf\"");
     append(",\"signature_result\":"); number(signature_result);
     append(",\"authenticode_trusted\":"); append(authenticode_trusted ? "true" : "false");
     append(",\"reboot_required\":"); append(reboot_required ? "true" : "false");
+    if (read_only) {
+        append(",\"read_only\":true,\"store_writes\":false");
+        append(",\"source_catalog_trusted\":"); append(source_catalog_trusted ? "true" : "false");
+        append(",\"installed_sys_path\":\"C:\\\\WINDOWS\\\\System32\\\\drivers\\\\vioser.sys\"");
+        append(",\"installed_sys_trusted\":"); append(installed_sys_trusted ? "true" : "false");
+    }
     append(",\"certificates\":"); append(certificate_json); append("}\r\n");
     if (!WriteFile(GetStdHandle((DWORD)-11), output, used, &written, (void *)0) || written != used) ExitProcess(1);
     ExitProcess(passed ? 0 : 1);
@@ -120,17 +129,9 @@ static DWORD check_certificates(void) {
     }
     return 0;
 }
-static DWORD install_certificate(const PINNED_CERT *pin) {
-    DWORD error = 0; HANDLE store; const CERT_CONTEXT *context, *stored; HASH_BLOB hash;
-    context = CertCreateCertificateContext(1, pin->data, pin->bytes);
-    if (!context) return last_error();
-    store = CertOpenStore((const char *)(ULONG_PTR)10, 0, 0, 0x20000, pin->store);
-    if (!store) { error = last_error(); CertFreeCertificateContext(context); return error; }
-    if (!CertAddCertificateContextToStore(store, context, 2, (const CERT_CONTEXT **)0)) error = last_error();
-    if (!CertFreeCertificateContext(context) && !error) error = last_error();
-    if (!CertCloseStore(store, 0) && !error) error = last_error();
-    if (error) return error;
-    /* Reopen the machine store read-only and verify its actual encoded certificate. */
+static DWORD verify_certificate(const PINNED_CERT *pin) {
+    DWORD error = 0; HANDLE store; const CERT_CONTEXT *stored; HASH_BLOB hash;
+    /* OPEN_EXISTING + READONLY: verification cannot create or change a store. */
     store = CertOpenStore((const char *)(ULONG_PTR)10, 0, 0, 0x20000 | 0x4000 | 0x8000, pin->store);
     if (!store) return last_error();
     hash.bytes = 20; hash.data = pin->sha1;
@@ -142,6 +143,18 @@ static DWORD install_certificate(const PINNED_CERT *pin) {
     }
     if (!CertCloseStore(store, 0) && !error) error = last_error();
     return error;
+}
+static DWORD install_certificate(const PINNED_CERT *pin) {
+    DWORD error = 0; HANDLE store; const CERT_CONTEXT *context;
+    context = CertCreateCertificateContext(1, pin->data, pin->bytes);
+    if (!context) return last_error();
+    store = CertOpenStore((const char *)(ULONG_PTR)10, 0, 0, 0x20000, pin->store);
+    if (!store) { error = last_error(); CertFreeCertificateContext(context); return error; }
+    if (!CertAddCertificateContextToStore(store, context, 2, (const CERT_CONTEXT **)0)) error = last_error();
+    if (!CertFreeCertificateContext(context) && !error) error = last_error();
+    if (!CertCloseStore(store, 0) && !error) error = last_error();
+    if (error) return error;
+    return verify_certificate(pin);
 }
 static DWORD verify_member(const WCHAR *path) {
     HANDLE file; BYTE hash[20]; DWORD bytes = sizeof(hash), i, error = 0;
@@ -180,9 +193,9 @@ static DWORD verify_inf(void) {
     authenticode_trusted = 1;
     return 0;
 }
-static BOOL self_test_argument(const WCHAR *line, BOOL *valid) {
+/* Fixed verbs only; no configurable paths, certificate stores or policy flags. */
+static DWORD command_mode(const WCHAR *line) {
     DWORD n = 0;
-    *valid = 0;
     if (*line == '"') {
         line++;
         while (*line && *line != '"' && n++ < 32768) line++;
@@ -193,8 +206,9 @@ static BOOL self_test_argument(const WCHAR *line, BOOL *valid) {
     }
     if (n >= 32768) return 0;
     while (*line == ' ' || *line == '\t') line++;
-    if (!*line) { *valid = 1; return 0; }
-    if (same_wide(line, L"--self-test", 0)) { *valid = 1; return 1; }
+    if (!*line) return 1;
+    if (same_wide(line, L"--self-test", 0)) return 2;
+    if (same_wide(line, L"--verify", 0)) return 3;
     return 0;
 }
 static void self_test(void) {
@@ -213,20 +227,30 @@ static void self_test(void) {
     stage = "self-test-complete"; finish(1, 0);
 }
 void driver_entry(void) {
-    BOOL valid = 0, test; OS_INFO os; DWORD error, i;
-    test = self_test_argument(GetCommandLineW(), &valid);
-    if (!valid) finish(0, 87);
-    if (test) self_test();
+    OS_INFO os; DWORD error, i, mode = command_mode(GetCommandLineW());
+    if (!mode) finish(0, 87);
+    if (mode == 2) self_test();
+    if (mode == 3) { action = "driver-verify"; read_only = 1; }
     stage = "os-guard"; zero(&os, sizeof(os)); os.size = sizeof(os);
     if (!GetVersionExW(&os)) finish(0, last_error());
     if (os.platform != 2 || os.major != 5 || os.minor != 2 || os.sp_major != 2 ||
             (os.product_type != 2 && os.product_type != 3)) finish(0, 1150);
     stage = "certificate-parse"; error = check_certificates(); if (error) finish(0, error);
     stage = "certificate-store";
-    for (i = 0; i < 3; i++) { error = install_certificate(&certificates[i]); if (error) finish(0, error); }
+    for (i = 0; i < 3; i++) {
+        error = read_only ? verify_certificate(&certificates[i]) : install_certificate(&certificates[i]);
+        if (error) finish(0, error);
+    }
     stage = "catalog-signature";
     for (i = 0; i < 3; i++) { error = verify_member(members[i]); if (error) finish(0, error); }
+    source_catalog_trusted = 1;
+    if (read_only) {
+        stage = "installed-sys-signature";
+        error = verify_member(installed_sys_path); if (error) finish(0, error);
+        installed_sys_trusted = 1;
+    }
     stage = "inf-signature"; error = verify_inf(); if (error) finish(0, error);
+    if (read_only) { stage = "complete"; finish(1, 0); }
     stage = "device-install";
     if (!UpdateDriverForPlugAndPlayDevicesW((HANDLE)0, hardware_id, inf_path, 4, &reboot_required))
         finish(0, last_error());

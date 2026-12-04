@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the fixed, signature-enforcing NT5 VirtIO serial installer without a CRT."""
+"""Build the fixed NT5 VirtIO serial installer and read-only verifier without a CRT."""
 import argparse
 import hashlib
 import json
@@ -163,7 +163,8 @@ def build_driver(output, *, certificates, source_dir=SOURCE):
             raise RuntimeError('NT5 driver helper build failed: ' + result.stderr[-4000:])
         return result.stdout.strip()
     receipt = {'schema_version': 1, 'passed': False, 'commands': commands, 'sources': {},
-               'certificates': certificate_records, 'hardware_id': HARDWARE_ID}
+               'certificates': certificate_records, 'hardware_id': HARDWARE_ID,
+               'actions': {'install': [], 'verify': ['--verify'], 'self_test': ['--self-test']}}
     try:
         receipt['toolchain'] = {'clang': {'path': compiler, 'sha256': sha256(Path(compiler).resolve()),
                                         'version': run([compiler, '--version'])},
