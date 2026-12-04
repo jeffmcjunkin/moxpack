@@ -15,6 +15,8 @@ import urllib.request
 from render_nt5 import prepare as render, read_private
 
 ROOT = Path(__file__).resolve().parents[1]
+BOOT_IMAGE = 'MOXBOOT.BIN'
+BOOT_CATALOG = 'MOXBOOT.CAT'
 
 
 def digest(path):
@@ -82,11 +84,13 @@ def run(command, log):
         raise RuntimeError('NT5 media command failed; inspect ' + str(log))
 
 
-def extract_iso(iso, directory, log):
+def extract_iso(iso, directory, log, *, primary=False):
     if directory.exists():
         raise ValueError('Media extraction directory must be new')
-    run(['xorriso', '-no_rc', '-abort_on', 'FAILURE', '-osirrox', 'on',
-         '-indev', str(iso), '-extract', '/', str(directory)], log)
+    command = ['xorriso', '-no_rc', '-abort_on', 'FAILURE', '-osirrox', 'on']
+    if primary:
+        command += ['-read_fs', 'ecma119']
+    run(command + ['-indev', str(iso), '-extract', '/', str(directory)], log)
     # ISO directories are read-only. Private working copies must be removable
     # by an unprivileged runner and must not expose generated answers.
     directory.chmod(0o700)
@@ -117,7 +121,7 @@ def tree_manifest(tree):
     return rows
 
 
-def boot_signature(path):
+def read_boot_image(path):
     """Read the BIOS El Torito entry independently of the remasterer."""
     with Path(path).open('rb') as stream:
         catalog_lba = None
@@ -147,19 +151,48 @@ def boot_signature(path):
         image = stream.read(count * 512)
         if len(image) != count * 512:
             raise ValueError('Truncated NT5 boot image')
-    return {'platform': 'BIOS', 'load_segment': struct.unpack_from('<H', catalog, 34)[0],
-            'sectors': count, 'sha256': hashlib.sha256(image).hexdigest()}
+    return ({'platform': 'BIOS', 'load_segment': struct.unpack_from('<H', catalog, 34)[0],
+             'sectors': count, 'sha256': hashlib.sha256(image).hexdigest()}, image)
+
+
+def boot_signature(path):
+    return read_boot_image(path)[0]
 
 
 def remaster(original, original_tree, overlay, destination, work):
-    """Replay the original boot entry and verify original and added files."""
-    before = boot_signature(original)
+    """Map the exact original BIOS load image and verify every output file."""
+    before, boot_bytes = read_boot_image(original)
     if destination.exists():
         raise ValueError('Refusing to overwrite an installation ISO')
+    # xorriso emits load segment zero and has no option to set another segment.
+    # The pinned NT5 CD1 uses zero; never silently reinterpret different media.
+    if before['load_segment'] != 0:
+        raise ValueError('Unsupported nonzero NT5 boot load segment')
+    reserved = {BOOT_IMAGE.casefold(), BOOT_CATALOG.casefold()}
+    for tree in (original_tree, overlay):
+        if any(child.name.casefold() in reserved for child in tree.iterdir()):
+            raise ValueError('Input media collides with a reserved NT5 boot path')
+    original_rows = tree_manifest(original_tree)
+    overlay_rows = tree_manifest(overlay)
+    boot_path = work / 'original-boot-image.bin'
+    descriptor = os.open(boot_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, 'wb') as stream:
+        stream.write(boot_bytes)
+    # Imported Windows CDs can have an El Torito image outside both directory
+    # trees. xorriso 1.5.6 cannot replay it, even when newer versions can.
+    # Give the independently read load image a real ISO file and disable every
+    # boot-image patcher so the original executable bytes remain unchanged.
     command = ['xorriso', '-no_rc', '-abort_on', 'FAILURE', '-indev', str(original),
-               '-outdev', str(destination), '-boot_image', 'any', 'replay', '-joliet', 'on']
+               '-outdev', str(destination), '-boot_image', 'any', 'discard', '-joliet', 'on',
+               '-compliance', 'iso_9660_level=3:7bit_ascii:lowercase:untranslated_names:no_force_dots:no_j_force_dots']
     for child in sorted(overlay.iterdir()):
         command += ['-map', str(child), '/' + child.name]
+    command += ['-map', str(boot_path), '/' + BOOT_IMAGE]
+    for setting in ('bin_path=/' + BOOT_IMAGE, 'cat_path=/' + BOOT_CATALOG, 'cat_hidden=on',
+                    'platform_id=0x00', 'emul_type=no_emulation',
+                    'load_size=' + str(before['sectors'] * 512),
+                    'boot_info_table=off', 'grub2_boot_info=off'):
+        command += ['-boot_image', 'any', setting]
     command += ['-commit', '-end']
     run(command, work / 'remaster.log')
     destination.chmod(0o600)
@@ -168,21 +201,37 @@ def remaster(original, original_tree, overlay, destination, work):
         raise ValueError('Remaster changed the original BIOS boot image')
     verification = work / 'iso-verification'
     extract_iso(destination, verification, work / 'verify-extraction.log')
-    original_rows = tree_manifest(original_tree)
-    overlay_rows = tree_manifest(overlay)
     expected = {row['path'].casefold(): row for row in original_rows}
     for row in overlay_rows:
         expected[row['path'].casefold()] = row
+    expected[BOOT_IMAGE.casefold()] = {'path': BOOT_IMAGE, 'bytes': len(boot_bytes), 'sha256': before['sha256']}
     actual = {row['path'].casefold(): row for row in tree_manifest(verification)}
     extra = set(actual) - set(expected)
-    if any(name not in {'boot.catalog', 'boot.cat'} for name in extra):
+    if extra:
         raise ValueError('Remaster contains unexpected files: ' + ', '.join(sorted(extra)))
     for name, row in expected.items():
         if name not in actual or any(row[key] != actual[name][key] for key in ('bytes', 'sha256')):
             raise ValueError('Remastered file differs from its input: ' + row['path'])
     shutil.rmtree(verification)
+    # NT5 text-mode Setup needs these names in the primary ISO tree. A Joliet
+    # extraction alone misses mangled '$OEM$'/'$1' directory names.
+    primary = work / 'primary-verification'
+    extract_iso(destination, primary, work / 'verify-primary-extraction.log', primary=True)
+    if not (primary / '$OEM$/$1/Moxpack').is_dir() or not (primary / 'AMD64/WINNT.SIF').is_file():
+        raise ValueError('Primary ISO tree lacks the exact NT5 unattended paths')
+    primary_rows = {row['path'].casefold(): row for row in tree_manifest(primary)}
+    extra = set(primary_rows) - set(expected)
+    if extra:
+        raise ValueError('Primary ISO tree contains unexpected files: ' + ', '.join(sorted(extra)))
+    for name, row in expected.items():
+        actual_row = primary_rows.get(name)
+        if actual_row is None or any(row[key] != actual_row[key] for key in ('bytes', 'sha256')):
+            raise ValueError('Primary ISO file differs from its input: ' + row['path'])
+    shutil.rmtree(primary)
     return {'boot': after, 'sha256': digest(destination), 'bytes': destination.stat().st_size,
-            'original_files_verified': len(original_rows), 'overlay_files_verified': len(overlay_rows)}
+            'original_files_verified': len(original_rows), 'overlay_files_verified': len(overlay_rows),
+            'primary_original_files_verified': len(original_rows),
+            'primary_overlay_files_verified': len(overlay_rows)}
 
 
 def prepare(config, run_dir, vmid, password):
