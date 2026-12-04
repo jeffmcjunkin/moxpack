@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from test_build_nt5_driver import write_certificates
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -88,11 +89,45 @@ class Nt5RendererTests(unittest.TestCase):
         self.assertIn('r2_installer_sha256=' + render.digest(self.cd2/'CMPNENTS/R2/SETUP2.EXE'),
                       (payload/'bootstrap.ini').read_text())
         for row in proof['payload']:
-            self.assertEqual(render.digest(payload/row['path']),row['sha256'])
+            source = self.cd2 / row['path'][3:] if row['path'].startswith('R2/') else payload/row['path']
+            self.assertEqual(render.digest(source),row['sha256'])
             self.assertNotIn('private/',row['path'])
         self.assertNotIn(self.key,(out/'provenance.json').read_text())
         self.assertNotIn(self.password,(payload/'bootstrap.ini').read_text())
-        self.assertEqual((payload/'R2/CMPNENTS/R2/SETUP2.EXE').read_bytes(),b'fixture R2')
+        self.assertFalse((payload/'R2').exists())
+        with zipfile.ZipFile(payload/render.R2_ARCHIVE) as archive:
+            self.assertEqual(archive.read('CMPNENTS/R2/SETUP2.EXE'),b'fixture R2')
+
+    def test_cd2_compressed_originals_are_stored_unchanged_with_complete_member_pins(self):
+        self.write(self.cd2/'CMPNENTS/R2/ADFS.CA_', b'MSCF\x00original compressed cabinet bytes')
+        self.write(self.cd2/'CMPNENTS/R2/space dir/UPPER~1.DL_', bytes(range(256)))
+        self.write(self.cd2/'EMPTY.TXT', b'')
+        rows = self.inventory(self.cd2);self.manifest['media']['cd2']['tree_files'] = rows
+        self.prepare()
+        payload=self.base/'out/overlay/$OEM$/$1/Moxpack'
+        proof=render.validate_cd2_archive(payload/render.R2_ARCHIVE,rows)
+        self.assertEqual(proof['member_count'],len(rows))
+        with zipfile.ZipFile(payload/render.R2_ARCHIVE) as archive:
+            for row in rows:
+                self.assertEqual(archive.read(row['path']),(self.cd2/row['path']).read_bytes())
+        config=configparser.ConfigParser(interpolation=None);config.read(payload/'bootstrap.ini')
+        self.assertEqual(config['build']['r2_archive_sha256'],proof['sha256'])
+        self.assertEqual(config.getint('build','r2_archive_unpacked_bytes'),sum(row['bytes'] for row in rows))
+
+    def test_archive_rejects_changed_extra_and_traversing_members(self):
+        rows=self.manifest['media']['cd2']['tree_files']
+        for name in ['../escape', '/absolute', 'CMPNENTS/R2/extra.txt', 'CMPNENTS/R2/SETUP2.EXE']:
+            archive=self.base/'bad.zip'
+            with zipfile.ZipFile(archive,'w',compression=zipfile.ZIP_STORED) as out:
+                out.writestr(name,b'changed')
+            with self.subTest(name=name),self.assertRaises(ValueError):render.validate_cd2_archive(archive,rows)
+        with self.assertRaisesRegex(ValueError,'bounded member count'):render.cd2_members(rows*4097)
+        oversized=dict(rows[0],bytes=render.R2_MAX_MEMBER+1)
+        with self.assertRaisesRegex(ValueError,'bounded original'):render.cd2_members([oversized])
+
+    def test_archive_destination_cannot_be_supplied_as_arbitrary_payload(self):
+        self.manifest['files'].append(dict(self.manifest['files'][0],destination=render.R2_ARCHIVE))
+        with self.assertRaisesRegex(ValueError,'reserved'):self.prepare()
 
     def test_setup_and_minisetup_use_a_nonreserved_registration_name(self):
         self.prepare()
@@ -111,13 +146,13 @@ class Nt5RendererTests(unittest.TestCase):
         self.prepare()
         out = self.base/'out'
         self.assertEqual((out/'overlay/$OEM$/CMDLINES.TXT').read_bytes(),
-                         b'[Commands]\r\n"C:\\WINDOWS\\System32\\cscript.exe //B //NoLogo C:\\Moxpack\\PreLogon.vbs"\r\n')
+                         b'[Commands]\r\n"C:\\WINDOWS\\System32\\cmd.exe /d /c C:\\Moxpack\\PreLogon.cmd"\r\n')
         payload = out/'overlay/$OEM$/$1/Moxpack'
-        self.assertEqual((payload/'PreLogon.vbs').read_bytes(),
-                         (ROOT/'windows/legacy2003/PreLogon.vbs').read_bytes())
+        self.assertEqual((payload/'PreLogon.cmd').read_bytes(),
+                         (ROOT/'windows/legacy2003/PreLogon.cmd').read_bytes())
         proof = json.loads((out/'provenance.json').read_text())
-        row = next(row for row in proof['payload'] if row['path'] == 'PreLogon.vbs')
-        self.assertEqual(row['sha256'], render.digest(payload/'PreLogon.vbs'))
+        row = next(row for row in proof['payload'] if row['path'] == 'PreLogon.cmd')
+        self.assertEqual(row['sha256'], render.digest(payload/'PreLogon.cmd'))
         answer = (out/'overlay/AMD64/WINNT.SIF').read_text()
         self.assertIn(r'cscript.exe //B //Nologo C:\Moxpack\Bootstrap.vbs bootstrap', answer)
         self.assertIn(r'C:\WINDOWS\System32\cmd.exe /d /c C:\WINDOWS\System32\cscript.exe', answer)

@@ -139,12 +139,17 @@ class MediaTests(unittest.TestCase):
             (overlay / 'AMD64/WINNT.SIF').write_bytes(b'private answer fixture')
             (overlay / '$OEM$/$1/Moxpack').mkdir(parents=True)
             (overlay / '$OEM$/$1/Moxpack/Bootstrap.vbs').write_bytes(b'bootstrap fixture')
+            from render_nt5 import pack_cd2
+            cd2 = work / 'cd2';cd2.mkdir()
+            (cd2 / 'ADFS.CA_').write_bytes(b'MSCF\0original compressed member')
+            archive = overlay / '$OEM$/$1/Moxpack/packages/r2-cd2.zip'
+            pack_cd2(cd2, media.tree_manifest(cd2), archive)
             output = work / 'ready.iso'
             receipt = media.remaster(original, extracted, overlay, output, work)
             self.assertEqual(receipt['boot'], media.boot_signature(original))
             self.assertEqual(receipt['original_files_verified'], 4)
-            self.assertEqual(receipt['overlay_files_verified'], 2)
-            self.assertEqual(receipt['primary_overlay_files_verified'], 2)
+            self.assertEqual(receipt['overlay_files_verified'], 3)
+            self.assertEqual(receipt['primary_overlay_files_verified'], 3)
             self.assertEqual(receipt['primary_original_files_verified'], 4)
             self.assertEqual(output.stat().st_mode & 0o777, 0o600)
             self.assertEqual((work / 'original-boot-image.bin').read_bytes(), image)

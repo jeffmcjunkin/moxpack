@@ -6,7 +6,7 @@ place while linked clones use it. Build a replacement with a new VMID and retain
 the old master until its clones are retired.
 
 For Server 2003 R2, also retain the original private run directory, including
-`service-nt5.json`, `driver-install.json`, `r2-install.json`, both source audits,
+`service-nt5.json`, `driver-install.json`, `r2-payload.json`, `r2-install.json`, both source audits,
 the inventory and Windows Update evidence,
 and `nt5/manifest.json` with its retained rendered overlay. Keep these files
 unchanged: restored copies use the original evidence and record their new

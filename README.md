@@ -94,10 +94,13 @@ the pinned VirtIO drivers, verifies destination hashes, and fills in these entri
 
 ## Licensing and media
 
-The supported final images must be **non-evaluation editions**. Profiles include
-Microsoft's public generic KMS client setup keys; these select the edition and
-**do not provide a Windows license or activation**. Use your legitimate KMS or
-MAK entitlement. A per-media `product_key` override stays in your private config.
+The supported final images must be **non-evaluation editions**. Server 2008 R2
+and later and Windows 11 profiles include Microsoft's public generic KMS client
+setup keys; these select the edition and **do not provide a Windows license or
+activation**. Use your legitimate KMS or MAK entitlement. A per-media `product_key`
+override stays in your private config. Server 2003 R2 instead requires a private
+`product_key_file` matching its edition, architecture, and media channel; see
+the [NT5 media and key instructions](docs/legacy-windows.md#server-2003-r2).
 
 Server 2012 R2 media must include the April 2014 Update (KB2919355). Its drivers
 are pinned separately from modern Windows. Installation images and VirtIO media
@@ -151,7 +154,10 @@ licensing state, and update-scan results before Sysprep.
 It then performs one normal reboot and repeats the full audit before sealing,
 so late driver-file replacements must finish. Both audit snapshots are retained.
 
-A generated password is stored only in the run's private `credentials.json`.
+The generated password is retained in the run's private `credentials.json`.
+Generated answer files and seed media also contain it during the build and are
+removed after successful clone verification. Failed runs retain those private
+inputs for diagnosis.
 Temporary installer autologon is removed. Sysprep must finish and Windows must
 shut down before Packer converts the VM into a template. A disposable linked clone
 then verifies that unattended first boot completes with the expected settings.

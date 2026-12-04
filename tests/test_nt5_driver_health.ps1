@@ -5,7 +5,7 @@ $NativeFixture = (Resolve-Path -LiteralPath $NativeFixture).Path
 $temporary = Join-Path ([IO.Path]::GetTempPath()) ('nt5-driver-health-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $temporary | Out-Null
 try {
-    foreach ($name in @('Bootstrap.vbs','WindowsUpdate.vbs','PreLogon.vbs','HashFile.js')) {
+    foreach ($name in @('Bootstrap.vbs','WindowsUpdate.vbs','HashFile.js')) {
         Copy-Item -LiteralPath (Join-Path $NativeFixture $name) -Destination (Join-Path $temporary $name)
     }
     New-Item -ItemType Directory -Path (Join-Path $temporary 'tools') | Out-Null

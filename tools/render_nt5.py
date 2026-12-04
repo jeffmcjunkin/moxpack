@@ -8,9 +8,14 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import tempfile
+import zipfile
 from build_nt5_driver import CERTIFICATES, HARDWARE_ID
 
 ROOT = Path(__file__).resolve().parents[1]
+R2_ARCHIVE = 'packages/r2-cd2.zip'
+R2_MAX_FILES = 4096
+R2_MAX_MEMBER = 512 * 1024 * 1024
+R2_MAX_TOTAL = 1024 * 1024 * 1024
 KINDS = {'update-exe': (0, 3010), 'msi': (0, 3010), 'legacy-update': (0, 3010)}
 REQUIRED = {
     'drivers/vioserial/vioser.inf', 'drivers/vioserial/vioser.cat',
@@ -72,6 +77,72 @@ def read_private(path, label):
     if not value or any(ord(c) < 32 or ord(c) > 126 or c == '"' for c in value):
         raise ValueError(label + ' must contain printable ASCII without quotes or line breaks')
     return value
+
+
+def cd2_members(rows):
+    if not isinstance(rows, list) or not 1 <= len(rows) <= R2_MAX_FILES:
+        raise ValueError('CD2 archive has an invalid bounded member count')
+    names, directories, total = {}, {}, 0
+    for row in rows:
+        name = relative(row['path'])
+        if len(name) > 220 or name.casefold() in names:
+            raise ValueError('CD2 archive has duplicate, long or case-colliding member paths')
+        if (type(row.get('bytes')) is not int or not 0 <= row['bytes'] <= R2_MAX_MEMBER or
+                not re.fullmatch(r'[0-9a-f]{64}', row.get('sha256', ''))):
+            raise ValueError('CD2 archive member lacks a bounded original size/hash')
+        names[name.casefold()] = name
+        for parent in PurePosixPath(name).parents:
+            if str(parent) == '.':
+                continue
+            previous = directories.setdefault(str(parent).casefold(), str(parent))
+            if previous != str(parent):
+                raise ValueError('CD2 archive directory case differs between members')
+        total += row['bytes']
+    if set(names) & set(directories) or total > R2_MAX_TOTAL:
+        raise ValueError('CD2 archive has conflicting paths or exceeds its total byte bound')
+    return sorted(rows, key=lambda row: row['path'])
+
+
+def validate_cd2_archive(path, rows):
+    rows = cd2_members(rows)
+    if Path(path).stat().st_size > R2_MAX_TOTAL + R2_MAX_FILES * 1024:
+        raise ValueError('CD2 archive exceeds its container bound')
+    with zipfile.ZipFile(path) as archive:
+        members = archive.infolist()
+        if [item.filename for item in members] != [row['path'] for row in rows]:
+            raise ValueError('CD2 archive members differ from the original inventory')
+        for item, row in zip(members, rows):
+            if (item.is_dir() or item.compress_type != zipfile.ZIP_STORED or item.flag_bits & 1 or
+                    item.file_size != row['bytes'] or item.compress_size != row['bytes'] or
+                    item.date_time != (1980, 1, 1, 0, 0, 0) or item.create_system != 0 or
+                    item.external_attr != 0x20 or item.extra or item.comment):
+                raise ValueError('CD2 archive member metadata differs from the stored-file contract')
+            h = hashlib.sha256()
+            with archive.open(item) as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b''):
+                    h.update(block)
+            if h.hexdigest() != row['sha256']:
+                raise ValueError('CD2 archive member bytes differ from the original media')
+    return {'path': R2_ARCHIVE, 'sha256': digest(path), 'bytes': Path(path).stat().st_size,
+            'member_count': len(rows), 'unpacked_bytes': sum(row['bytes'] for row in rows),
+            'format': 'zip-stored'}
+
+
+def pack_cd2(tree, rows, destination):
+    rows = cd2_members(rows)
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with zipfile.ZipFile(destination, 'x', compression=zipfile.ZIP_STORED, allowZip64=False) as archive:
+        for row in rows:
+            source = checked_file(row, tree)
+            info = zipfile.ZipInfo(row['path'], (1980, 1, 1, 0, 0, 0))
+            info.create_system = 0
+            info.external_attr = 0x20
+            info.compress_type = zipfile.ZIP_STORED
+            info.file_size = row['bytes']
+            with source.open('rb') as original, archive.open(info, 'w') as member:
+                shutil.copyfileobj(original, member, 1024 * 1024)
+    return validate_cd2_archive(destination, rows)
 
 
 def ini(sections):
@@ -156,6 +227,8 @@ def prepare(manifest, cd1_tree, cd2_tree, key, password, output):
     files = {}
     for row in manifest['files']:
         destination = relative(row['destination'])
+        if destination.casefold() == R2_ARCHIVE:
+            raise ValueError('CD2 archive destination is reserved for original media packaging')
         if destination.lower() in {p.lower() for p in files}:
             raise ValueError('Duplicate or case-colliding payload path')
         if not destination.startswith(('drivers/', 'packages/', 'patches/', 'sysprep/', 'tools/', 'trust/')):
@@ -216,10 +289,10 @@ def prepare(manifest, cd1_tree, cd2_tree, key, password, output):
         (overlay / 'AMD64/WINNT.SIF').write_bytes(answers(manifest, key, password).encode('ascii'))
         (payload / 'private/Sysprep.inf').write_bytes(answers(manifest, key, password, final=True).encode('ascii'))
         (overlay / '$OEM$/CMDLINES.TXT').write_bytes(
-            b'[Commands]\r\n"C:\\WINDOWS\\System32\\cscript.exe //B //NoLogo C:\\Moxpack\\PreLogon.vbs"\r\n')
-        for name in ('Bootstrap.vbs', 'HashFile.js', 'WindowsUpdate.vbs', 'PreLogon.vbs'):
+            b'[Commands]\r\n"C:\\WINDOWS\\System32\\cmd.exe /d /c C:\\Moxpack\\PreLogon.cmd"\r\n')
+        for name in ('Bootstrap.vbs', 'HashFile.js', 'WindowsUpdate.vbs', 'PreLogon.cmd'):
             shutil.copyfile(ROOT / 'windows/legacy2003' / name, payload / name)
-        shutil.copytree(cd2_tree, payload / 'R2')
+        r2_archive = pack_cd2(cd2_tree, manifest['media']['cd2']['tree_files'], payload / R2_ARCHIVE)
         for name, (source, row) in files.items():
             path = payload / name; path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             shutil.copyfile(source, path)
@@ -240,12 +313,18 @@ def prepare(manifest, cd1_tree, cd2_tree, key, password, output):
                     'driver_helper_bytes': files['tools/driverinstall.exe'][1]['bytes'],
                     'driver_hardware_id': HARDWARE_ID, 'driver_version': version.group(1),
                     'driver_trust_sha256': trust_hash,
+                    'r2_archive_path': R2_ARCHIVE.replace('/', '\\'),
+                    'r2_archive_sha256': r2_archive['sha256'], 'r2_archive_bytes': r2_archive['bytes'],
+                    'r2_archive_members': r2_archive['member_count'],
+                    'r2_archive_unpacked_bytes': r2_archive['unpacked_bytes'],
                     'wu_max_passes': 20, 'wu_pass_timeout_seconds': 7200}}
         inventory = []
         for path in sorted(payload.rglob('*')):
             if path.is_file() and 'private' not in path.relative_to(payload).parts:
                 inventory.append({'path': str(path.relative_to(payload)).replace(os.sep, '/'),
                                   'sha256': digest(path), 'bytes': path.stat().st_size})
+        inventory.extend(dict(row, path='R2/' + row['path']) for row in cd2_members(manifest['media']['cd2']['tree_files']))
+        inventory.sort(key=lambda row: row['path'])
         sections['build']['file_count'] = len(inventory)
         installer = next(row for row in inventory if row['path'].casefold() == 'r2/cmpnents/r2/setup2.exe')
         sections['build']['r2_installer_sha256'] = installer['sha256']
@@ -257,6 +336,7 @@ def prepare(manifest, cd1_tree, cd2_tree, key, password, output):
         provenance = {'schema_version': 1, 'profile_id': 'server2003r2', 'edition': manifest['edition'],
                       'channel': manifest['channel'], 'input_manifest_sha256': hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode()).hexdigest(),
                       'bootstrap_manifest_sha256': digest(payload / 'bootstrap.ini'), 'inputs': checked,
+                      'r2_archive': r2_archive,
                       'payload': inventory, 'private_answers': ['overlay/AMD64/WINNT.SIF', 'overlay/$OEM$/$1/Moxpack/private/Sysprep.inf'],
                       'runtime_verified': False, 'requires_host_remaster': True}
         (temporary / 'provenance.json').write_text(json.dumps(provenance, indent=2) + '\n', encoding='utf-8')

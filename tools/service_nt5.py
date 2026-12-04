@@ -19,6 +19,7 @@ from build import api_request as request, private_json
 from verify_clone import GuestAuditError, transient_guest_agent_error
 
 from build_nt5_driver import CERTIFICATES, HARDWARE_ID
+from render_nt5 import R2_ARCHIVE, validate_cd2_archive
 
 PROFILE = 'server2003r2'
 ROOT = r'C:\Moxpack'
@@ -102,6 +103,18 @@ def load_plan(manifest_path, bootstrap_path):
     for row in manifest.get('files', []):
         require(files.get(row['destination']) == (row['sha256'], row['bytes']),
                 'Guest payload hashes differ from the immutable input plan')
+    cd2_rows = manifest.get('media', {}).get('cd2', {}).get('tree_files', [])
+    r2_archive = validate_cd2_archive(Path(bootstrap_path).parent / R2_ARCHIVE, cd2_rows)
+    require(files.get(R2_ARCHIVE) == (r2_archive['sha256'], r2_archive['bytes']) and
+            ini.get('build', 'r2_archive_path') == R2_ARCHIVE.replace('/', '\\') and
+            ini.get('build', 'r2_archive_sha256') == r2_archive['sha256'] and
+            ini.getint('build', 'r2_archive_bytes') == r2_archive['bytes'] and
+            ini.getint('build', 'r2_archive_members') == r2_archive['member_count'] and
+            ini.getint('build', 'r2_archive_unpacked_bytes') == r2_archive['unpacked_bytes'],
+            'CD2 archive binding differs from the original media')
+    require({name[3:]: value for name, value in files.items() if name.startswith('R2/')} ==
+            {row['path']: (row['sha256'], row['bytes']) for row in cd2_rows},
+            'Extracted CD2 member pins differ from the complete original inventory')
     hash_tool = next((row for row in manifest.get('files', [])
                       if row.get('destination') == 'tools/7za.exe'), None)
     require(hash_tool is not None and
@@ -163,6 +176,7 @@ def load_plan(manifest_path, bootstrap_path):
             'minimum_kernel_version': manifest['minimum_kernel_version'], 'edition': manifest['edition'],
             'channel': manifest['channel'], 'patches': patches, 'required_kbs': sorted(set(required + ids[1:])),
             'r2_build_number': 3959, 'r2_probe_sha256': probe['sha256'],
+            'r2_archive': r2_archive,
             'r2_installer_sha256': installer['sha256'],
             'driver_helper_sha256': driver_helper['sha256'], 'driver_hardware_id': HARDWARE_ID,
             'driver_files': driver_files,
@@ -229,7 +243,7 @@ def guest_action(config, prefix, action, deadline, *, read_only=False):
 
 
 def read_guest_file(config, prefix, name):
-    require(name in ('inventory.json', 'windows-update.json', 'audit.json', 'first-boot.json', 'r2-install.json', 'driver-install.json', 'private\\seal-approval.ini') or
+    require(name in ('inventory.json', 'windows-update.json', 'audit.json', 'first-boot.json', 'r2-install.json', 'r2-payload.json', 'driver-install.json', 'private\\seal-approval.ini') or
             re.fullmatch(r'(?:patch-\d+|reboot-request|seal-request|audit-reboot)\.json', name),
             'Unsupported NT5 evidence filename')
     query = urllib.parse.urlencode({'file': ROOT + '\\' + name, 'decode': 0, 'count': 800000})
@@ -352,6 +366,30 @@ def validate_driver_setup(inventory, plan):
     return driver
 
 
+def validate_r2_payload(inventory, plan):
+    payload = inventory.get('r2_payload', {})
+    archive = plan['r2_archive']
+    require(payload.get('manifest_sha256') == plan['manifest_sha256'] and
+            payload.get('archive_sha256') == archive['sha256'] and
+            all(type(payload.get(field)) is int and payload[field] == archive[source]
+                for field, source in [('archive_bytes', 'bytes'), ('member_count', 'member_count'), ('unpacked_bytes', 'unpacked_bytes')]) and
+            SHA256.fullmatch(payload.get('extraction_receipt_sha256', '')) is not None and
+            payload.get('extraction_boot_time') == inventory.get('driver_setup', {}).get('setup_boot_time'),
+            'NT5 CD2 extraction lacks its original archive/manifest and initial-boot binding')
+    return payload
+
+
+def validate_r2_payload_receipt(receipt, inventory, plan, content_hash):
+    payload = validate_r2_payload(inventory, plan)
+    require(receipt.get('schema_version') == 1 and receipt.get('profile_id') == PROFILE and
+            receipt.get('action') == 'bootstrap' and receipt.get('stage') == 'r2-payload' and receipt.get('passed') is True and
+            receipt.get('manifest_sha256') == plan['manifest_sha256'] and receipt.get('boot_time') == payload['extraction_boot_time'] and
+            content_hash == payload['extraction_receipt_sha256'] and
+            all(receipt.get(field) == payload[field] and type(receipt.get(field)) is type(payload[field])
+                for field in ('archive_sha256', 'archive_bytes', 'member_count', 'unpacked_bytes')),
+            'NT5 original CD2 extraction receipt differs')
+
+
 def validate_driver_receipt(receipt, inventory, plan, content_hash):
     driver = validate_driver_setup(inventory, plan)
     require(receipt.get('schema_version') == 1 and receipt.get('profile_id') == PROFILE and
@@ -435,6 +473,7 @@ def validate_runtime(inventory, plan):
             inventory.get('product_type') == 3 and inventory.get('architecture', '').lower() == 'amd64',
             'NT5 guest is not the required Server 2003 R2 x64 SP2 member server')
     driver_setup = validate_driver_setup(inventory, plan)
+    r2_payload = validate_r2_payload(inventory, plan)
     driver_verification = validate_driver_verification(inventory, plan)
     r2 = validate_r2(inventory, plan)
     caption = inventory.get('caption', '')
@@ -485,7 +524,7 @@ def validate_runtime(inventory, plan):
     return {'os': {'caption': caption, 'version': inventory['version'], 'architecture': 'amd64',
                    'edition': plan['edition'], 'channel': plan['channel'], 'service_pack': 2,
                    'machine_sid': inventory['machine_sid'], 'boot_time': inventory['boot_time'], 'kernel': kernel},
-            'r2': r2, 'driver_setup': driver_setup, 'driver_verification': driver_verification,
+            'r2': r2, 'r2_payload': r2_payload, 'driver_setup': driver_setup, 'driver_verification': driver_verification,
             'activation': activation, 'regional': regional, 'pending_reboot': pending,
             'qga': qga, 'signed_vioserial': drivers, 'installed_kbs': sorted(set(kbs)),
             'required_kbs': plan['required_kbs'], 'public_update_exceptions': plan['public_update_exceptions']}
@@ -565,7 +604,7 @@ class Session:
         validate_inventory_base(value, self.plan, self.source_sid)
         content = self.read('inventory.json', deadline=deadline)
         require(json.loads(content) == value, 'NT5 inventory changed between execution and file evidence')
-        for name, validator in [('driver-install.json', validate_driver_receipt), ('r2-install.json', validate_r2_receipt)]:
+        for name, validator in [('r2-payload.json', validate_r2_payload_receipt), ('driver-install.json', validate_driver_receipt), ('r2-install.json', validate_r2_receipt)]:
             receipt_bytes = self.read(name, deadline=deadline)
             validator(json.loads(receipt_bytes), value, self.plan, digest(receipt_bytes))
             retained = self.output / name

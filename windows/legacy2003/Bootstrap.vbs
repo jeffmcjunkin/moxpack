@@ -386,7 +386,188 @@ Function R2EvidenceJson()
     R2EvidenceJson = "{""installed_marker"":" & marker & ",""installed_marker_type"":""REG_DWORD"",""build_number"":" & build & ",""build_number_type"":""REG_DWORD"",""sm_serverr2"":" & metric & ",""probe_sha256"":" & Json(config("build.r2_probe_sha256")) & ",""setup_receipt_sha256"":" & Json(state("state.r2_setup_receipt_sha256")) & ",""setup_boot_time"":" & Json(state("state.r2_setup_boot")) & ",""setup_exit_code"":" & CLng(state("state.r2_setup_exit_code")) & ",""setup_manifest_sha256"":" & Json(state("state.r2_setup_manifest_sha256")) & "}"
 End Function
 
+Function R2Members()
+    Dim result, index, section, path, name, total
+    Set result = CreateObject("Scripting.Dictionary")
+    result.CompareMode = vbTextCompare : total = CDbl(0)
+    For index = 0 To CLng(config("build.file_count"))-1
+        section = "file" & CStr(index)
+        path = config(section & ".path")
+        If StrComp(Left(path,3),"R2\",vbTextCompare) = 0 Then
+            name = Mid(path,4)
+            RequireR2Path name
+            If result.Exists(name) Then Fail "Duplicate CD2 member identity"
+            If CDbl(config(section & ".bytes")) < 0 Or CDbl(config(section & ".bytes")) > 536870912 Then Fail "CD2 member size exceeds its bound"
+            If Not WuMatches("^[a-f0-9]{64}$",config(section & ".sha256")) Then Fail "CD2 member hash is absent"
+            result.Add name,section
+            total = total+CDbl(config(section & ".bytes"))
+        End If
+    Next
+    If result.Count < 1 Or result.Count > 4096 Or total > 1073741824 Then Fail "CD2 member inventory exceeds its bound"
+    If result.Count <> CLng(config("build.r2_archive_members")) Or total <> CDbl(config("build.r2_archive_unpacked_bytes")) Then Fail "CD2 member totals differ"
+    Set R2Members = result
+End Function
+
+Sub RequireR2Path(path)
+    Dim part
+    If Len(path) < 1 Or Len(path) > 220 Or Not WuMatches("^[A-Za-z0-9_. \\~\-]+$",path) Then Fail "Unsafe CD2 member path"
+    For Each part In Split(path,"\")
+        If part = "" Or part = "." Or part = ".." Or Right(part,1) = "." Or Right(part,1) = " " Then Fail "Ambiguous CD2 member path"
+        If WuMatches("^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$",LCase(part)) Then Fail "Reserved CD2 member path"
+    Next
+End Sub
+
+Sub VerifyR2Archive()
+    Dim members
+    If Value(config,"build.r2_archive_path","") <> "packages\r2-cd2.zip" Then Fail "Unexpected CD2 archive path"
+    If Not WuMatches("^[a-f0-9]{64}$",Value(config,"build.r2_archive_sha256","")) Then Fail "CD2 archive pin is absent"
+    If CDbl(config("build.r2_archive_bytes")) < 1 Or CDbl(config("build.r2_archive_bytes")) > 1077936128 Then Fail "CD2 archive container exceeds its bound"
+    If Not fso.FileExists(root & "\packages\r2-cd2.zip") Then Fail "Original CD2 archive is missing"
+    If CDbl(fso.GetFile(root & "\packages\r2-cd2.zip").Size) <> CDbl(config("build.r2_archive_bytes")) Then Fail "CD2 archive size changed"
+    If Hash(root & "\packages\r2-cd2.zip") <> config("build.r2_archive_sha256") Then Fail "CD2 archive SHA-256 changed"
+    Set members = R2Members()
+End Sub
+
+Sub CheckR2ListingBlock(block,members,seen)
+    Dim name,section,key
+    If block.Count = 0 Then Exit Sub
+    For Each key In Array("Path","Folder","Size","Packed Size","Encrypted","Method")
+        If Not block.Exists(key) Then Fail "CD2 archive listing lacks a required member field"
+    Next
+    name = Replace(block("Path"),"/","\")
+    RequireR2Path name
+    If Not members.Exists(name) Or seen.Exists(name) Then Fail "CD2 archive has an extra or duplicate member"
+    section = members(name)
+    If block("Folder") <> "-" Or block("Encrypted") <> "-" Or block("Method") <> "Store" Then Fail "CD2 archive member is not an unencrypted stored file"
+    If Not WuMatches("^[0-9]+$",block("Size")) Or Not WuMatches("^[0-9]+$",block("Packed Size")) Then Fail "CD2 archive member size is invalid"
+    If CDbl(block("Size")) <> CDbl(config(section & ".bytes")) Or CDbl(block("Packed Size")) <> CDbl(config(section & ".bytes")) Then Fail "CD2 archive listing size differs from original media"
+    seen.Add name,True
+End Sub
+
+Sub VerifyR2Listing(text,members)
+    Dim seen,block,line,equals,key
+    Set seen = CreateObject("Scripting.Dictionary") : seen.CompareMode = vbTextCompare
+    Set block = CreateObject("Scripting.Dictionary")
+    If Len(text) > 8388608 Then Fail "CD2 archive listing exceeds its bound"
+    For Each line In Split(Replace(text,vbCr,""),vbLf)
+        If Len(line) = 0 Then
+            CheckR2ListingBlock block,members,seen
+            Set block = CreateObject("Scripting.Dictionary")
+        Else
+            equals = InStr(line," = ")
+            If equals < 2 Or Len(line) > 1024 Or block.Count >= 64 Then Fail "CD2 archive listing has an unexpected row"
+            key = Left(line,equals-1)
+            If block.Exists(key) Then Fail "CD2 archive listing repeats a member field"
+            block.Add key,Mid(line,equals+3)
+        End If
+    Next
+    CheckR2ListingBlock block,members,seen
+    If seen.Count <> members.Count Then Fail "CD2 archive listing does not contain every original member"
+End Sub
+
+Function RunR2ArchiveTool(arguments,stem,started)
+    Dim process,command,outputPath,errorPath,stream,output
+    outputPath = root & "\private\" & stem & ".stdout"
+    errorPath = root & "\private\" & stem & ".stderr"
+    If fso.FileExists(outputPath) Or fso.FileExists(errorPath) Then Fail "Earlier CD2 extraction diagnostics remain"
+    command = Quote(root & "\tools\7za.exe") & " " & arguments & " >" & Quote(outputPath) & " 2>" & Quote(errorPath)
+    ' Each operand is already quoted and validated; cmd requires one additional
+    ' outer quote pair around the command, including its redirections.
+    Set process = shell.Exec("C:\WINDOWS\System32\cmd.exe /d /s /c " & Chr(34) & command & Chr(34))
+    Do While process.Status = 0
+        If DateDiff("s",started,Now) >= 600 Then
+            shell.Run "C:\WINDOWS\System32\taskkill.exe /PID " & process.ProcessID & " /T /F",0,True
+            Fail "CD2 extraction exceeded its bounded deadline"
+        End If
+        WScript.Sleep 100
+    Loop
+    If Not fso.FileExists(outputPath) Or Not fso.FileExists(errorPath) Then Fail "CD2 extraction diagnostics are absent"
+    If fso.GetFile(outputPath).Size > 8388608 Or fso.GetFile(errorPath).Size > 65536 Then Fail "CD2 extraction diagnostics exceed their bounds"
+    If process.ExitCode <> 0 Or fso.GetFile(errorPath).Size <> 0 Then Fail "Pinned CD2 archive tool failed; private extraction diagnostics retained"
+    Set stream = fso.OpenTextFile(outputPath,1,False)
+    output = stream.ReadAll : stream.Close
+    RunR2ArchiveTool = output
+End Function
+
+Sub WalkR2Tree(folder,prefix,members,seen,verifyHashes)
+    Dim file,child,name,section,key,allowed
+    If folder.Attributes And 1024 Then Fail "CD2 extraction contains a redirected directory"
+    For Each file In folder.Files
+        name = prefix & file.Name
+        If file.Attributes And 1024 Then Fail "CD2 extraction contains a redirected file"
+        If Not members.Exists(name) Or seen.Exists(name) Then Fail "CD2 extraction has an extra or duplicate file"
+        section = members(name)
+        If CDbl(file.Size) <> CDbl(config(section & ".bytes")) Then Fail "Extracted CD2 member size differs from original media"
+        If verifyHashes Then
+            If Hash(file.Path) <> config(section & ".sha256") Then Fail "Extracted CD2 member SHA-256 differs from original media"
+        End If
+        seen.Add name,True
+    Next
+    For Each child In folder.SubFolders
+        name = prefix & child.Name & "\" : allowed = False
+        For Each key In members.Keys
+            If StrComp(Left(key,Len(name)),name,vbTextCompare) = 0 Then allowed = True : Exit For
+        Next
+        If Not allowed Then Fail "CD2 extraction has an unexpected directory"
+        WalkR2Tree child,name,members,seen,verifyHashes
+    Next
+End Sub
+
+Sub VerifyR2Tree(path,verifyHashes)
+    Dim members,seen
+    Set members = R2Members()
+    Set seen = CreateObject("Scripting.Dictionary") : seen.CompareMode = vbTextCompare
+    If Not fso.FolderExists(path) Then Fail "Extracted CD2 directory is absent"
+    WalkR2Tree fso.GetFolder(path),"",members,seen,verifyHashes
+    If seen.Count <> members.Count Then Fail "CD2 extraction is incomplete"
+End Sub
+
+Function R2PayloadEvidenceJson()
+    Dim completed,intent,receiptHash
+    If fso.FolderExists(root & "\R2.extracting") Or fso.FileExists(root & "\R2.extracting") Then Fail "Unfinished CD2 extraction remains"
+    If Not fso.FileExists(root & "\private\r2-extraction.ini") Then Fail "CD2 extraction completion evidence is absent"
+    Set completed = ReadIni(root & "\private\r2-extraction.ini")
+    Set intent = ReadIni(root & "\private\r2-extraction-intent.ini")
+    If Value(completed,"r2.manifest_sha256","") <> Hash(root & "\bootstrap.ini") Or Value(intent,"r2.manifest_sha256","") <> Hash(root & "\bootstrap.ini") Then Fail "CD2 extraction belongs to another manifest"
+    If Value(completed,"r2.archive_sha256","") <> config("build.r2_archive_sha256") Or Value(intent,"r2.archive_sha256","") <> config("build.r2_archive_sha256") Then Fail "CD2 extraction archive binding differs"
+    receiptHash = Value(completed,"r2.receipt_sha256","")
+    If Not WuMatches("^[a-f0-9]{64}$",receiptHash) Then Fail "CD2 extraction receipt binding is absent"
+    If Hash(root & "\r2-payload.json") <> receiptHash Then Fail "Original CD2 extraction receipt changed"
+    If Not WuMatches("^[0-9]{14}\.[0-9]{6}[+-][0-9]{3}$",Value(completed,"r2.boot_time","")) Then Fail "CD2 extraction boot evidence is absent"
+    R2PayloadEvidenceJson = "{""archive_sha256"":" & Json(config("build.r2_archive_sha256")) & ",""archive_bytes"":" & config("build.r2_archive_bytes") & ",""member_count"":" & config("build.r2_archive_members") & ",""unpacked_bytes"":" & config("build.r2_archive_unpacked_bytes") & ",""manifest_sha256"":" & Json(Hash(root & "\bootstrap.ini")) & ",""extraction_boot_time"":" & Json(completed("r2.boot_time")) & ",""extraction_receipt_sha256"":" & Json(receiptHash) & "}"
+End Function
+
+Sub EnsureR2Payload()
+    Dim members,output,started,text,evidence
+    VerifyR2Archive
+    If fso.FileExists(root & "\private\r2-extraction.ini") Then
+        evidence = R2PayloadEvidenceJson()
+        VerifyR2Tree root & "\R2",True
+        Exit Sub
+    End If
+    If fso.FileExists(root & "\private\r2-extraction-intent.ini") Or fso.FolderExists(root & "\R2") Or fso.FileExists(root & "\R2") Or fso.FolderExists(root & "\R2.extracting") Or fso.FileExists(root & "\R2.extracting") Or fso.FileExists(root & "\r2-payload.json") Then Fail "Refusing mixed or previously attempted CD2 extraction"
+    text = "[r2]" & vbCrLf & "manifest_sha256=" & Hash(root & "\bootstrap.ini") & vbCrLf & "archive_sha256=" & config("build.r2_archive_sha256") & vbCrLf
+    WriteText root & "\private\r2-extraction-intent.ini",text
+    Set members = R2Members() : started = Now
+    output = RunR2ArchiveTool("l -slt -ba -tzip -- " & Quote(root & "\packages\r2-cd2.zip"),"r2-list",started)
+    VerifyR2Listing output,members
+    fso.CreateFolder root & "\R2.extracting"
+    output = RunR2ArchiveTool("x -tzip -y -bso0 -bsp0 -o" & Quote(root & "\R2.extracting") & " -- " & Quote(root & "\packages\r2-cd2.zip"),"r2-extract",started)
+    VerifyR2Tree root & "\R2.extracting",True
+    fso.MoveFolder root & "\R2.extracting",root & "\R2"
+    Receipt "r2-payload", ",""passed"":true,""archive_sha256"":" & Json(config("build.r2_archive_sha256")) & ",""archive_bytes"":" & config("build.r2_archive_bytes") & ",""member_count"":" & config("build.r2_archive_members") & ",""unpacked_bytes"":" & config("build.r2_archive_unpacked_bytes")
+    text = text & "receipt_sha256=" & Hash(root & "\r2-payload.json") & vbCrLf & "boot_time=" & BootTime() & vbCrLf
+    WriteText root & "\private\r2-extraction.ini",text
+End Sub
+
 Sub VerifyPayload()
+    Dim i, section, path, evidence
+    evidence = R2PayloadEvidenceJson()
+    VerifyR2Tree root & "\R2",False
+    VerifyManifestFiles
+End Sub
+
+Sub VerifyManifestFiles()
     Dim i, section, path
     For i = 0 To CLng(config("build.file_count"))-1
         section = "file" & i & "."
@@ -394,6 +575,18 @@ Sub VerifyPayload()
         If Not fso.FileExists(path) Then Fail "Pinned payload is missing"
         If CDbl(fso.GetFile(path).Size) <> CDbl(config(section & "bytes")) Then Fail "Pinned payload size changed"
         If Hash(path) <> config(section & "sha256") Then Fail "Pinned payload SHA-256 changed"
+    Next
+End Sub
+
+Sub RequirePreLogonCompletion()
+    Dim name,path,stream,value
+    For Each name In Array("prelogon","prelogon-add","prelogon-query")
+        path = root & "\private\" & name & ".exit-code.txt"
+        If Not fso.FileExists(path) Then Fail "Native pre-logon completion evidence is absent"
+        If fso.GetFile(path).Size <> 3 Then Fail "Native pre-logon completion evidence is not an exact exit zero"
+        Set stream = fso.OpenTextFile(path,1,False)
+        value = stream.ReadAll : stream.Close
+        If value <> "0" & vbCrLf Then Fail "Native pre-logon command did not complete successfully"
     Next
 End Sub
 
@@ -418,7 +611,9 @@ Sub Bootstrap()
     acl.StdIn.WriteLine "Y" : acl.StdIn.Close
     Do While acl.Status = 0 : WScript.Sleep 100 : Loop
     If acl.ExitCode <> 0 Then Fail "Could not restrict private answer-file access"
+    EnsureR2Payload
     VerifyPayload
+    RequirePreLogonCompletion
     Set registry = GetObject("winmgmts:{impersonationLevel=impersonate}!\\.\root\default:StdRegProv")
     If RequiredDword(registry,"SOFTWARE\Microsoft\Windows\CurrentVersion\R2Setup","cd2chain") <> 0 Then Fail "R2 pre-logon continuation marker differs"
     code = shell.Run("schtasks.exe /Create /TN MoxpackNT5Resume /SC ONSTART /RU SYSTEM /TR " & Quote("cscript.exe //B //Nologo C:\Moxpack\Bootstrap.vbs resume"), 0, True)
@@ -463,7 +658,7 @@ Sub ContinueBootstrap()
     SaveState "r2-installing"
     ' Original R2Setup.chm requires cmd /c to wait for setup and documents /sr
     ' to suppress its reboot; only NormalReboot owns the continuation boundary.
-    code = shell.Run("cmd.exe /d /s /c " & Quote(Quote(root & "\R2\CMPNENTS\R2\SETUP2.EXE") & " /q /a /sr"), 0, True)
+    code = shell.Run("C:\WINDOWS\System32\cmd.exe /d /s /c " & Chr(34) & Quote(root & "\R2\CMPNENTS\R2\SETUP2.EXE") & " /q /a /sr" & Chr(34), 0, True)
     Receipt "r2-install", ",""passed"":" & WuBool(code=0 Or code=3010) & ",""exit_code"":" & CStr(code) & ",""installer_sha256"":" & Json(config("build.r2_installer_sha256"))
     If code <> 0 And code <> 3010 Then Fail "R2 component installation failed"
     state("state.r2_setup_exit_code") = CStr(code)
@@ -612,7 +807,8 @@ Sub Readiness()
 End Sub
 
 Sub Inventory()
-    Dim os, row, fixes, separator, text, service, signedDrivers, activation, count, qga, info, kernel, regional, pending, wu, r2, driverSetup, driverVerification
+    Dim os, row, fixes, separator, text, service, signedDrivers, activation, count, qga, info, kernel, regional, pending, wu, r2, driverSetup, driverVerification, r2Payload
+    r2Payload = R2PayloadEvidenceJson()
     driverSetup = DriverEvidenceJson()
     driverVerification = DriverVerificationJson()
     r2 = R2EvidenceJson()
@@ -643,7 +839,7 @@ Sub Inventory()
     kernel = "{""file_version"":" & Json(fso.GetFileVersion(kernel)) & ",""sha256"":" & Json(Hash(kernel)) & "}"
     wu = "{""pass"":" & CLng(Value(state,"state.wu_pass","0")) & ",""complete"":" & WuBool(Value(state,"state.wu_complete","0")="1") & ",""clean_scan_boot"":" & Json(Value(state,"state.wu_clean_scan_boot","")) & ",""receipt_sha256"":" & Json(Value(state,"state.wu_receipt_sha256","")) & "}"
     For Each os In wmi.ExecQuery("SELECT Caption,Version,ServicePackMajorVersion,ProductType,LastBootUpTime FROM Win32_OperatingSystem")
-        text = "{""schema_version"":1,""profile_id"":""server2003r2"",""acceptance"":false,""stage"":" & Json(Value(state,"state.stage","")) & ",""architecture"":" & Json(shell.ExpandEnvironmentStrings("%PROCESSOR_ARCHITECTURE%")) & ",""caption"":" & Json(os.Caption) & ",""version"":" & Json(os.Version) & ",""service_pack"":" & os.ServicePackMajorVersion & ",""product_type"":" & os.ProductType & ",""boot_time"":" & Json(os.LastBootUpTime) & ",""machine_sid"":" & Json(MachineSid()) & ",""manifest_sha256"":" & Json(Hash(root & "\bootstrap.ini")) & ",""patch_index"":" & CLng(Value(state,"state.patch_index","0")) & ",""patch_count"":" & CLng(config("build.patch_count")) & ",""hotfix_ids"":" & fixes & ",""r2"":" & r2 & ",""driver_setup"":" & driverSetup & ",""driver_verification"":" & driverVerification & ",""kernel"":" & kernel & ",""activation"":" & activation & ",""regional"":" & regional & ",""pending_reboot"":" & pending & ",""qga"":" & qga & ",""signed_vioserial"":" & signedDrivers & ",""windows_update"":" & wu & ",""cleanup"":" & CleanupJson() & "}"
+        text = "{""schema_version"":1,""profile_id"":""server2003r2"",""acceptance"":false,""stage"":" & Json(Value(state,"state.stage","")) & ",""architecture"":" & Json(shell.ExpandEnvironmentStrings("%PROCESSOR_ARCHITECTURE%")) & ",""caption"":" & Json(os.Caption) & ",""version"":" & Json(os.Version) & ",""service_pack"":" & os.ServicePackMajorVersion & ",""product_type"":" & os.ProductType & ",""boot_time"":" & Json(os.LastBootUpTime) & ",""machine_sid"":" & Json(MachineSid()) & ",""manifest_sha256"":" & Json(Hash(root & "\bootstrap.ini")) & ",""patch_index"":" & CLng(Value(state,"state.patch_index","0")) & ",""patch_count"":" & CLng(config("build.patch_count")) & ",""hotfix_ids"":" & fixes & ",""r2"":" & r2 & ",""driver_setup"":" & driverSetup & ",""r2_payload"":" & r2Payload & ",""driver_verification"":" & driverVerification & ",""kernel"":" & kernel & ",""activation"":" & activation & ",""regional"":" & regional & ",""pending_reboot"":" & pending & ",""qga"":" & qga & ",""signed_vioserial"":" & signedDrivers & ",""windows_update"":" & wu & ",""cleanup"":" & CleanupJson() & "}"
         WriteText root & "\inventory.json", text
         WScript.StdOut.WriteLine text
         Exit Sub

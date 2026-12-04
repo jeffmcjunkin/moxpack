@@ -53,12 +53,27 @@ def driver_verification(boot=BOOT):
                 trust_sha256=TRUST_HASH, helper=helper)
 
 
+R2_ARCHIVE = dict(path='packages/r2-cd2.zip', sha256='6'*64, bytes=300,
+                  member_count=1, unpacked_bytes=100, format='zip-stored')
+
+
+def r2_payload_receipt():
+    return dict(schema_version=1, profile_id='server2003r2', action='bootstrap', stage='r2-payload',
+                passed=True, boot_time=DRIVER_BOOT, manifest_sha256=HASH, archive_sha256='6'*64,
+                archive_bytes=300, member_count=1, unpacked_bytes=100)
+
+
+def r2_payload_bytes():
+    return json.dumps(r2_payload_receipt(), sort_keys=True, separators=(',', ':')).encode()
+
+
 def fixture():
     plan = dict(profile_id='server2003r2', manifest_sha256=HASH, input_manifest_sha256='b'*64,
                 minimum_kernel_version='5.2.3790.5583', edition='Enterprise', channel='retail',
                 driver_version='52.73.104.12600', driver_helper_sha256='3'*64, driver_hardware_id=nt5.HARDWARE_ID,
                 driver_files={'vioser.inf': {'sha256': '4'*64, 'bytes': 100},
                               'vioser.sys': {'sha256': '5'*64, 'bytes': 200}},
+                r2_archive=copy.deepcopy(R2_ARCHIVE),
                 driver_trust_sha256=TRUST_HASH, driver_certificates=copy.deepcopy(CERTIFICATES), r2_build_number=3959, r2_probe_sha256='1'*64,
                 r2_installer_sha256='2'*64, wu_max_passes=20, wu_pass_timeout_seconds=7200,
                 patches=[dict(id='LegacyUpdate-1.14.1'), dict(id='KB4500331')],
@@ -79,6 +94,9 @@ def fixture():
                                        setup_receipt_sha256=nt5.digest(driver_bytes()), setup_boot_time=DRIVER_BOOT,
                                        setup_exit_code=0, setup_manifest_sha256=HASH),
                      driver_verification=driver_verification(),
+                     r2_payload=dict(archive_sha256='6'*64, archive_bytes=300, member_count=1, unpacked_bytes=100,
+                                     manifest_sha256=HASH, extraction_boot_time=DRIVER_BOOT,
+                                     extraction_receipt_sha256=nt5.digest(r2_payload_bytes())),
                      caption='Microsoft Windows Server 2003 R2 Enterprise x64 Edition',
                      kernel=dict(file_version='5.2.3790.5583', sha256='c'*64),
                      activation=dict(instances=1, remaining_evaluation_period=4294967295, activation_required=0),
@@ -134,6 +152,17 @@ class AuditTests(unittest.TestCase):
                 nt5.validate_driver_receipt(receipt, self.inv, self.plan, nt5.digest(driver_bytes()))
         with self.assertRaisesRegex(ValueError, 'installer receipt'):
             nt5.validate_driver_receipt(driver_receipt(), self.inv, self.plan, 'f'*64)
+
+    def test_original_cd2_extraction_receipt_is_bound_to_original_archive_and_first_boot(self):
+        nt5.validate_r2_payload_receipt(r2_payload_receipt(),self.inv,self.plan,nt5.digest(r2_payload_bytes()))
+        for key,value in [('archive_sha256','f'*64),('archive_bytes',301),('member_count',2),
+                          ('unpacked_bytes',0),('manifest_sha256','f'*64),('extraction_boot_time',BOOT)]:
+            changed=copy.deepcopy(self.inv);changed['r2_payload'][key]=value
+            with self.subTest(key=key),self.assertRaisesRegex(ValueError,'CD2 extraction'):
+                nt5.validate_runtime(changed,self.plan)
+        receipt=r2_payload_receipt();receipt['passed']=False
+        with self.assertRaisesRegex(ValueError,'original CD2 extraction'):
+            nt5.validate_r2_payload_receipt(receipt,self.inv,self.plan,nt5.digest(r2_payload_bytes()))
 
     def test_installed_serial_requires_exact_device_and_healthy_configuration_manager_state(self):
         for field, value in [('device_id', r'PCI\VEN_1AF4&DEV_1001\other'),
@@ -430,18 +459,26 @@ class PlanTests(unittest.TestCase):
         files.append(dict(destination='tools/driverinstall.exe', source='/removed/original', sha256='3'*64, bytes=50))
         files.extend(dict(destination='trust/'+name+'.cer', source='/removed/original', sha256=row['sha256'], bytes=row['bytes'])
                      for name,row in nt5.CERTIFICATES.items())
+        source_r2 = self.base/'original-cd2/CMPNENTS/R2/SETUP2.EXE'
+        source_r2.parent.mkdir(parents=True);source_r2.write_bytes(b'original R2 installer fixture')
+        r2_row = dict(path='CMPNENTS/R2/SETUP2.EXE',sha256=nt5.digest(source_r2.read_bytes()),bytes=source_r2.stat().st_size)
+        from render_nt5 import pack_cd2
+        archive = pack_cd2(self.base/'original-cd2',[r2_row],self.base/'packages/r2-cd2.zip')
         self.manifest = dict(driver_trust=copy.deepcopy(TRUST), schema_version=1, profile_id='server2003r2', architecture='amd64', edition='Enterprise',
-                             channel='retail', media={'cd2': {'tree_files': [dict(path='CMPNENTS/R2/SETUP2.EXE', sha256='2'*64, bytes=40)]}},
+                             channel='retail', media={'cd2': {'tree_files': [r2_row]}},
                              minimum_kernel_version='5.2.3790.5583', patch_ceiling='2015-07-15', files=files,
                              public_update_exceptions=['KB4500331'], patches=[
                                  dict(id='LegacyUpdate-1.14.1', kind='legacy-update', path='patches/legacy.exe', reboot_after=True),
                                  dict(id='KB4500331', kind='update-exe', path='patches/KB4500331.exe', reboot_after=True)])
-        ini = '[build]\nschema_version=1\nprofile_id=server2003r2\narchitecture=amd64\nedition=Enterprise\nchannel=retail\npatch_ceiling=2015-07-15\npatch_count=2\npublic_update_exceptions=KB4500331\nwu_max_passes=20\nwu_pass_timeout_seconds=7200\nfile_count=11\n'
+        ini = '[build]\nschema_version=1\nprofile_id=server2003r2\narchitecture=amd64\nedition=Enterprise\nchannel=retail\npatch_ceiling=2015-07-15\npatch_count=2\npublic_update_exceptions=KB4500331\nwu_max_passes=20\nwu_pass_timeout_seconds=7200\nfile_count=12\n'
         ini += 'hash_tool_path=tools\\7za.exe\nhash_tool_sha256=' + 'e'*64 + '\nhash_tool_bytes=20\n'
-        ini += 'r2_probe_path=tools\\r2probe.exe\nr2_probe_sha256=' + '1'*64 + '\nr2_probe_bytes=30\nr2_build_number=3959\nr2_installer_sha256=' + '2'*64 + '\n'
+        ini += 'r2_probe_path=tools\\r2probe.exe\nr2_probe_sha256=' + '1'*64 + '\nr2_probe_bytes=30\nr2_build_number=3959\nr2_installer_sha256=' + r2_row['sha256'] + '\n'
         ini += 'driver_helper_path=tools\\driverinstall.exe\ndriver_helper_sha256=' + '3'*64 + '\ndriver_helper_bytes=50\n'
         ini += 'driver_hardware_id=' + nt5.HARDWARE_ID + '\ndriver_version=52.73.104.12600\ndriver_trust_sha256=' + TRUST_HASH + '\n'
-        packaged = files + [dict(destination='R2/CMPNENTS/R2/SETUP2.EXE', sha256='2'*64, bytes=40)]
+        ini += ('r2_archive_path=packages\\r2-cd2.zip\nr2_archive_sha256='+archive['sha256']+
+                '\nr2_archive_bytes='+str(archive['bytes'])+'\nr2_archive_members=1\nr2_archive_unpacked_bytes='+str(r2_row['bytes'])+'\n')
+        packaged = files + [dict(destination='R2/CMPNENTS/R2/SETUP2.EXE', sha256=r2_row['sha256'], bytes=r2_row['bytes']),
+                            dict(destination='packages/r2-cd2.zip',sha256=archive['sha256'],bytes=archive['bytes'])]
         for index, row in enumerate(packaged):
             ini += '\n[file%d]\npath=%s\nsha256=%s\nbytes=%s\n' % (index, row['destination'].replace('/', '\\'), row['sha256'], row['bytes'])
         for index, row in enumerate(self.manifest['patches']):
@@ -465,6 +502,16 @@ class PlanTests(unittest.TestCase):
                                   if row['destination'] != 'drivers/vioserial/vioser.sys']
         with self.assertRaisesRegex(ValueError, 'immutable installed-driver'):
             self.load()
+
+    def test_cd2_archive_and_complete_member_pins_cannot_drift(self):
+        original = self.bootstrap.read_text()
+        for before,after in [('r2_archive_members=1','r2_archive_members=2'),
+                             ('r2_archive_path=packages\\r2-cd2.zip','r2_archive_path=packages\\other.zip'),
+                             ('path=R2\\CMPNENTS\\R2\\SETUP2.EXE','path=R2\\extra.exe')]:
+            self.bootstrap.write_text(original.replace(before,after))
+            with self.subTest(field=before),self.assertRaisesRegex(ValueError,'CD2'):
+                self.load()
+        self.bootstrap.write_text(original)
 
     def test_plan_drift_and_arbitrary_commands_are_rejected(self):
         for mutation in [lambda: self.manifest['patches'][0].update(arguments='/unsafe'),
@@ -508,13 +555,13 @@ class PlanTests(unittest.TestCase):
                               ('r2_probe_sha256=' + '1'*64, 'r2_probe_sha256=' + 'f'*64),
                               ('r2_probe_bytes=30', 'r2_probe_bytes=31'),
                               ('r2_build_number=3959', 'r2_build_number=3790'),
-                              ('r2_installer_sha256=' + '2'*64, 'r2_installer_sha256=' + 'f'*64)]:
+                              ('r2_installer_sha256=' + self.manifest['media']['cd2']['tree_files'][0]['sha256'], 'r2_installer_sha256=' + 'f'*64)]:
             self.bootstrap.write_text(original.replace(before, after))
             with self.subTest(field=before.split('=')[0]), self.assertRaisesRegex(ValueError, 'R2'):
                 self.load()
         self.bootstrap.write_text(original)
         self.manifest['media']['cd2']['tree_files'][0]['sha256'] = 'f'*64
-        with self.assertRaisesRegex(ValueError, 'original CD2'):
+        with self.assertRaisesRegex(ValueError, 'original media'):
             self.load()
 
 

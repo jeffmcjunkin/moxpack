@@ -42,6 +42,7 @@ jobs:
           ./tests/test_nt5_hash.ps1 -NativeFixture $fixture
           ./tests/test_nt5_prelogon.ps1
           ./tests/test_nt5_driver_health.ps1 -NativeFixture $fixture
+          ./tests/test_nt5_archive.ps1 -NativeFixture $fixture
           & cscript.exe //B //NoLogo tests/test_nt5_guest.vbs $fixture
           if ($LASTEXITCODE -ne 0) { throw 'Native NT5 guest helper tests failed' }
           $out = Join-Path $env:RUNNER_TEMP 'nt5-timeout.stdout'

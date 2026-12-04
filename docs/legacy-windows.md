@@ -115,9 +115,20 @@ driver, so that flag alone is not the trust decision. Verification must complete
 on the audited boot; the original installation receipt cannot substitute for it.
 The audit and clone also bind the original driver receipt, exact certificate
 roles, helper hash and separate reboot order.
-Pre-logon setup suppresses only CD1's interactive CD2 launcher; the explicit R2
-installer and completion checks remain mandatory. Bootstrap stdout and stderr
-are retained under `C:\Moxpack\private` for failures before QGA is available.
+Pre-logon setup uses the original native registry tool to suppress CD1's
+interactive CD2 launcher. Bootstrap requires successful captured ADD, QUERY and
+wrapper exit codes as well as the typed marker readback; a marker left by the
+interactive launcher cannot substitute for successful pre-logon setup. The
+explicit R2 installer and completion checks remain mandatory. Pre-logon and
+bootstrap output is retained under `C:\Moxpack\private` for failures before QGA
+is available.
+
+Disc 2 travels through OEM Setup in a stored ZIP archive because NT5 otherwise
+expands its compressed source files while copying them. Bootstrap verifies the
+archive and its complete original member inventory, extracts into a fresh
+staging directory, and checks every file's original size and SHA-256 before
+installation. The source and clone audits retain the archive-bound
+`r2-payload.json` extraction receipt.
 
 Payload hashing uses the pinned x64 console executable from the official
 [7-Zip Extra release](https://www.7-zip.org/download.html). Its archive and
