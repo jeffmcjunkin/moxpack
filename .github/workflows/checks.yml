@@ -43,8 +43,23 @@ jobs:
           ./tests/test_nt5_prelogon.ps1
           ./tests/test_nt5_driver_health.ps1 -NativeFixture $fixture
           ./tests/test_nt5_archive.ps1 -NativeFixture $fixture
-          & cscript.exe //B //NoLogo tests/test_nt5_guest.vbs $fixture
-          if ($LASTEXITCODE -ne 0) { throw 'Native NT5 guest helper tests failed' }
+          $generalCapture = Join-Path $env:RUNNER_TEMP ('nt5-general-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $generalCapture | Out-Null
+          $generalOut = Join-Path $generalCapture 'stdout.log'
+          $generalErr = Join-Path $generalCapture 'stderr.log'
+          $generalArguments = '//NoLogo //T:180 "' + (Resolve-Path tests/test_nt5_guest.vbs).Path + '" "' + (Resolve-Path -LiteralPath $fixture).Path + '"'
+          $generalProcess = Start-Process (Join-Path $env:WINDIR 'System32/cscript.exe') -ArgumentList $generalArguments -Wait -PassThru -RedirectStandardOutput $generalOut -RedirectStandardError $generalErr
+          $generalStdout = [IO.File]::ReadAllText($generalOut)
+          $generalStderr = [IO.File]::ReadAllText($generalErr)
+          [Console]::Out.Write($generalStdout)
+          [Console]::Error.Write($generalStderr)
+          $generalLines = @($generalStdout -split '\r?\n' | Where-Object { $_ -ne '' })
+          $completionPattern = '^NT5 guest helper checks passed: [1-9][0-9]*$'
+          $completionMarkers = @($generalLines | Where-Object { $_ -cmatch $completionPattern })
+          if ($generalProcess.ExitCode -ne 0 -or $generalStderr.Length -ne 0 -or
+              $completionMarkers.Count -ne 1 -or $generalLines[-1] -cnotmatch $completionPattern) {
+            throw 'Native NT5 guest helper tests lack clean, explicit completion'
+          }
           $out = Join-Path $env:RUNNER_TEMP 'nt5-timeout.stdout'
           $err = Join-Path $env:RUNNER_TEMP 'nt5-timeout.stderr'
           $arguments = '//B //NoLogo "' + (Resolve-Path tests/test_nt5_guest.vbs).Path + '" "' + $fixture + '" timeout'
