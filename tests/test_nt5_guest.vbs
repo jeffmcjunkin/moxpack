@@ -138,7 +138,8 @@ Sub AssertEqual(actual,expected,label)
 End Sub
 
 Sub CheckNativeRegionalReader()
-    Dim registry, key, expected, actual, code, expression, matches, missingName, missingValue, aliasError
+    Dim registry, key, expected, actual, code, expression, matches, missingName, aliasError
+    Dim names, types, name, localePresent, missingPresent
     ' Use the real registry provider and WScript.Shell, without creating or
     ' changing locale values. A mock accepting arbitrary root names misses HKU.
     Set registry = GetObject("winmgmts:{impersonationLevel=impersonate}!\\.\root\default:StdRegProv")
@@ -172,8 +173,18 @@ Sub CheckNativeRegionalReader()
     AssertEqual IsNull(Reg("HKU\" & key & "\Locale",Null)),True,"unsupported root cannot invent a culture"
 
     missingName = "MoxpackMissingLocale-" & fso.GetTempName
-    code = registry.GetStringValue(&H80000003,key,missingName,missingValue)
-    AssertEqual code,2,"independent provider confirms absent locale test value"
+    ' Prove absence using a successful enumeration, without interpreting a
+    ' failed provider query as evidence that a value is missing.
+    code = registry.EnumValues(&H80000003,key,names,types)
+    AssertEqual code,0,"independent provider enumerates the actual locale key"
+    AssertEqual IsArray(names),True,"locale enumeration returns explicit value names"
+    localePresent = False : missingPresent = False
+    For Each name In names
+        If StrComp(name,"Locale",vbTextCompare) = 0 Then localePresent = True
+        If StrComp(name,missingName,vbTextCompare) = 0 Then missingPresent = True
+    Next
+    AssertEqual localePresent,True,"enumerated key includes actual Locale value"
+    AssertEqual missingPresent,False,"enumeration proves generated test value absent"
     AssertEqual IsNull(Reg("HKEY_USERS\" & key & "\" & missingName,Null)),True,"missing culture evidence stays null"
 End Sub
 
