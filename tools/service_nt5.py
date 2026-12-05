@@ -568,6 +568,21 @@ def validate_internet_explorer(inventory, *, exact_baseline=False):
     return value
 
 
+def validate_regional(inventory):
+    """Require measured English/US/Pacific settings before servicing and sealing."""
+    regional = inventory.get('regional')
+    english = {'0409', '00000409', 'en-us'}
+    require(isinstance(regional, dict) and type(regional.get('timezone_bias')) is int and
+            regional['timezone_bias'] == 480 and regional.get('timezone_standard_name') == 'Pacific Standard Time' and
+            all(isinstance(regional.get(key), str) and regional[key].lower() in english
+                for key in ('system_locale', 'culture')) and
+            isinstance(regional.get('keyboard_layouts'), list) and regional['keyboard_layouts'] and
+            all(isinstance(layout, str) for layout in regional['keyboard_layouts']) and
+            set(regional['keyboard_layouts']) == {'00000409'},
+            'NT5 locale, keyboard or Pacific time zone differs')
+    return regional
+
+
 def validate_runtime(inventory, plan):
     """Validate actual runtime facts shared by the source and a fresh clone."""
     require(inventory.get('version') == '5.2.3790' and inventory.get('service_pack') == 2 and
@@ -584,12 +599,7 @@ def validate_runtime(inventory, plan):
             version(kernel.get('file_version')) >= version(plan['minimum_kernel_version']) and
             SHA256.fullmatch(kernel.get('sha256', '')) is not None, 'NT5 actual kernel is below its pinned floor')
     activation = validate_activation(inventory.get('activation'), plan['channel'])
-    regional = inventory.get('regional', {})
-    english = {'0409', '00000409', 'en-us'}
-    require(regional.get('timezone_bias') == 480 and regional.get('timezone_standard_name') == 'Pacific Standard Time' and
-            str(regional.get('system_locale', '')).lower() in english and str(regional.get('culture', '')).lower() in english and
-            isinstance(regional.get('keyboard_layouts'), list) and regional['keyboard_layouts'] and
-            set(regional['keyboard_layouts']) == {'00000409'}, 'NT5 locale, keyboard or Pacific time zone differs')
+    regional = validate_regional(inventory)
     pending = inventory.get('pending_reboot', {})
     for key in ('wua', 'pending_file_rename', 'update_exe_volatile', 'system_setup', 'mini_setup'):
         require(key in pending and type(pending[key]) in (int, bool) and pending[key] == 0,
@@ -899,6 +909,7 @@ class Session:
             first = self.ready(timeout=5400)
             require(first['patch_index'] == 0 and first.get('windows_update', {}).get('pass') == 0,
                     'NT5 servicing requires a pristine unattended bootstrap; partial attempts cannot resume')
+            validate_regional(first)
             self.source_sid = first['machine_sid']
             self.journal['source_sid'] = self.source_sid
             self.journal['bootstrap_boot'] = first['boot_time']

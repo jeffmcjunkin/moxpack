@@ -78,6 +78,19 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(result['os']['machine_sid'],NEW_SID)
         self.assertTrue(clone.clone_ready(self.status,self.plan,self.source))
 
+    def test_clone_rejects_missing_null_or_wrong_regional_evidence(self):
+        expected = self.guest['regional']
+        cases = [None, {}, dict(expected, culture=None), dict(expected, culture='0407'),
+                 dict(expected, timezone_bias=0), dict(expected, system_locale='0407'),
+                 dict(expected, keyboard_layouts=['00000409', '00000407'])]
+        cases += [{k: v for k, v in expected.items() if k != missing} for missing in expected]
+        for regional in cases:
+            self.guest['regional'] = regional
+            with self.subTest(regional=regional), self.assertRaisesRegex(ValueError, 'locale, keyboard'):
+                self.validate()
+        self.guest['regional'] = expected
+        self.assertEqual(self.validate()['regional'], expected)
+
     def volume_sentinel_fixture(self):
         activation=dict(instances=1,remaining_evaluation_period=0x7fffffff,
                         activation_required=0,remaining_grace_period=0x7fffffff)

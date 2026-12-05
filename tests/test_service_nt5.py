@@ -184,6 +184,35 @@ class ActivationTests(unittest.TestCase):
                 nt5.validate_activation(activation, 'volume')
 
 
+class RegionalTests(unittest.TestCase):
+    def test_supported_english_representations_preserve_measured_values(self):
+        _, inventory, _ = fixture()
+        for locale in ('0409', '00000409', 'en-US'):
+            inventory['regional'].update(system_locale=locale, culture=locale)
+            before = copy.deepcopy(inventory)
+            self.assertIs(nt5.validate_regional(inventory), inventory['regional'])
+            self.assertEqual(inventory, before)
+
+    def test_missing_malformed_or_wrong_regional_evidence_is_rejected(self):
+        _, inventory, _ = fixture()
+        expected = inventory['regional']
+        cases = [None, {}, [], 'en-US']
+        cases += [{k: v for k, v in expected.items() if k != missing} for missing in expected]
+        for key, values in {
+                'timezone_bias': (0, 480.0, '480', None, False),
+                'timezone_standard_name': ('Mountain Standard Time', '', None),
+                'system_locale': ('0407', 1033, None),
+                'culture': ('0407', 1033, '', None),
+                'keyboard_layouts': ([], ['00000407'], ['00000409', '00000407'], ['00000409', None], '00000409')}.items():
+            cases += [dict(expected, **{key: value}) for value in values]
+        for regional in cases:
+            with self.subTest(regional=regional), self.assertRaisesRegex(ValueError, 'locale, keyboard'):
+                nt5.validate_regional(dict(inventory, regional=regional))
+        inventory.pop('regional')
+        with self.assertRaisesRegex(ValueError, 'locale, keyboard'):
+            nt5.validate_regional(inventory)
+
+
 class AuditTests(unittest.TestCase):
     def setUp(self):
         self.plan, self.inv, self.wu = fixture()
@@ -196,6 +225,15 @@ class AuditTests(unittest.TestCase):
         self.assertTrue(audit['passed'])
         self.assertEqual(audit['os']['machine_sid'], SID)
         self.assertEqual(audit['required_kbs'], self.plan['required_kbs'])
+
+    def test_final_audit_rejects_missing_null_or_wrong_culture(self):
+        expected = self.inv['regional']
+        cases = [{k: v for k, v in expected.items() if k != 'culture'},
+                 dict(expected, culture=None), dict(expected, culture='0407')]
+        for regional in cases:
+            self.inv['regional'] = regional
+            with self.subTest(regional=regional), self.assertRaisesRegex(ValueError, 'locale, keyboard'):
+                self.audit()
 
     def test_final_audit_requires_native_and_wow64_public_msi_security_baseline(self):
         self.assertEqual(self.audit()['windows_installer'], self.inv['windows_installer'])
@@ -653,6 +691,43 @@ class SessionTests(unittest.TestCase):
         with patch.object(nt5, 'identity', return_value={'name': 'nt5-build'}):
             with self.assertRaises(FileExistsError):
                 nt5.Session({'proxmox_node': 'node'}, 9209, 'nt5-build', self.plan, self.tmp.name)
+
+    def test_invalid_initial_regional_evidence_blocks_every_servicing_submission(self):
+        first = copy.deepcopy(self.inv)
+        first['patch_index'] = 0; first['windows_update']['pass'] = 0
+        expected = first['regional']
+        cases = [None, {}, dict(expected, culture=None), dict(expected, culture='0407'),
+                 dict(expected, timezone_bias=0), dict(expected, timezone_standard_name='Mountain Standard Time'),
+                 dict(expected, system_locale='0407'), dict(expected, keyboard_layouts=['00000407'])]
+        cases += [{k: v for k, v in expected.items() if k != missing} for missing in expected]
+        for regional in cases:
+            with self.subTest(regional=regional), \
+                    patch.object(self.session, 'ready', return_value=dict(first, regional=regional)), \
+                    patch.object(self.session, 'patch') as install, \
+                    patch.object(self.session, 'converge') as update, \
+                    patch.object(self.session, 'mutate') as mutate, \
+                    patch.object(self.session, 'write_approval_file') as approval:
+                with self.assertRaisesRegex(ValueError, 'locale, keyboard'):
+                    self.session.run()
+                install.assert_not_called(); update.assert_not_called()
+                mutate.assert_not_called(); approval.assert_not_called()
+                journal = json.loads(self.session.journal_path.read_text())
+                self.assertFalse(journal['passed'])
+                self.assertEqual(journal['operations'], [])
+
+    def test_initial_regional_check_does_not_require_post_update_runtime(self):
+        first = copy.deepcopy(self.inv)
+        first['patch_index'] = 0; first['windows_update']['pass'] = 0
+        first['kernel']['file_version'] = '5.2.3790.3959'; first['hotfix_ids'] = []
+        first['windows_installer'] = dict(native_version='3.1.4000.3959', wow64_version='3.1.4000.3959')
+        first['internet_explorer'] = {field: '6.0.3790.3959' for field in nt5.IE8_VERSION_FIELDS}
+        with patch.object(self.session, 'ready', return_value=first), \
+                patch.object(self.session, 'patch', side_effect=RuntimeError('first prerequisite reached')) as install, \
+                patch.object(self.session, 'converge') as update:
+            with self.assertRaisesRegex(RuntimeError, 'first prerequisite reached'):
+                self.session.run()
+            install.assert_called_once_with(first)
+            update.assert_not_called()
 
     def test_prerequisite_patch_requires_install_success_new_boot_and_exact_msi_versions(self):
         for index, expected in [(1, '4.5.6001.22159'), (2, '4.5.6002.23731')]:

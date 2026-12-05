@@ -793,6 +793,11 @@ Function NumberJson(value)
     If IsNull(value) Or IsEmpty(value) Then NumberJson = "null" Else NumberJson = CStr(value)
 End Function
 
+Function RegionalJson()
+    ' WScript.Shell accepts HKEY_USERS only in full; HKU is a reg.exe alias.
+    RegionalJson = "{""timezone_bias"":" & NumberJson(Reg("HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation\Bias",Null)) & ",""timezone_standard_name"":" & Json(Reg("HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation\StandardName",Null)) & ",""system_locale"":" & Json(Reg("HKLM\SYSTEM\CurrentControlSet\Control\Nls\Language\Default",Null)) & ",""culture"":" & Json(Reg("HKEY_USERS\.DEFAULT\Control Panel\International\Locale",Null)) & ",""keyboard_layouts"":" & KeyboardJson() & "}"
+End Function
+
 Function KeyboardJson()
     Dim registry, names, types, code, i, entry, text, separator
     Set registry = GetObject("winmgmts:{impersonationLevel=impersonate}!\\.\root\default:StdRegProv")
@@ -914,7 +919,7 @@ Sub Inventory()
     signedDrivers = SignedSerialDriversJson()
     Set info = CreateObject("Microsoft.Update.SystemInfo")
     pending = "{""wua"":" & WuBool(info.RebootRequired) & ",""pending_file_rename"":" & WuBool(PendingFileRename()) & ",""update_exe_volatile"":" & NumberJson(Reg("HKLM\SOFTWARE\Microsoft\Updates\UpdateExeVolatile",0)) & ",""system_setup"":" & NumberJson(Reg("HKLM\SYSTEM\Setup\SystemSetupInProgress",Null)) & ",""mini_setup"":" & NumberJson(Reg("HKLM\SYSTEM\Setup\MiniSetupInProgress",0)) & "}"
-    regional = "{""timezone_bias"":" & NumberJson(Reg("HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation\Bias",Null)) & ",""timezone_standard_name"":" & Json(Reg("HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation\StandardName",Null)) & ",""system_locale"":" & Json(Reg("HKLM\SYSTEM\CurrentControlSet\Control\Nls\Language\Default",Null)) & ",""culture"":" & Json(Reg("HKU\.DEFAULT\Control Panel\International\Locale",Null)) & ",""keyboard_layouts"":" & KeyboardJson() & "}"
+    regional = RegionalJson()
     kernel = shell.ExpandEnvironmentStrings("%WINDIR%\system32\ntoskrnl.exe")
     kernel = "{""file_version"":" & Json(fso.GetFileVersion(kernel)) & ",""sha256"":" & Json(Hash(kernel)) & "}"
     wu = "{""pass"":" & CLng(Value(state,"state.wu_pass","0")) & ",""complete"":" & WuBool(Value(state,"state.wu_complete","0")="1") & ",""clean_scan_boot"":" & Json(Value(state,"state.wu_clean_scan_boot","")) & ",""receipt_sha256"":" & Json(Value(state,"state.wu_receipt_sha256","")) & "}"

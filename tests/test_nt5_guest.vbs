@@ -137,6 +137,46 @@ Sub AssertEqual(actual,expected,label)
     tests = tests+1
 End Sub
 
+Sub CheckNativeRegionalReader()
+    Dim registry, key, expected, actual, code, expression, matches, missingName, missingValue, aliasError
+    ' Use the real registry provider and WScript.Shell, without creating or
+    ' changing locale values. A mock accepting arbitrary root names misses HKU.
+    Set registry = GetObject("winmgmts:{impersonationLevel=impersonate}!\\.\root\default:StdRegProv")
+    key = ".DEFAULT\Control Panel\International"
+    code = registry.GetStringValue(&H80000003,key,"Locale",expected)
+    AssertEqual code,0,"native HKEY_USERS culture exists"
+    AssertEqual VarType(expected),vbString,"native culture is a registry string"
+    AssertEqual Len(expected) > 0,True,"native culture is not empty"
+    actual = shell.RegRead("HKEY_USERS\" & key & "\Locale")
+    AssertEqual VarType(actual),vbString,"full-root WSH culture is a string"
+    AssertEqual actual,expected,"full-root WSH agrees with independent StdRegProv"
+    actual = Reg("HKEY_USERS\" & key & "\Locale",Null)
+    AssertEqual VarType(actual),vbString,"production registry reader preserves actual culture"
+    AssertEqual actual,expected,"production registry reader agrees with StdRegProv"
+
+    ' Execute the same production function Inventory uses, rather than checking
+    ' its source text or repeating its path in a mock implementation.
+    actual = RegionalJson()
+    Set expression = New RegExp
+    expression.Pattern = """culture"":(""[0-9A-Fa-f]+""|null)"
+    expression.Global = True
+    Set matches = expression.Execute(actual)
+    AssertEqual matches.Count,1,"production regional JSON has one culture value"
+    AssertEqual matches(0).SubMatches(0),Json(expected),"production regional culture matches native registry"
+
+    On Error Resume Next
+    actual = shell.RegRead("HKU\" & key & "\Locale")
+    aliasError = Err.Number : Err.Clear
+    On Error GoTo 0
+    AssertEqual aliasError <> 0,True,"WSH does not accept the HKU root abbreviation"
+    AssertEqual IsNull(Reg("HKU\" & key & "\Locale",Null)),True,"unsupported root cannot invent a culture"
+
+    missingName = "MoxpackMissingLocale-" & fso.GetTempName
+    code = registry.GetStringValue(&H80000003,key,missingName,missingValue)
+    AssertEqual code,2,"independent provider confirms absent locale test value"
+    AssertEqual IsNull(Reg("HKEY_USERS\" & key & "\" & missingName,Null)),True,"missing culture evidence stays null"
+End Sub
+
 Dim prerequisiteIds, prerequisiteIndex
 prerequisiteIds = Array("LegacyUpdate-1.14.1","KB942288-v4","KB3072630","KB944036")
 config("build.pre_wu_packages") = Join(prerequisiteIds,",")
@@ -406,6 +446,13 @@ AssertEqual Json("a" & vbLf & ChrW(&H2028) & Chr(34) & "\"),Chr(34) & "a\u000A\u
 AssertEqual Json(Null),"null","null JSON"
 AssertEqual WuIso(DateSerial(2015,7,14)),"2015-07-14T00:00:00","ISO date"
 AssertEqual Reg("HKLM\SOFTWARE\MoxpackTestMissingValue\Absent","fallback"),"fallback","missing registry value"
+On Error Resume Next
+CheckNativeRegionalReader
+number = Err.Number : Err.Clear
+On Error GoTo 0
+' Some WSH failures can otherwise leave cscript with exit zero. Propagate an
+' actual provider/runtime failure explicitly instead of silently skipping it.
+AssertEqual number,0,"native regional reader completed without a runtime error"
 Set installer = New FakeInstaller
 policy = WuConfigureInstaller(installer)
 AssertEqual policy,"{""force_quiet"":true,""allow_source_prompts"":false}","verified quiet installer settings"
