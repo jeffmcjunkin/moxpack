@@ -522,7 +522,7 @@ AssertEqual waitJob.aborts,0,"unrecognized COM failure is not retried"
 WriteText root & "\hash-fixture.txt","abc"
 AssertEqual Hash(root & "\hash-fixture.txt"),"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","native hash process and CRLF"
 
-' Native asynchronous callback wiring with a read-only offline cache search.
+' Native BeginSearch accepts the production callback; use only the offline cache.
 Dim session, searcher, callback, job, started
 Set session = CreateObject("Microsoft.Update.Session")
 Set installer = session.CreateUpdateInstaller
@@ -537,6 +537,23 @@ Do Until job.IsCompleted
     If DateDiff("s",started,Now) > 60 Then job.RequestAbort : WScript.Quit 1
     WScript.Sleep 100
 Loop
+Set result = Nothing
+On Error Resume Next
+Err.Clear
 Set result = searcher.EndSearch(job)
-AssertEqual result.ResultCode,2,"native asynchronous WUA search"
+number = Err.Number : Err.Clear
+On Error GoTo 0
+If number = 0 Then
+    AssertEqual (result Is Nothing),False,"successful native EndSearch returns a result"
+    AssertEqual result.ResultCode,2,"native asynchronous WUA search"
+ElseIf number = &H80248014 Then
+    ' A fresh CI image may lack this offline service in its WUA data store.
+    ' This proves the completed failed-job path, not a successful update scan.
+    AssertEqual job.IsCompleted,True,"unknown offline service still completes the native job"
+    AssertEqual (result Is Nothing),True,"failed native EndSearch cannot retain an earlier result"
+    WScript.StdOut.WriteLine "Native offline failed-job path tested: WU_E_DS_UNKNOWNSERVICE (0x80248014); search did not succeed"
+Else
+    WScript.StdErr.WriteLine "Native asynchronous WUA EndSearch failed: 0x" & Right("00000000" & Hex(number),8)
+    WScript.Quit 1
+End If
 WScript.StdOut.WriteLine "NT5 guest helper checks passed: " & tests
