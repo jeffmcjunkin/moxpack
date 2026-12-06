@@ -1,8 +1,9 @@
 # Legacy Windows builds
 
-The Server 2008 R2 SP1 Standard profile has passed unattended installation,
-public updating, sealing, and fresh-clone verification. Server 2003 R2's NT5
-installer path is still undergoing VM validation. Neither path needs a kernel debugger.
+The Server 2008 R2 SP1 Standard and Server 2003 R2 Enterprise x64 SP2 profiles
+have passed fully unattended installation, public updating with normal reboots,
+sealing, and fresh-clone verification. The Server 2003 R2 acceptance run used
+matching Volume License media and key. Neither path needs a kernel debugger.
 
 ## Original media and public updates
 

@@ -9,6 +9,7 @@ Supported x64 profiles:
 
 | Profile | Default edition |
 | --- | --- |
+| `server2003r2` | Server 2003 R2 Enterprise x64 SP2 |
 | `server2008r2` | Server 2008 R2 Standard SP1, full GUI |
 | `server2012r2` | Server 2012 R2 Standard with Update, full GUI |
 | `server2016` | Server 2016 Standard, Desktop Experience |
@@ -20,8 +21,7 @@ Supported x64 profiles:
 Every profile uses English (United States), **US keyboard only**, and Windows
 **Pacific Standard Time** (US/Pacific, including automatic daylight-saving changes).
 Server 2003 R2 Enterprise x64 requires a separate NT5 installer path and a private
-key matching its media channel; it is still undergoing VM validation. Neither legacy
-path requires a kernel debugger.
+key matching its media channel. Neither legacy path requires a kernel debugger.
 See the [legacy media and servicing workflow](docs/legacy-windows.md).
 
 The Insider profile omits a virtual TPM and exempts only the installer's TPM
@@ -70,14 +70,11 @@ required media bundles for the profiles you intend to build. Then run:
 
 ```sh
 ./moxpack.sh init
-./moxpack.sh build server2008r2 server2012r2 server2016 server2019 \
-  server2022 server2025 windows11-insider
+./moxpack.sh build all
 ```
 
-This example selects the seven validated profiles. `build all` also selects
-Server 2003 R2 and requires its
-[legacy media and key configuration](docs/legacy-windows.md).
-Server 2003 R2 is still undergoing VM validation.
+This example selects all eight validated profiles. Server 2003 R2 requires its
+[legacy media and key configuration](docs/legacy-windows.md#server-2003-r2).
 
 Build one profile with `./moxpack.sh build server2025`, list profiles with
 `./moxpack.sh profiles`, and inspect deployed templates with `./moxpack.sh status`.

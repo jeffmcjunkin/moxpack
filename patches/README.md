@@ -20,9 +20,12 @@ The guest's Windows servicing stack verifies each package's embedded signature.
 Server 2012 R2 installs the pinned KB5030329 servicing stack and KB5031419 final
 public rollup after initialization/conversion and its reboot, before the first
 Windows Update scan. This avoids replaying years of superseded updates. Server
-2016 also has a `preconversion` stage, described below. The remaining
-profiles run Windows Update first to obtain servicing prerequisites, then install
-the bundle, reboot, and scan/install again. Every profile still performs the full
+2016 also has a `preconversion` stage, described below. Server 2008 R2 applies
+its offline bootstrap prerequisites before scanning. Server 2003 R2 uses a
+separate manifest-bound prerequisite sequence before its first scan; see the
+[legacy servicing workflow](../docs/legacy-windows.md). The remaining profiles
+run Windows Update first to obtain servicing prerequisites, then install the
+bundle, reboot, and scan/install again. Every profile still performs the full
 applicable-software scan and final verification. The 2025
 Catalog entry can contain both checkpoint and target MSUs. The bundle preserves
 both and records known checkpoint builds so an already-satisfied checkpoint is
